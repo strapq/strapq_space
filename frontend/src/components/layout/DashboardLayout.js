@@ -30,6 +30,7 @@ const merchantNavItems = [
 
 const providerNavItems = [
     { path: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
+    { path: '/driver', label: 'Driver App', icon: Truck },
     { path: '/map', label: 'Asset Map', icon: Map },
     { path: '/assets', label: 'My Assets', icon: Truck },
     { path: '/orders', label: 'Jobs', icon: ShoppingCart },

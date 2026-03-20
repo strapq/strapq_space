@@ -446,6 +446,38 @@ async def update_order_status(order_id: str, new_status: OrderStatus, user: dict
     await db.orders.update_one({"id": order_id}, {"$set": {"status": new_status}})
     return {"message": "Status updated", "status": new_status}
 
+@api_router.get("/driver/jobs")
+async def get_driver_jobs(user: dict = Depends(get_current_user)):
+    """Get all jobs assigned to the driver's assets"""
+    # Get user's asset IDs
+    assets = await db.assets.find({"owner_id": user["id"]}, {"_id": 0, "id": 1}).to_list(100)
+    asset_ids = [a["id"] for a in assets]
+    
+    if not asset_ids:
+        return {"jobs": [], "stats": {"total": 0, "in_transit": 0, "completed": 0, "earnings": 0}}
+    
+    # Get orders where user's assets are assigned
+    orders = await db.orders.find(
+        {"assigned_assets": {"$in": asset_ids}},
+        {"_id": 0}
+    ).sort("created_at", -1).to_list(100)
+    
+    # Calculate stats
+    total = len(orders)
+    in_transit = len([o for o in orders if o["status"] == "in_transit"])
+    completed = len([o for o in orders if o["status"] == "delivered"])
+    earnings = sum(o.get("total_price", 0) * 0.85 for o in orders if o["status"] == "delivered")
+    
+    return {
+        "jobs": orders,
+        "stats": {
+            "total": total,
+            "in_transit": in_transit,
+            "completed": completed,
+            "earnings": earnings
+        }
+    }
+
 @api_router.get("/orders/track/{tracking_code}")
 async def track_order(tracking_code: str):
     order = await db.orders.find_one({"tracking_code": tracking_code}, {"_id": 0})

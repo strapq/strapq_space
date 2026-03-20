@@ -15,6 +15,7 @@ import APIKeysPage from "@/pages/APIKeysPage";
 import TrackingPage from "@/pages/TrackingPage";
 import MapPage from "@/pages/MapPage";
 import PaymentCallbackPage from "@/pages/PaymentCallbackPage";
+import DriverAppPage from "@/pages/DriverAppPage";
 
 // Protected Route Component
 const ProtectedRoute = ({ children }) => {
@@ -71,6 +72,7 @@ function AppRoutes() {
             <Route path="/api-keys" element={<ProtectedRoute><APIKeysPage /></ProtectedRoute>} />
             <Route path="/map" element={<ProtectedRoute><MapPage /></ProtectedRoute>} />
             <Route path="/payment/callback" element={<ProtectedRoute><PaymentCallbackPage /></ProtectedRoute>} />
+            <Route path="/driver" element={<ProtectedRoute><DriverAppPage /></ProtectedRoute>} />
             
             {/* Catch all */}
             <Route path="*" element={<Navigate to="/" replace />} />
