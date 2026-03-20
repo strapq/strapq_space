@@ -29,20 +29,30 @@ const statusConfig = {
 };
 
 const phaseConfig = {
-    far: { 
-        color: 'bg-slate-100 text-slate-700', 
-        label: 'On the way',
-        description: 'Driver is more than 5km away'
-    },
-    approaching: { 
-        color: 'bg-amber-100 text-amber-700', 
-        label: 'Approaching',
-        description: 'Driver is 1-5km away'
-    },
     arriving: { 
         color: 'bg-green-100 text-green-700', 
         label: 'Almost there!',
         description: 'Driver is less than 1km away'
+    },
+    close: { 
+        color: 'bg-emerald-100 text-emerald-700', 
+        label: 'Getting close',
+        description: 'Driver is within 10km'
+    },
+    medium: { 
+        color: 'bg-amber-100 text-amber-700', 
+        label: 'On the way',
+        description: 'Driver is within 100km'
+    },
+    far: { 
+        color: 'bg-orange-100 text-orange-700', 
+        label: 'In transit',
+        description: 'Driver is within 500km'
+    },
+    very_far: { 
+        color: 'bg-slate-100 text-slate-700', 
+        label: 'Long haul',
+        description: 'Driver is over 500km away'
     }
 };
 

@@ -779,9 +779,11 @@ class LocationUpdate(BaseModel):
     heading: Optional[float] = None  # degrees
 
 class TrackingPhase:
-    FAR = "far"  # > 5km - poll every 30s
-    APPROACHING = "approaching"  # 1-5km - poll every 15s
-    ARRIVING = "arriving"  # < 1km - poll every 5s
+    ARRIVING = "arriving"      # < 1km - poll every 90s
+    CLOSE = "close"            # ≤ 10km - poll every 900s (15 min)
+    MEDIUM = "medium"          # ≤ 100km - poll every 9000s (2.5 hrs)
+    FAR = "far"                # ≤ 500km - poll every 120000s (33 hrs)
+    VERY_FAR = "very_far"      # > 500km - poll every 1200000s (333 hrs)
 
 def calculate_distance(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
     """Calculate distance between two points in km using Haversine formula"""
@@ -798,12 +800,16 @@ def calculate_distance(lat1: float, lng1: float, lat2: float, lng2: float) -> fl
 
 def get_tracking_phase(distance_km: float) -> tuple:
     """Returns (phase, poll_interval_seconds)"""
-    if distance_km > 5:
-        return TrackingPhase.FAR, 30
-    elif distance_km > 1:
-        return TrackingPhase.APPROACHING, 15
+    if distance_km < 1:
+        return TrackingPhase.ARRIVING, 90          # < 1km: 90 sec
+    elif distance_km <= 10:
+        return TrackingPhase.CLOSE, 900            # ≤ 10km: 900 sec (15 min)
+    elif distance_km <= 100:
+        return TrackingPhase.MEDIUM, 9000          # ≤ 100km: 9000 sec (2.5 hrs)
+    elif distance_km <= 500:
+        return TrackingPhase.FAR, 120000           # ≤ 500km: 120000 sec (33 hrs)
     else:
-        return TrackingPhase.ARRIVING, 5
+        return TrackingPhase.VERY_FAR, 1200000     # > 500km: 1200000 sec (333 hrs)
 
 @api_router.put("/orders/{order_id}/location")
 async def update_order_location(
@@ -954,9 +960,11 @@ async def get_live_tracking(tracking_code: str):
         "phase": phase,
         "poll_interval": poll_interval,
         "phase_description": {
-            "far": "Driver is on the way (>5km away)",
-            "approaching": "Driver is approaching (1-5km away)",
-            "arriving": "Driver is almost there (<1km away)"
+            "arriving": "Driver is almost there (<1km away)",
+            "close": "Driver is getting close (within 10km)",
+            "medium": "Driver is on the way (within 100km)",
+            "far": "Driver is in transit (within 500km)",
+            "very_far": "Long haul delivery (>500km away)"
         }.get(phase, "Waiting for updates")
     }
 
