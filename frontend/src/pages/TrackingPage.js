@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { useParams, Link } from 'react-router-dom';
 import axios from 'axios';
 import { Card, CardContent } from '@/components/ui/card';
@@ -12,7 +12,10 @@ import {
     MapPin,
     ArrowRight,
     ArrowLeft,
-    AlertCircle
+    AlertCircle,
+    Navigation,
+    Phone,
+    User
 } from 'lucide-react';
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
@@ -25,31 +28,80 @@ const statusConfig = {
     cancelled: { icon: AlertCircle, color: 'bg-red-100 text-red-800', label: 'Cancelled', progress: 0 }
 };
 
+const phaseConfig = {
+    far: { 
+        color: 'bg-slate-100 text-slate-700', 
+        label: 'On the way',
+        description: 'Driver is more than 5km away'
+    },
+    approaching: { 
+        color: 'bg-amber-100 text-amber-700', 
+        label: 'Approaching',
+        description: 'Driver is 1-5km away'
+    },
+    arriving: { 
+        color: 'bg-green-100 text-green-700', 
+        label: 'Almost there!',
+        description: 'Driver is less than 1km away'
+    }
+};
+
 export default function TrackingPage() {
     const { trackingCode } = useParams();
     const [tracking, setTracking] = useState(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
+    const [pollInterval, setPollInterval] = useState(30000); // Default 30s
+    const pollTimerRef = useRef(null);
+    const [lastUpdate, setLastUpdate] = useState(null);
 
-    useEffect(() => {
-        fetchTracking();
-    }, [trackingCode]);
-
-    const fetchTracking = async () => {
+    const fetchTracking = useCallback(async () => {
         try {
-            const response = await axios.get(`${API}/orders/track/${trackingCode}`);
+            const response = await axios.get(`${API}/orders/track/${trackingCode}/live`);
             setTracking(response.data);
+            setLastUpdate(new Date());
+            
+            // Adaptive polling: update interval based on phase
+            const newInterval = (response.data.poll_interval || 30) * 1000;
+            if (newInterval !== pollInterval) {
+                setPollInterval(newInterval);
+            }
+            
+            setError(null);
         } catch (err) {
-            setError('Order not found');
+            if (err.response?.status === 404) {
+                setError('Order not found');
+            } else {
+                console.error('Tracking fetch error:', err);
+            }
         } finally {
             setLoading(false);
         }
-    };
+    }, [trackingCode, pollInterval]);
+
+    // Initial fetch
+    useEffect(() => {
+        fetchTracking();
+    }, []);
+
+    // Adaptive polling
+    useEffect(() => {
+        // Only poll if order is in transit
+        if (tracking?.status === 'in_transit') {
+            pollTimerRef.current = setInterval(fetchTracking, pollInterval);
+            
+            return () => {
+                if (pollTimerRef.current) {
+                    clearInterval(pollTimerRef.current);
+                }
+            };
+        }
+    }, [tracking?.status, pollInterval, fetchTracking]);
 
     if (loading) {
         return (
             <div className="min-h-screen bg-background flex items-center justify-center">
-                <div className="animate-pulse text-muted-foreground">Loading...</div>
+                <div className="animate-pulse text-muted-foreground">Loading tracking info...</div>
             </div>
         );
     }
@@ -78,6 +130,7 @@ export default function TrackingPage() {
 
     const status = statusConfig[tracking?.status] || statusConfig.pending;
     const StatusIcon = status.icon;
+    const phase = phaseConfig[tracking?.phase] || null;
 
     return (
         <div className="min-h-screen bg-background">
@@ -107,14 +160,20 @@ export default function TrackingPage() {
                     </code>
                 </div>
 
-                <Card className="rounded-sm mb-8">
+                <Card className="rounded-sm mb-6">
                     <CardContent className="p-8">
                         {/* Status Badge */}
-                        <div className="flex justify-center mb-8">
+                        <div className="flex justify-center gap-3 mb-8">
                             <Badge className={`${status.color} text-lg px-6 py-2`} data-testid="tracking-status">
                                 <StatusIcon className="w-5 h-5 mr-2" />
                                 {status.label}
                             </Badge>
+                            {phase && tracking?.status === 'in_transit' && (
+                                <Badge className={`${phase.color} text-lg px-6 py-2`} data-testid="tracking-phase">
+                                    <Navigation className="w-5 h-5 mr-2" />
+                                    {phase.label}
+                                </Badge>
+                            )}
                         </div>
 
                         {/* Progress Bar */}
@@ -133,6 +192,79 @@ export default function TrackingPage() {
                             </div>
                         </div>
 
+                        {/* Live Tracking Info */}
+                        {tracking?.status === 'in_transit' && tracking?.current_location && (
+                            <div className="bg-secondary/50 rounded-sm p-6 mb-6">
+                                <h3 className="font-heading font-bold text-lg mb-4 flex items-center gap-2">
+                                    <Truck className="w-5 h-5" />
+                                    Live Tracking
+                                </h3>
+                                
+                                <div className="grid md:grid-cols-3 gap-4">
+                                    {tracking.distance_km !== null && (
+                                        <div className="text-center p-4 bg-card rounded-sm">
+                                            <div className="text-2xl font-heading font-bold text-primary">
+                                                {tracking.distance_km} km
+                                            </div>
+                                            <div className="text-sm text-muted-foreground">Distance away</div>
+                                        </div>
+                                    )}
+                                    
+                                    {tracking.eta_minutes !== null && (
+                                        <div className="text-center p-4 bg-card rounded-sm">
+                                            <div className="text-2xl font-heading font-bold text-emerald-600">
+                                                {tracking.eta_minutes} min
+                                            </div>
+                                            <div className="text-sm text-muted-foreground">Estimated arrival</div>
+                                        </div>
+                                    )}
+                                    
+                                    <div className="text-center p-4 bg-card rounded-sm">
+                                        <div className="text-sm font-medium">
+                                            {phase?.description || 'Tracking active'}
+                                        </div>
+                                        <div className="text-xs text-muted-foreground mt-1">
+                                            Updates every {pollInterval / 1000}s
+                                        </div>
+                                    </div>
+                                </div>
+
+                                {lastUpdate && (
+                                    <div className="text-xs text-muted-foreground text-center mt-4">
+                                        Last updated: {lastUpdate.toLocaleTimeString()}
+                                    </div>
+                                )}
+                            </div>
+                        )}
+
+                        {/* Driver Info */}
+                        {tracking?.asset && (
+                            <div className="border rounded-sm p-4 mb-6">
+                                <h4 className="font-medium mb-3">Driver Information</h4>
+                                <div className="flex items-center justify-between">
+                                    <div className="flex items-center gap-3">
+                                        <div className="w-10 h-10 rounded-full bg-primary/10 flex items-center justify-center">
+                                            <User className="w-5 h-5 text-primary" />
+                                        </div>
+                                        <div>
+                                            <div className="font-medium">{tracking.asset.driver_name || 'Driver'}</div>
+                                            <div className="text-sm text-muted-foreground">
+                                                {tracking.asset.name} ({tracking.asset.type})
+                                            </div>
+                                        </div>
+                                    </div>
+                                    {tracking.asset.driver_phone && (
+                                        <a href={`tel:${tracking.asset.driver_phone}`}>
+                                            <Button variant="outline" size="sm" className="rounded-sm">
+                                                <Phone className="w-4 h-4 mr-2" />
+                                                Call
+                                            </Button>
+                                        </a>
+                                    )}
+                                </div>
+                            </div>
+                        )}
+
                         {/* Order Details */}
                         <div className="grid md:grid-cols-2 gap-6">
                             <div className="space-y-4">
@@ -141,10 +273,14 @@ export default function TrackingPage() {
                                     <span className="text-muted-foreground">Order Type</span>
                                     <span className="font-medium capitalize">{tracking?.order_type}</span>
                                 </div>
-                                {tracking?.estimated_delivery && (
+                                <div className="flex justify-between py-2 border-b">
+                                    <span className="text-muted-foreground">Pickup</span>
+                                    <span className="font-medium">{tracking?.pickup_city}</span>
+                                </div>
+                                {tracking?.delivery_city && (
                                     <div className="flex justify-between py-2 border-b">
-                                        <span className="text-muted-foreground">Est. Delivery</span>
-                                        <span className="font-medium">{tracking?.estimated_delivery}</span>
+                                        <span className="text-muted-foreground">Delivery</span>
+                                        <span className="font-medium">{tracking?.delivery_city}</span>
                                     </div>
                                 )}
                             </div>
@@ -155,13 +291,17 @@ export default function TrackingPage() {
                                     {['pending', 'matched', 'in_transit', 'delivered'].map((s, i) => {
                                         const stepStatus = statusConfig[s];
                                         const isActive = Object.keys(statusConfig).indexOf(tracking?.status) >= i;
+                                        const isCurrent = tracking?.status === s;
                                         const StepIcon = stepStatus.icon;
                                         return (
                                             <div key={s} className={`flex items-center gap-3 ${!isActive && 'opacity-40'}`}>
-                                                <div className={`w-8 h-8 rounded-full flex items-center justify-center ${isActive ? 'bg-primary text-primary-foreground' : 'bg-muted'}`}>
+                                                <div className={`w-8 h-8 rounded-full flex items-center justify-center ${isActive ? 'bg-primary text-primary-foreground' : 'bg-muted'} ${isCurrent ? 'ring-2 ring-primary ring-offset-2' : ''}`}>
                                                     <StepIcon className="w-4 h-4" />
                                                 </div>
                                                 <span className="font-medium">{stepStatus.label}</span>
+                                                {isCurrent && (
+                                                    <span className="text-xs bg-primary/10 text-primary px-2 py-0.5 rounded">Current</span>
+                                                )}
                                             </div>
                                         );
                                     })}

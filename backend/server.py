@@ -423,6 +423,29 @@ async def get_order(order_id: str, user: dict = Depends(get_current_user)):
         raise HTTPException(status_code=404, detail="Order not found")
     return OrderResponse(**order)
 
+@api_router.put("/orders/{order_id}/status")
+async def update_order_status(order_id: str, new_status: OrderStatus, user: dict = Depends(get_current_user)):
+    """Update order status (for providers with assigned assets)"""
+    order = await db.orders.find_one({"id": order_id}, {"_id": 0})
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    
+    # Check if user is merchant or provider with assigned asset
+    is_merchant = order["merchant_id"] == user["id"]
+    is_provider = False
+    if order.get("assigned_assets"):
+        asset = await db.assets.find_one(
+            {"id": {"$in": order["assigned_assets"]}, "owner_id": user["id"]},
+            {"_id": 0}
+        )
+        is_provider = asset is not None
+    
+    if not is_merchant and not is_provider:
+        raise HTTPException(status_code=403, detail="Not authorized to update this order")
+    
+    await db.orders.update_one({"id": order_id}, {"$set": {"status": new_status}})
+    return {"message": "Status updated", "status": new_status}
+
 @api_router.get("/orders/track/{tracking_code}")
 async def track_order(tracking_code: str):
     order = await db.orders.find_one({"tracking_code": tracking_code}, {"_id": 0})
@@ -745,6 +768,196 @@ async def create_external_order(order_data: OrderCreate, api_key: dict = Depends
         "status": order.status,
         "assigned_partner": order.assigned_assets[0] if order.assigned_assets else None,
         "webhook_url": f"/api/orders/track/{order.tracking_code}"
+    }
+
+# ==================== LOCATION TRACKING (Adaptive Polling) ====================
+
+class LocationUpdate(BaseModel):
+    lat: float
+    lng: float
+    speed: Optional[float] = None  # km/h
+    heading: Optional[float] = None  # degrees
+
+class TrackingPhase:
+    FAR = "far"  # > 5km - poll every 30s
+    APPROACHING = "approaching"  # 1-5km - poll every 15s
+    ARRIVING = "arriving"  # < 1km - poll every 5s
+
+def calculate_distance(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    """Calculate distance between two points in km using Haversine formula"""
+    from math import radians, cos, sin, asin, sqrt
+    
+    lat1, lng1, lat2, lng2 = map(radians, [lat1, lng1, lat2, lng2])
+    dlat = lat2 - lat1
+    dlng = lng2 - lng1
+    
+    a = sin(dlat/2)**2 + cos(lat1) * cos(lat2) * sin(dlng/2)**2
+    c = 2 * asin(sqrt(a))
+    km = 6371 * c  # Earth's radius in km
+    return km
+
+def get_tracking_phase(distance_km: float) -> tuple:
+    """Returns (phase, poll_interval_seconds)"""
+    if distance_km > 5:
+        return TrackingPhase.FAR, 30
+    elif distance_km > 1:
+        return TrackingPhase.APPROACHING, 15
+    else:
+        return TrackingPhase.ARRIVING, 5
+
+@api_router.put("/orders/{order_id}/location")
+async def update_order_location(
+    order_id: str, 
+    location: LocationUpdate, 
+    user: dict = Depends(get_current_user)
+):
+    """Update current location for an order (called by driver/asset owner)"""
+    order = await db.orders.find_one({"id": order_id}, {"_id": 0})
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    
+    # Verify user owns the assigned asset
+    if order.get("assigned_assets"):
+        asset = await db.assets.find_one(
+            {"id": {"$in": order["assigned_assets"]}, "owner_id": user["id"]},
+            {"_id": 0}
+        )
+        if not asset:
+            raise HTTPException(status_code=403, detail="Not authorized to update this order")
+    
+    # Calculate distance to destination
+    destination = order.get("delivery_location") or order.get("pickup_location")
+    distance_km = calculate_distance(
+        location.lat, location.lng,
+        destination["lat"], destination["lng"]
+    )
+    
+    phase, poll_interval = get_tracking_phase(distance_km)
+    
+    # Calculate ETA based on speed
+    eta_minutes = None
+    if location.speed and location.speed > 0:
+        eta_minutes = int((distance_km / location.speed) * 60)
+    
+    # Store location update
+    location_record = {
+        "order_id": order_id,
+        "lat": location.lat,
+        "lng": location.lng,
+        "speed": location.speed,
+        "heading": location.heading,
+        "distance_to_destination": round(distance_km, 2),
+        "phase": phase,
+        "eta_minutes": eta_minutes,
+        "timestamp": datetime.now(timezone.utc).isoformat()
+    }
+    
+    # Update or insert location record
+    await db.order_locations.update_one(
+        {"order_id": order_id},
+        {"$set": location_record},
+        upsert=True
+    )
+    
+    # Update order status if arriving
+    if phase == TrackingPhase.ARRIVING and order["status"] == "in_transit":
+        # Could trigger notification here
+        pass
+    
+    return {
+        "success": True,
+        "distance_km": round(distance_km, 2),
+        "phase": phase,
+        "poll_interval": poll_interval,
+        "eta_minutes": eta_minutes
+    }
+
+@api_router.get("/orders/{order_id}/tracking")
+async def get_order_tracking(order_id: str):
+    """Get current tracking info with adaptive polling interval"""
+    order = await db.orders.find_one({"id": order_id}, {"_id": 0})
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    
+    # Get latest location
+    location = await db.order_locations.find_one({"order_id": order_id}, {"_id": 0})
+    
+    if location:
+        phase, poll_interval = get_tracking_phase(location.get("distance_to_destination", 999))
+    else:
+        phase, poll_interval = TrackingPhase.FAR, 30
+    
+    # Get assigned asset info
+    asset_info = None
+    if order.get("assigned_assets"):
+        asset = await db.assets.find_one(
+            {"id": order["assigned_assets"][0]},
+            {"_id": 0, "name": 1, "asset_type": 1, "owner_id": 1}
+        )
+        if asset:
+            owner = await db.users.find_one({"id": asset["owner_id"]}, {"_id": 0, "full_name": 1, "phone": 1})
+            asset_info = {
+                "name": asset["name"],
+                "type": asset["asset_type"],
+                "driver_name": owner.get("full_name") if owner else None,
+                "driver_phone": owner.get("phone") if owner else None
+            }
+    
+    return {
+        "order_id": order_id,
+        "tracking_code": order["tracking_code"],
+        "status": order["status"],
+        "order_type": order["order_type"],
+        "pickup": order["pickup_location"],
+        "delivery": order.get("delivery_location"),
+        "current_location": {
+            "lat": location["lat"],
+            "lng": location["lng"],
+            "speed": location.get("speed"),
+            "heading": location.get("heading"),
+            "updated_at": location.get("timestamp")
+        } if location else None,
+        "distance_km": location.get("distance_to_destination") if location else None,
+        "eta_minutes": location.get("eta_minutes") if location else None,
+        "phase": phase,
+        "poll_interval": poll_interval,  # Frontend uses this for adaptive polling
+        "asset": asset_info
+    }
+
+@api_router.get("/orders/track/{tracking_code}/live")
+async def get_live_tracking(tracking_code: str):
+    """Public endpoint for tracking with adaptive polling"""
+    order = await db.orders.find_one({"tracking_code": tracking_code}, {"_id": 0})
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    
+    location = await db.order_locations.find_one({"order_id": order["id"]}, {"_id": 0})
+    
+    if location:
+        phase, poll_interval = get_tracking_phase(location.get("distance_to_destination", 999))
+    else:
+        phase, poll_interval = TrackingPhase.FAR, 30
+    
+    return {
+        "tracking_code": tracking_code,
+        "status": order["status"],
+        "order_type": order["order_type"],
+        "pickup_city": order["pickup_location"]["city"],
+        "delivery_city": order.get("delivery_location", {}).get("city"),
+        "current_location": {
+            "lat": location["lat"],
+            "lng": location["lng"],
+            "updated_at": location.get("timestamp")
+        } if location else None,
+        "distance_km": location.get("distance_to_destination") if location else None,
+        "eta_minutes": location.get("eta_minutes") if location else None,
+        "phase": phase,
+        "poll_interval": poll_interval,
+        "phase_description": {
+            "far": "Driver is on the way (>5km away)",
+            "approaching": "Driver is approaching (1-5km away)",
+            "arriving": "Driver is almost there (<1km away)"
+        }.get(phase, "Waiting for updates")
     }
 
 # Include the router
