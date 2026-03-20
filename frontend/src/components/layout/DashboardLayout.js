@@ -15,12 +15,14 @@ import {
     ChevronLeft,
     ChevronRight,
     Warehouse,
-    Users
+    Users,
+    Map
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
 const merchantNavItems = [
     { path: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
+    { path: '/map', label: 'Asset Map', icon: Map },
     { path: '/orders', label: 'Orders', icon: ShoppingCart },
     { path: '/orders/new', label: 'New Order', icon: Package },
     { path: '/api-keys', label: 'API Keys', icon: Key },
@@ -28,6 +30,7 @@ const merchantNavItems = [
 
 const providerNavItems = [
     { path: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
+    { path: '/map', label: 'Asset Map', icon: Map },
     { path: '/assets', label: 'My Assets', icon: Truck },
     { path: '/orders', label: 'Jobs', icon: ShoppingCart },
 ];

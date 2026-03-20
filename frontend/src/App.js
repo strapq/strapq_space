@@ -13,6 +13,7 @@ import OrdersPage from "@/pages/OrdersPage";
 import NewOrderPage from "@/pages/NewOrderPage";
 import APIKeysPage from "@/pages/APIKeysPage";
 import TrackingPage from "@/pages/TrackingPage";
+import MapPage from "@/pages/MapPage";
 
 // Protected Route Component
 const ProtectedRoute = ({ children }) => {
@@ -67,6 +68,7 @@ function AppRoutes() {
             <Route path="/orders" element={<ProtectedRoute><OrdersPage /></ProtectedRoute>} />
             <Route path="/orders/new" element={<ProtectedRoute><NewOrderPage /></ProtectedRoute>} />
             <Route path="/api-keys" element={<ProtectedRoute><APIKeysPage /></ProtectedRoute>} />
+            <Route path="/map" element={<ProtectedRoute><MapPage /></ProtectedRoute>} />
             
             {/* Catch all */}
             <Route path="*" element={<Navigate to="/" replace />} />
