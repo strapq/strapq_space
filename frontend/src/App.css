@@ -1,34 +1,222 @@
-.App-logo {
-    height: 40vmin;
+/* strapQ App Styles */
+
+/* Leaflet CSS import */
+@import 'leaflet/dist/leaflet.css';
+
+/* App container */
+.App {
+    min-height: 100vh;
+}
+
+/* Landing page specific styles */
+.landing-hero {
+    position: relative;
+    overflow: hidden;
+}
+
+.landing-hero::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background-image: radial-gradient(circle at 1px 1px, #cbd5e1 1px, transparent 0);
+    background-size: 32px 32px;
+    opacity: 0.3;
     pointer-events: none;
 }
 
-@media (prefers-reduced-motion: no-preference) {
-    .App-logo {
-        animation: App-logo-spin infinite 20s linear;
+/* Dashboard layout */
+.dashboard-layout {
+    display: grid;
+    grid-template-columns: auto 1fr;
+    min-height: 100vh;
+}
+
+.dashboard-sidebar {
+    width: 280px;
+    transition: width 0.2s ease;
+}
+
+.dashboard-sidebar.collapsed {
+    width: 72px;
+}
+
+.dashboard-main {
+    overflow-x: hidden;
+}
+
+/* Stat card styles */
+.stat-card {
+    position: relative;
+    overflow: hidden;
+}
+
+.stat-card::after {
+    content: '';
+    position: absolute;
+    top: 0;
+    right: 0;
+    width: 100px;
+    height: 100px;
+    background: linear-gradient(135deg, transparent 50%, rgba(0, 0, 0, 0.02) 50%);
+    pointer-events: none;
+}
+
+/* Asset card */
+.asset-card {
+    transition: all 0.2s ease;
+}
+
+.asset-card:hover {
+    transform: translateY(-2px);
+}
+
+/* Order status badge animations */
+.status-badge {
+    position: relative;
+}
+
+.status-badge.in-transit::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    animation: pulse-ring 2s ease-out infinite;
+}
+
+@keyframes pulse-ring {
+    0% {
+        box-shadow: 0 0 0 0 rgba(245, 158, 11, 0.4);
+    }
+    100% {
+        box-shadow: 0 0 0 10px rgba(245, 158, 11, 0);
     }
 }
 
-.App-header {
-    background-color: #0f0f10;
-    min-height: 100vh;
+/* Context switcher */
+.context-switcher {
+    position: relative;
+    background: hsl(var(--secondary));
+    border-radius: 9999px;
+    padding: 4px;
+}
+
+.context-switcher-indicator {
+    position: absolute;
+    top: 4px;
+    bottom: 4px;
+    width: calc(50% - 4px);
+    border-radius: 9999px;
+    transition: transform 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.context-switcher-indicator.merchant {
+    transform: translateX(0);
+    background: #2563EB;
+}
+
+.context-switcher-indicator.provider {
+    transform: translateX(calc(100% + 4px));
+    background: #059669;
+}
+
+/* Smart prompt card */
+.smart-prompt {
+    border-left: 3px solid transparent;
+    transition: all 0.2s ease;
+}
+
+.smart-prompt.merchant {
+    border-left-color: #2563EB;
+}
+
+.smart-prompt.provider {
+    border-left-color: #059669;
+}
+
+.smart-prompt:hover {
+    background: hsl(var(--accent));
+}
+
+/* Map styles */
+.leaflet-container {
+    z-index: 1;
+}
+
+.leaflet-popup-content-wrapper {
+    border-radius: 4px !important;
+    box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.1), 0 8px 10px -6px rgba(0, 0, 0, 0.1) !important;
+}
+
+.leaflet-popup-content {
+    margin: 12px !important;
+    font-family: 'Manrope', sans-serif !important;
+}
+
+/* Custom marker styles */
+.custom-marker {
     display: flex;
-    flex-direction: column;
     align-items: center;
     justify-content: center;
-    font-size: calc(10px + 2vmin);
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    background: #0f172a;
     color: white;
+    font-size: 14px;
+    box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);
 }
 
-.App-link {
-    color: #61dafb;
+/* Table row hover */
+.table-row-hover {
+    transition: background-color 0.15s ease;
 }
 
-@keyframes App-logo-spin {
-    from {
-        transform: rotate(0deg);
+.table-row-hover:hover {
+    background-color: hsl(var(--accent) / 0.5);
+}
+
+/* Form field focus */
+.form-field:focus-within label {
+    color: hsl(var(--primary));
+}
+
+/* Loading skeleton */
+.skeleton-shimmer {
+    background: linear-gradient(
+        90deg,
+        hsl(var(--muted)) 0%,
+        hsl(var(--muted) / 0.5) 50%,
+        hsl(var(--muted)) 100%
+    );
+    background-size: 200% 100%;
+    animation: shimmer 1.5s infinite;
+}
+
+@keyframes shimmer {
+    0% {
+        background-position: 200% 0;
     }
-    to {
-        transform: rotate(360deg);
+    100% {
+        background-position: -200% 0;
+    }
+}
+
+/* Responsive adjustments */
+@media (max-width: 768px) {
+    .dashboard-layout {
+        grid-template-columns: 1fr;
+    }
+    
+    .dashboard-sidebar {
+        position: fixed;
+        left: -100%;
+        top: 0;
+        height: 100vh;
+        z-index: 50;
+        transition: left 0.3s ease;
+    }
+    
+    .dashboard-sidebar.open {
+        left: 0;
     }
 }

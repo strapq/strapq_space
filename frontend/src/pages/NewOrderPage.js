@@ -1,0 +1,581 @@
+import { useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import axios from 'axios';
+import { DashboardLayout } from '@/components/layout/DashboardLayout';
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { Badge } from '@/components/ui/badge';
+import { Textarea } from '@/components/ui/textarea';
+import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
+import { 
+    Package, 
+    Truck, 
+    Warehouse, 
+    ArrowRight, 
+    Plus,
+    Trash2,
+    Loader2,
+    CheckCircle2,
+    Shield,
+    Zap
+} from 'lucide-react';
+import { toast } from 'sonner';
+
+const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
+
+const formatNaira = (amount) => {
+    return new Intl.NumberFormat('en-NG', {
+        style: 'currency',
+        currency: 'NGN',
+        minimumFractionDigits: 0
+    }).format(amount);
+};
+
+export default function NewOrderPage() {
+    const navigate = useNavigate();
+    const [step, setStep] = useState(1);
+    const [loading, setLoading] = useState(false);
+    const [matchLoading, setMatchLoading] = useState(false);
+    const [matches, setMatches] = useState([]);
+    const [selectedMatch, setSelectedMatch] = useState(null);
+
+    const [formData, setFormData] = useState({
+        order_type: 'delivery',
+        items: [{ name: '', quantity: 1, unit: 'kg', requires_refrigeration: false }],
+        pickup_location: { address: '', city: '', state: '', lat: 6.5244, lng: 3.3792 },
+        delivery_location: { address: '', city: '', state: '', lat: 9.0820, lng: 8.6753 },
+        storage_duration_days: 1,
+        notes: ''
+    });
+
+    const addItem = () => {
+        setFormData({
+            ...formData,
+            items: [...formData.items, { name: '', quantity: 1, unit: 'kg', requires_refrigeration: false }]
+        });
+    };
+
+    const removeItem = (index) => {
+        if (formData.items.length === 1) return;
+        setFormData({
+            ...formData,
+            items: formData.items.filter((_, i) => i !== index)
+        });
+    };
+
+    const updateItem = (index, field, value) => {
+        const newItems = [...formData.items];
+        newItems[index][field] = value;
+        setFormData({ ...formData, items: newItems });
+    };
+
+    const findMatches = async () => {
+        if (!formData.pickup_location.city) {
+            toast.error('Please enter pickup city');
+            return;
+        }
+        if (formData.items.some(item => !item.name || !item.quantity)) {
+            toast.error('Please fill in all item details');
+            return;
+        }
+
+        setMatchLoading(true);
+        try {
+            const response = await axios.post(`${API}/match`, formData);
+            setMatches(response.data.matches || []);
+            setStep(2);
+            if (response.data.matches?.length === 0) {
+                toast.info('No matches found. Try adjusting your requirements.');
+            }
+        } catch (error) {
+            toast.error('Failed to find matches');
+        } finally {
+            setMatchLoading(false);
+        }
+    };
+
+    const createOrder = async () => {
+        setLoading(true);
+        try {
+            const response = await axios.post(`${API}/orders`, formData);
+            toast.success(`Order created! Tracking: ${response.data.tracking_code}`);
+            navigate('/orders');
+        } catch (error) {
+            toast.error(error.response?.data?.detail || 'Failed to create order');
+        } finally {
+            setLoading(false);
+        }
+    };
+
+    return (
+        <DashboardLayout>
+            <div className="max-w-4xl mx-auto space-y-6">
+                {/* Header */}
+                <div>
+                    <h1 className="font-heading font-bold text-2xl sm:text-3xl" data-testid="new-order-title">
+                        Create New Order
+                    </h1>
+                    <p className="text-muted-foreground mt-1">
+                        Find the best logistics solution for your needs
+                    </p>
+                </div>
+
+                {/* Progress Steps */}
+                <div className="flex items-center gap-4">
+                    <div className={`flex items-center gap-2 ${step >= 1 ? 'text-foreground' : 'text-muted-foreground'}`}>
+                        <div className={`w-8 h-8 rounded-full flex items-center justify-center text-sm font-medium ${step >= 1 ? 'bg-primary text-primary-foreground' : 'bg-muted'}`}>
+                            1
+                        </div>
+                        <span className="hidden sm:inline">Details</span>
+                    </div>
+                    <div className="flex-1 h-px bg-border" />
+                    <div className={`flex items-center gap-2 ${step >= 2 ? 'text-foreground' : 'text-muted-foreground'}`}>
+                        <div className={`w-8 h-8 rounded-full flex items-center justify-center text-sm font-medium ${step >= 2 ? 'bg-primary text-primary-foreground' : 'bg-muted'}`}>
+                            2
+                        </div>
+                        <span className="hidden sm:inline">Match</span>
+                    </div>
+                    <div className="flex-1 h-px bg-border" />
+                    <div className={`flex items-center gap-2 ${step >= 3 ? 'text-foreground' : 'text-muted-foreground'}`}>
+                        <div className={`w-8 h-8 rounded-full flex items-center justify-center text-sm font-medium ${step >= 3 ? 'bg-primary text-primary-foreground' : 'bg-muted'}`}>
+                            3
+                        </div>
+                        <span className="hidden sm:inline">Confirm</span>
+                    </div>
+                </div>
+
+                {/* Step 1: Order Details */}
+                {step === 1 && (
+                    <div className="space-y-6">
+                        {/* Order Type */}
+                        <Card className="rounded-sm">
+                            <CardHeader>
+                                <CardTitle className="text-lg">What do you need?</CardTitle>
+                            </CardHeader>
+                            <CardContent>
+                                <RadioGroup
+                                    value={formData.order_type}
+                                    onValueChange={(value) => setFormData({ ...formData, order_type: value })}
+                                    className="grid grid-cols-1 sm:grid-cols-3 gap-4"
+                                >
+                                    <Label 
+                                        htmlFor="delivery" 
+                                        className={`flex items-center gap-3 p-4 border rounded-sm cursor-pointer transition-colors ${formData.order_type === 'delivery' ? 'border-primary bg-primary/5' : 'hover:border-primary/50'}`}
+                                    >
+                                        <RadioGroupItem value="delivery" id="delivery" />
+                                        <Truck className="w-5 h-5" />
+                                        <div>
+                                            <div className="font-medium">Delivery</div>
+                                            <div className="text-xs text-muted-foreground">Transport goods</div>
+                                        </div>
+                                    </Label>
+                                    <Label 
+                                        htmlFor="storage" 
+                                        className={`flex items-center gap-3 p-4 border rounded-sm cursor-pointer transition-colors ${formData.order_type === 'storage' ? 'border-primary bg-primary/5' : 'hover:border-primary/50'}`}
+                                    >
+                                        <RadioGroupItem value="storage" id="storage" />
+                                        <Warehouse className="w-5 h-5" />
+                                        <div>
+                                            <div className="font-medium">Storage</div>
+                                            <div className="text-xs text-muted-foreground">Store inventory</div>
+                                        </div>
+                                    </Label>
+                                    <Label 
+                                        htmlFor="bundled" 
+                                        className={`flex items-center gap-3 p-4 border rounded-sm cursor-pointer transition-colors ${formData.order_type === 'bundled' ? 'border-primary bg-primary/5' : 'hover:border-primary/50'}`}
+                                    >
+                                        <RadioGroupItem value="bundled" id="bundled" />
+                                        <Package className="w-5 h-5" />
+                                        <div>
+                                            <div className="font-medium">Bundled</div>
+                                            <div className="text-xs text-muted-foreground">Transport + Storage</div>
+                                        </div>
+                                    </Label>
+                                </RadioGroup>
+                            </CardContent>
+                        </Card>
+
+                        {/* Items */}
+                        <Card className="rounded-sm">
+                            <CardHeader className="flex flex-row items-center justify-between">
+                                <CardTitle className="text-lg">Items</CardTitle>
+                                <Button variant="outline" size="sm" onClick={addItem} className="rounded-sm" data-testid="add-item-btn">
+                                    <Plus className="w-4 h-4 mr-1" /> Add Item
+                                </Button>
+                            </CardHeader>
+                            <CardContent className="space-y-4">
+                                {formData.items.map((item, index) => (
+                                    <div key={index} className="flex gap-3 items-end">
+                                        <div className="flex-1 space-y-1">
+                                            <Label>Item Name</Label>
+                                            <Input
+                                                placeholder="e.g., Fresh Fish, Maize"
+                                                value={item.name}
+                                                onChange={(e) => updateItem(index, 'name', e.target.value)}
+                                                className="rounded-sm"
+                                                data-testid={`item-name-${index}`}
+                                            />
+                                        </div>
+                                        <div className="w-24 space-y-1">
+                                            <Label>Qty</Label>
+                                            <Input
+                                                type="number"
+                                                min="1"
+                                                value={item.quantity}
+                                                onChange={(e) => updateItem(index, 'quantity', parseInt(e.target.value) || 1)}
+                                                className="rounded-sm"
+                                            />
+                                        </div>
+                                        <div className="w-24 space-y-1">
+                                            <Label>Unit</Label>
+                                            <select
+                                                value={item.unit}
+                                                onChange={(e) => updateItem(index, 'unit', e.target.value)}
+                                                className="w-full h-10 rounded-sm border border-input bg-background px-3 text-sm"
+                                            >
+                                                <option value="kg">kg</option>
+                                                <option value="tonnes">tonnes</option>
+                                                <option value="crates">crates</option>
+                                                <option value="bags">bags</option>
+                                                <option value="units">units</option>
+                                            </select>
+                                        </div>
+                                        <div className="flex items-center gap-2 pb-0.5">
+                                            <label className="flex items-center gap-1 text-xs cursor-pointer">
+                                                <input
+                                                    type="checkbox"
+                                                    checked={item.requires_refrigeration}
+                                                    onChange={(e) => updateItem(index, 'requires_refrigeration', e.target.checked)}
+                                                    className="rounded"
+                                                />
+                                                Cold
+                                            </label>
+                                            {formData.items.length > 1 && (
+                                                <Button 
+                                                    variant="ghost" 
+                                                    size="icon" 
+                                                    className="h-8 w-8"
+                                                    onClick={() => removeItem(index)}
+                                                >
+                                                    <Trash2 className="w-4 h-4 text-muted-foreground" />
+                                                </Button>
+                                            )}
+                                        </div>
+                                    </div>
+                                ))}
+                            </CardContent>
+                        </Card>
+
+                        {/* Locations */}
+                        <Card className="rounded-sm">
+                            <CardHeader>
+                                <CardTitle className="text-lg">Locations</CardTitle>
+                            </CardHeader>
+                            <CardContent className="space-y-6">
+                                <div className="space-y-4">
+                                    <Label className="text-base font-medium">Pickup Location</Label>
+                                    <div className="grid grid-cols-2 gap-4">
+                                        <div className="space-y-1">
+                                            <Label>City *</Label>
+                                            <Input
+                                                placeholder="Lagos"
+                                                value={formData.pickup_location.city}
+                                                onChange={(e) => setFormData({
+                                                    ...formData,
+                                                    pickup_location: { ...formData.pickup_location, city: e.target.value }
+                                                })}
+                                                className="rounded-sm"
+                                                data-testid="pickup-city"
+                                            />
+                                        </div>
+                                        <div className="space-y-1">
+                                            <Label>State</Label>
+                                            <Input
+                                                placeholder="Lagos"
+                                                value={formData.pickup_location.state}
+                                                onChange={(e) => setFormData({
+                                                    ...formData,
+                                                    pickup_location: { ...formData.pickup_location, state: e.target.value }
+                                                })}
+                                                className="rounded-sm"
+                                            />
+                                        </div>
+                                    </div>
+                                    <div className="space-y-1">
+                                        <Label>Address</Label>
+                                        <Input
+                                            placeholder="Full address"
+                                            value={formData.pickup_location.address}
+                                            onChange={(e) => setFormData({
+                                                ...formData,
+                                                pickup_location: { ...formData.pickup_location, address: e.target.value }
+                                            })}
+                                            className="rounded-sm"
+                                        />
+                                    </div>
+                                </div>
+
+                                {(formData.order_type === 'delivery' || formData.order_type === 'bundled') && (
+                                    <div className="space-y-4 pt-4 border-t">
+                                        <Label className="text-base font-medium">Delivery Location</Label>
+                                        <div className="grid grid-cols-2 gap-4">
+                                            <div className="space-y-1">
+                                                <Label>City</Label>
+                                                <Input
+                                                    placeholder="Kaduna"
+                                                    value={formData.delivery_location.city}
+                                                    onChange={(e) => setFormData({
+                                                        ...formData,
+                                                        delivery_location: { ...formData.delivery_location, city: e.target.value }
+                                                    })}
+                                                    className="rounded-sm"
+                                                    data-testid="delivery-city"
+                                                />
+                                            </div>
+                                            <div className="space-y-1">
+                                                <Label>State</Label>
+                                                <Input
+                                                    placeholder="Kaduna"
+                                                    value={formData.delivery_location.state}
+                                                    onChange={(e) => setFormData({
+                                                        ...formData,
+                                                        delivery_location: { ...formData.delivery_location, state: e.target.value }
+                                                    })}
+                                                    className="rounded-sm"
+                                                />
+                                            </div>
+                                        </div>
+                                    </div>
+                                )}
+
+                                {(formData.order_type === 'storage' || formData.order_type === 'bundled') && (
+                                    <div className="space-y-2 pt-4 border-t">
+                                        <Label>Storage Duration (days)</Label>
+                                        <Input
+                                            type="number"
+                                            min="1"
+                                            value={formData.storage_duration_days}
+                                            onChange={(e) => setFormData({
+                                                ...formData,
+                                                storage_duration_days: parseInt(e.target.value) || 1
+                                            })}
+                                            className="rounded-sm w-32"
+                                        />
+                                    </div>
+                                )}
+                            </CardContent>
+                        </Card>
+
+                        {/* Notes */}
+                        <Card className="rounded-sm">
+                            <CardHeader>
+                                <CardTitle className="text-lg">Additional Notes</CardTitle>
+                            </CardHeader>
+                            <CardContent>
+                                <Textarea
+                                    placeholder="Any special requirements or instructions..."
+                                    value={formData.notes}
+                                    onChange={(e) => setFormData({ ...formData, notes: e.target.value })}
+                                    className="rounded-sm"
+                                />
+                            </CardContent>
+                        </Card>
+
+                        <Button 
+                            onClick={findMatches} 
+                            className="w-full rounded-sm h-12"
+                            disabled={matchLoading}
+                            data-testid="find-matches-btn"
+                        >
+                            {matchLoading ? (
+                                <Loader2 className="w-5 h-5 animate-spin" />
+                            ) : (
+                                <>
+                                    <Zap className="w-5 h-5 mr-2" />
+                                    Find Best Matches
+                                </>
+                            )}
+                        </Button>
+                    </div>
+                )}
+
+                {/* Step 2: Matches */}
+                {step === 2 && (
+                    <div className="space-y-6">
+                        <div className="flex items-center justify-between">
+                            <h2 className="font-heading font-bold text-xl">Available Matches</h2>
+                            <Button variant="outline" onClick={() => setStep(1)} className="rounded-sm">
+                                Back to Details
+                            </Button>
+                        </div>
+
+                        {matches.length === 0 ? (
+                            <Card className="rounded-sm">
+                                <CardContent className="py-12 text-center">
+                                    <Package className="w-12 h-12 mx-auto text-muted-foreground mb-4" />
+                                    <h3 className="font-heading font-bold text-lg mb-2">No Matches Found</h3>
+                                    <p className="text-muted-foreground mb-4">
+                                        Try adjusting your requirements or locations.
+                                    </p>
+                                    <Button variant="outline" onClick={() => setStep(1)} className="rounded-sm">
+                                        Edit Order
+                                    </Button>
+                                </CardContent>
+                            </Card>
+                        ) : (
+                            <div className="space-y-4">
+                                {matches.map((match, index) => (
+                                    <Card 
+                                        key={index} 
+                                        className={`rounded-sm cursor-pointer transition-all ${selectedMatch === index ? 'border-primary ring-2 ring-primary/20' : 'hover:border-primary/50'}`}
+                                        onClick={() => setSelectedMatch(index)}
+                                        data-testid={`match-card-${index}`}
+                                    >
+                                        <CardContent className="p-6">
+                                            <div className="flex items-start justify-between">
+                                                <div className="space-y-3">
+                                                    {match.type === 'bundled' ? (
+                                                        <>
+                                                            <div className="flex items-center gap-2">
+                                                                <Badge className="bg-purple-100 text-purple-700">Bundled</Badge>
+                                                                {match.is_trusted && (
+                                                                    <Badge className="badge-gold">
+                                                                        <Shield className="w-3 h-3 mr-1" />
+                                                                        Trusted
+                                                                    </Badge>
+                                                                )}
+                                                            </div>
+                                                            <div className="flex items-center gap-4">
+                                                                <div className="flex items-center gap-2">
+                                                                    <Truck className="w-4 h-4 text-muted-foreground" />
+                                                                    <span>{match.bundle?.vehicle?.name}</span>
+                                                                </div>
+                                                                <ArrowRight className="w-4 h-4 text-muted-foreground" />
+                                                                <div className="flex items-center gap-2">
+                                                                    <Warehouse className="w-4 h-4 text-muted-foreground" />
+                                                                    <span>{match.bundle?.storage?.name}</span>
+                                                                </div>
+                                                            </div>
+                                                            {match.savings > 0 && (
+                                                                <div className="text-sm text-emerald-600 font-medium">
+                                                                    Save {formatNaira(match.savings)} with bundle!
+                                                                </div>
+                                                            )}
+                                                        </>
+                                                    ) : (
+                                                        <>
+                                                            <div className="flex items-center gap-2">
+                                                                <Badge variant="outline">{match.type}</Badge>
+                                                                {match.is_trusted && (
+                                                                    <Badge className="badge-gold">
+                                                                        <Shield className="w-3 h-3 mr-1" />
+                                                                        Trusted
+                                                                    </Badge>
+                                                                )}
+                                                            </div>
+                                                            <div className="font-medium">{match.asset?.name}</div>
+                                                            <div className="text-sm text-muted-foreground">
+                                                                {match.asset?.location?.city}, {match.asset?.location?.state}
+                                                            </div>
+                                                        </>
+                                                    )}
+                                                </div>
+                                                <div className="text-right">
+                                                    <div className="font-heading font-bold text-2xl">
+                                                        {formatNaira(match.estimated_price)}
+                                                    </div>
+                                                    <div className="text-sm text-muted-foreground">estimated</div>
+                                                    {selectedMatch === index && (
+                                                        <CheckCircle2 className="w-6 h-6 text-primary mt-2 ml-auto" />
+                                                    )}
+                                                </div>
+                                            </div>
+                                        </CardContent>
+                                    </Card>
+                                ))}
+                            </div>
+                        )}
+
+                        {matches.length > 0 && (
+                            <Button 
+                                onClick={() => setStep(3)} 
+                                className="w-full rounded-sm h-12"
+                                disabled={selectedMatch === null}
+                                data-testid="continue-to-confirm-btn"
+                            >
+                                Continue to Confirm
+                                <ArrowRight className="w-5 h-5 ml-2" />
+                            </Button>
+                        )}
+                    </div>
+                )}
+
+                {/* Step 3: Confirm */}
+                {step === 3 && (
+                    <div className="space-y-6">
+                        <div className="flex items-center justify-between">
+                            <h2 className="font-heading font-bold text-xl">Confirm Order</h2>
+                            <Button variant="outline" onClick={() => setStep(2)} className="rounded-sm">
+                                Back to Matches
+                            </Button>
+                        </div>
+
+                        <Card className="rounded-sm">
+                            <CardHeader>
+                                <CardTitle>Order Summary</CardTitle>
+                            </CardHeader>
+                            <CardContent className="space-y-4">
+                                <div className="flex justify-between py-2 border-b">
+                                    <span className="text-muted-foreground">Order Type</span>
+                                    <span className="font-medium capitalize">{formData.order_type}</span>
+                                </div>
+                                <div className="flex justify-between py-2 border-b">
+                                    <span className="text-muted-foreground">Items</span>
+                                    <span className="font-medium">
+                                        {formData.items.map(i => `${i.quantity} ${i.unit} ${i.name}`).join(', ')}
+                                    </span>
+                                </div>
+                                <div className="flex justify-between py-2 border-b">
+                                    <span className="text-muted-foreground">Pickup</span>
+                                    <span className="font-medium">{formData.pickup_location.city}</span>
+                                </div>
+                                {formData.delivery_location.city && (
+                                    <div className="flex justify-between py-2 border-b">
+                                        <span className="text-muted-foreground">Delivery</span>
+                                        <span className="font-medium">{formData.delivery_location.city}</span>
+                                    </div>
+                                )}
+                                {selectedMatch !== null && matches[selectedMatch] && (
+                                    <div className="flex justify-between py-2 pt-4 border-t">
+                                        <span className="font-medium">Estimated Total</span>
+                                        <span className="font-heading font-bold text-xl">
+                                            {formatNaira(matches[selectedMatch].estimated_price)}
+                                        </span>
+                                    </div>
+                                )}
+                            </CardContent>
+                        </Card>
+
+                        <Button 
+                            onClick={createOrder} 
+                            className="w-full rounded-sm h-12"
+                            disabled={loading}
+                            data-testid="confirm-order-btn"
+                        >
+                            {loading ? (
+                                <Loader2 className="w-5 h-5 animate-spin" />
+                            ) : (
+                                <>
+                                    <CheckCircle2 className="w-5 h-5 mr-2" />
+                                    Confirm & Create Order
+                                </>
+                            )}
+                        </Button>
+                    </div>
+                )}
+            </div>
+        </DashboardLayout>
+    );
+}
