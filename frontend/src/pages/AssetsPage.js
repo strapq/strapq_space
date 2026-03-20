@@ -35,7 +35,10 @@ const assetTypeIcons = {
     truck: Truck,
     minivan: Truck,
     bike: Bike,
-    drone: Package
+    drone: Package,
+    tanker: Truck,
+    bicycle: Bike,
+    reefer_truck: Thermometer
 };
 
 const assetTypeLabels = {
@@ -44,8 +47,11 @@ const assetTypeLabels = {
     dark_store: 'Dark Store',
     truck: 'Truck',
     minivan: 'Minivan',
-    bike: 'Bike',
-    drone: 'Drone'
+    bike: 'Motorbike',
+    drone: 'Drone',
+    tanker: 'Tanker',
+    bicycle: 'Bicycle',
+    reefer_truck: 'Reefer Truck'
 };
 
 const formatNaira = (amount) => {
@@ -217,7 +223,10 @@ export default function AssetsPage() {
                                         <SelectContent>
                                             <SelectItem value="truck">Truck</SelectItem>
                                             <SelectItem value="minivan">Minivan</SelectItem>
-                                            <SelectItem value="bike">Bike</SelectItem>
+                                            <SelectItem value="tanker">Tanker</SelectItem>
+                                            <SelectItem value="reefer_truck">Reefer Truck (Refrigerated)</SelectItem>
+                                            <SelectItem value="bike">Motorbike</SelectItem>
+                                            <SelectItem value="bicycle">Bicycle</SelectItem>
                                             <SelectItem value="drone">Drone</SelectItem>
                                             <SelectItem value="warehouse">Warehouse</SelectItem>
                                             <SelectItem value="cold_storage">Cold Storage</SelectItem>

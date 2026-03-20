@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import axios from 'axios';
 import { DashboardLayout } from '@/components/layout/DashboardLayout';
+import { useAuth } from '@/contexts/AuthContext';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -19,7 +20,8 @@ import {
     Loader2,
     CheckCircle2,
     Shield,
-    Zap
+    Zap,
+    CreditCard
 } from 'lucide-react';
 import { toast } from 'sonner';
 
@@ -35,11 +37,14 @@ const formatNaira = (amount) => {
 
 export default function NewOrderPage() {
     const navigate = useNavigate();
+    const { user } = useAuth();
     const [step, setStep] = useState(1);
     const [loading, setLoading] = useState(false);
     const [matchLoading, setMatchLoading] = useState(false);
+    const [paymentLoading, setPaymentLoading] = useState(false);
     const [matches, setMatches] = useState([]);
     const [selectedMatch, setSelectedMatch] = useState(null);
+    const [createdOrder, setCreatedOrder] = useState(null);
 
     const [formData, setFormData] = useState({
         order_type: 'delivery',
@@ -96,12 +101,41 @@ export default function NewOrderPage() {
         }
     };
 
-    const createOrder = async () => {
+    const createOrder = async (withPayment = false) => {
         setLoading(true);
         try {
             const response = await axios.post(`${API}/orders`, formData);
-            toast.success(`Order created! Tracking: ${response.data.tracking_code}`);
-            navigate('/orders');
+            const order = response.data;
+            setCreatedOrder(order);
+            
+            if (withPayment && selectedMatch !== null && matches[selectedMatch]) {
+                // Initialize Paystack payment
+                setPaymentLoading(true);
+                try {
+                    const paymentResponse = await axios.post(`${API}/payments/initialize`, {
+                        amount: matches[selectedMatch].estimated_price,
+                        email: user?.email,
+                        callback_url: `${window.location.origin}/payment/callback`,
+                        order_id: order.id,
+                        metadata: {
+                            order_type: formData.order_type,
+                            tracking_code: order.tracking_code
+                        }
+                    });
+                    
+                    // Redirect to Paystack
+                    window.location.href = paymentResponse.data.authorization_url;
+                } catch (paymentError) {
+                    console.error('Payment error:', paymentError);
+                    toast.error('Payment initialization failed. Order created without payment.');
+                    navigate('/orders');
+                } finally {
+                    setPaymentLoading(false);
+                }
+            } else {
+                toast.success(`Order created! Tracking: ${order.tracking_code}`);
+                navigate('/orders');
+            }
         } catch (error) {
             toast.error(error.response?.data?.detail || 'Failed to create order');
         } finally {
@@ -558,21 +592,39 @@ export default function NewOrderPage() {
                             </CardContent>
                         </Card>
 
-                        <Button 
-                            onClick={createOrder} 
-                            className="w-full rounded-sm h-12"
-                            disabled={loading}
-                            data-testid="confirm-order-btn"
-                        >
-                            {loading ? (
-                                <Loader2 className="w-5 h-5 animate-spin" />
-                            ) : (
-                                <>
-                                    <CheckCircle2 className="w-5 h-5 mr-2" />
-                                    Confirm & Create Order
-                                </>
-                            )}
-                        </Button>
+                        <div className="flex flex-col sm:flex-row gap-4">
+                            <Button 
+                                onClick={() => createOrder(true)} 
+                                className="flex-1 rounded-sm h-12 bg-emerald-600 hover:bg-emerald-700"
+                                disabled={loading || paymentLoading}
+                                data-testid="pay-now-btn"
+                            >
+                                {paymentLoading ? (
+                                    <Loader2 className="w-5 h-5 animate-spin" />
+                                ) : (
+                                    <>
+                                        <CreditCard className="w-5 h-5 mr-2" />
+                                        Pay Now with Paystack
+                                    </>
+                                )}
+                            </Button>
+                            <Button 
+                                onClick={() => createOrder(false)} 
+                                variant="outline"
+                                className="flex-1 rounded-sm h-12"
+                                disabled={loading || paymentLoading}
+                                data-testid="confirm-order-btn"
+                            >
+                                {loading ? (
+                                    <Loader2 className="w-5 h-5 animate-spin" />
+                                ) : (
+                                    <>
+                                        <CheckCircle2 className="w-5 h-5 mr-2" />
+                                        Pay Later
+                                    </>
+                                )}
+                            </Button>
+                        </div>
                     </div>
                 )}
             </div>

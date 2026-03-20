@@ -1,4 +1,4 @@
-from fastapi import FastAPI, APIRouter, Depends, HTTPException, status, Header, Query
+from fastapi import FastAPI, APIRouter, Depends, HTTPException, status, Header, Query, Request
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
@@ -12,6 +12,9 @@ from datetime import datetime, timezone, timedelta
 import bcrypt
 import jwt
 import secrets
+import httpx
+import hmac
+import hashlib
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -25,6 +28,10 @@ db = client[os.environ['DB_NAME']]
 JWT_SECRET = os.environ.get('JWT_SECRET', 'strapq-secret-key-change-in-production')
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRATION_HOURS = 24
+
+# Paystack Settings
+PAYSTACK_SECRET_KEY = os.environ.get('PAYSTACK_SECRET_KEY', '')
+PAYSTACK_PUBLIC_KEY = os.environ.get('PAYSTACK_PUBLIC_KEY', '')
 
 # Create the main app
 app = FastAPI(title="strapQ Logistics OS", version="1.0.0")
@@ -79,7 +86,7 @@ class TokenResponse(BaseModel):
     user: UserResponse
 
 # Asset Models
-AssetType = Literal["warehouse", "cold_storage", "dark_store", "truck", "minivan", "bike", "drone"]
+AssetType = Literal["warehouse", "cold_storage", "dark_store", "truck", "minivan", "bike", "drone", "tanker", "bicycle", "reefer_truck"]
 AssetStatus = Literal["available", "busy", "maintenance", "offline"]
 
 class AssetLocation(BaseModel):
@@ -758,6 +765,182 @@ logging.basicConfig(
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
 logger = logging.getLogger(__name__)
+
+# ==================== PAYMENT MODELS ====================
+
+class PaymentInitialize(BaseModel):
+    amount: float  # In Naira
+    email: str
+    callback_url: str
+    order_id: Optional[str] = None
+    metadata: Optional[dict] = None
+
+class PaymentResponse(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    user_id: str
+    order_id: Optional[str]
+    reference: str
+    amount: float
+    status: str  # pending, success, failed
+    payment_type: str  # delivery, storage, subscription
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+# ==================== PAYMENT ENDPOINTS ====================
+
+@api_router.post("/payments/initialize")
+async def initialize_payment(data: PaymentInitialize, user: dict = Depends(get_current_user)):
+    """Initialize a Paystack payment"""
+    if not PAYSTACK_SECRET_KEY:
+        raise HTTPException(status_code=500, detail="Payment not configured. Please add PAYSTACK_SECRET_KEY to environment.")
+    
+    amount_kobo = int(data.amount * 100)  # Convert Naira to Kobo
+    reference = f"stq_{uuid.uuid4().hex[:16]}"
+    
+    async with httpx.AsyncClient() as client:
+        response = await client.post(
+            "https://api.paystack.co/transaction/initialize",
+            headers={
+                "Authorization": f"Bearer {PAYSTACK_SECRET_KEY}",
+                "Content-Type": "application/json"
+            },
+            json={
+                "email": data.email,
+                "amount": amount_kobo,
+                "reference": reference,
+                "callback_url": data.callback_url,
+                "metadata": {
+                    "user_id": user["id"],
+                    "order_id": data.order_id,
+                    **(data.metadata or {})
+                }
+            }
+        )
+        result = response.json()
+    
+    if result.get("status"):
+        # Store payment record
+        payment_record = {
+            "id": str(uuid.uuid4()),
+            "user_id": user["id"],
+            "order_id": data.order_id,
+            "reference": reference,
+            "amount": data.amount,
+            "status": "pending",
+            "payment_type": "order",
+            "created_at": datetime.now(timezone.utc).isoformat()
+        }
+        await db.payments.insert_one(payment_record)
+        
+        return {
+            "authorization_url": result["data"]["authorization_url"],
+            "reference": result["data"]["reference"],
+            "access_code": result["data"]["access_code"]
+        }
+    
+    raise HTTPException(status_code=400, detail=result.get("message", "Payment initialization failed"))
+
+@api_router.get("/payments/verify/{reference}")
+async def verify_payment(reference: str, user: dict = Depends(get_current_user)):
+    """Verify a Paystack payment"""
+    if not PAYSTACK_SECRET_KEY:
+        raise HTTPException(status_code=500, detail="Payment not configured")
+    
+    async with httpx.AsyncClient() as client:
+        response = await client.get(
+            f"https://api.paystack.co/transaction/verify/{reference}",
+            headers={"Authorization": f"Bearer {PAYSTACK_SECRET_KEY}"}
+        )
+        result = response.json()
+    
+    if result.get("status") and result["data"]["status"] == "success":
+        # Update payment record
+        await db.payments.update_one(
+            {"reference": reference},
+            {"$set": {"status": "success", "verified_at": datetime.now(timezone.utc).isoformat()}}
+        )
+        
+        # Update order status if applicable
+        payment = await db.payments.find_one({"reference": reference}, {"_id": 0})
+        if payment and payment.get("order_id"):
+            await db.orders.update_one(
+                {"id": payment["order_id"]},
+                {"$set": {"status": "matched", "paid": True}}
+            )
+        
+        return {
+            "status": "success",
+            "amount": result["data"]["amount"] / 100,  # Convert back to Naira
+            "reference": reference,
+            "paid_at": result["data"]["paid_at"]
+        }
+    
+    # Update payment as failed
+    await db.payments.update_one(
+        {"reference": reference},
+        {"$set": {"status": "failed"}}
+    )
+    
+    return {"status": "failed", "message": "Payment verification failed"}
+
+@api_router.post("/payments/webhook")
+async def paystack_webhook(request: Request):
+    """Handle Paystack webhook events"""
+    if not PAYSTACK_SECRET_KEY:
+        raise HTTPException(status_code=500, detail="Payment not configured")
+    
+    signature = request.headers.get("x-paystack-signature")
+    body = await request.body()
+    
+    # Verify signature
+    computed_signature = hmac.new(
+        PAYSTACK_SECRET_KEY.encode('utf-8'),
+        body,
+        hashlib.sha512
+    ).hexdigest()
+    
+    if not hmac.compare_digest(computed_signature, signature or ""):
+        raise HTTPException(status_code=401, detail="Invalid signature")
+    
+    event = await request.json()
+    
+    if event.get("event") == "charge.success":
+        reference = event["data"]["reference"]
+        
+        # Update payment record
+        await db.payments.update_one(
+            {"reference": reference},
+            {"$set": {"status": "success", "webhook_verified": True}}
+        )
+        
+        # Update order status
+        payment = await db.payments.find_one({"reference": reference}, {"_id": 0})
+        if payment and payment.get("order_id"):
+            await db.orders.update_one(
+                {"id": payment["order_id"]},
+                {"$set": {"status": "matched", "paid": True}}
+            )
+        
+        logger.info(f"Payment successful for reference: {reference}")
+    
+    return {"status": "ok"}
+
+@api_router.get("/payments/history")
+async def get_payment_history(user: dict = Depends(get_current_user)):
+    """Get user's payment history"""
+    payments = await db.payments.find(
+        {"user_id": user["id"]},
+        {"_id": 0}
+    ).sort("created_at", -1).to_list(100)
+    
+    return {"payments": payments}
+
+@api_router.get("/payments/config")
+async def get_payment_config():
+    """Get Paystack public key for frontend"""
+    return {
+        "public_key": PAYSTACK_PUBLIC_KEY,
+        "currency": "NGN"
+    }
 
 @app.on_event("shutdown")
 async def shutdown_db_client():

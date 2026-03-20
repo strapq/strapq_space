@@ -38,7 +38,10 @@ export const assetIcons = {
     dark_store: createCustomIcon('#8B5CF6'),     // Purple
     truck: createCustomIcon('#059669'),          // Green
     minivan: createCustomIcon('#10B981'),        // Light green
+    tanker: createCustomIcon('#EA580C'),         // Orange
+    reefer_truck: createCustomIcon('#0284C7'),   // Sky blue
     bike: createCustomIcon('#F59E0B'),           // Amber
+    bicycle: createCustomIcon('#84CC16'),        // Lime
     drone: createCustomIcon('#EC4899'),          // Pink
     default: createCustomIcon('#64748B'),        // Gray
 };
@@ -91,7 +94,10 @@ export const LogisticsMap = ({
             dark_store: 'Dark Store',
             truck: 'Truck',
             minivan: 'Minivan',
-            bike: 'Bike',
+            tanker: 'Tanker',
+            reefer_truck: 'Reefer Truck',
+            bike: 'Motorbike',
+            bicycle: 'Bicycle',
             drone: 'Drone'
         };
         return labels[type] || type;

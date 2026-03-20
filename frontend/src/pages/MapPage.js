@@ -26,7 +26,10 @@ const assetTypeConfig = {
     all: { label: 'All Assets', icon: Package, color: 'bg-slate-100 text-slate-700' },
     truck: { label: 'Trucks', icon: Truck, color: 'bg-emerald-100 text-emerald-700' },
     minivan: { label: 'Minivans', icon: Truck, color: 'bg-green-100 text-green-700' },
-    bike: { label: 'Bikes', icon: Bike, color: 'bg-amber-100 text-amber-700' },
+    tanker: { label: 'Tankers', icon: Truck, color: 'bg-orange-100 text-orange-700' },
+    reefer_truck: { label: 'Reefer Trucks', icon: Thermometer, color: 'bg-sky-100 text-sky-700' },
+    bike: { label: 'Motorbikes', icon: Bike, color: 'bg-amber-100 text-amber-700' },
+    bicycle: { label: 'Bicycles', icon: Bike, color: 'bg-lime-100 text-lime-700' },
     drone: { label: 'Drones', icon: Package, color: 'bg-pink-100 text-pink-700' },
     warehouse: { label: 'Warehouses', icon: Warehouse, color: 'bg-blue-100 text-blue-700' },
     cold_storage: { label: 'Cold Storage', icon: Thermometer, color: 'bg-cyan-100 text-cyan-700' },
@@ -98,7 +101,10 @@ export default function MapPage() {
         all: assets.length,
         truck: assets.filter(a => a.asset_type === 'truck').length,
         minivan: assets.filter(a => a.asset_type === 'minivan').length,
+        tanker: assets.filter(a => a.asset_type === 'tanker').length,
+        reefer_truck: assets.filter(a => a.asset_type === 'reefer_truck').length,
         bike: assets.filter(a => a.asset_type === 'bike').length,
+        bicycle: assets.filter(a => a.asset_type === 'bicycle').length,
         drone: assets.filter(a => a.asset_type === 'drone').length,
         warehouse: assets.filter(a => a.asset_type === 'warehouse').length,
         cold_storage: assets.filter(a => a.asset_type === 'cold_storage').length,
@@ -156,7 +162,7 @@ export default function MapPage() {
 
                             {/* Asset Type Filter */}
                             <div className="flex flex-wrap gap-2">
-                                {Object.entries(assetTypeConfig).slice(0, 5).map(([key, config]) => (
+                                {Object.entries(assetTypeConfig).slice(0, 8).map(([key, config]) => (
                                     <Button
                                         key={key}
                                         variant={filters.type === key ? 'default' : 'outline'}
