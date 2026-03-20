@@ -1,0 +1,146 @@
+{
+  "identity": {
+    "name": "strapQ",
+    "tone": "Industrial, High-Precision, Interconnected, Robust",
+    "archetype": "The Architect (Swiss Style) + The Performance Pro",
+    "core_metaphor": "The Grid: Organizing the chaos of logistics",
+    "audience": "Nigerian MSMEs, Warehouse Owners, Fleet Operators"
+  },
+  "typography": {
+    "headings": {
+      "family": "Chivo, sans-serif",
+      "weights": ["900", "700"],
+      "usage": "Use Black (900) for Hero titles, Bold (700) for Section headers. Tight tracking (-0.02em)."
+    },
+    "body": {
+      "family": "Manrope, sans-serif",
+      "weights": ["400", "500", "600"],
+      "usage": "Default text. Excellent for data and tabular numbers."
+    },
+    "mono": {
+      "family": "JetBrains Mono, monospace",
+      "usage": "Order IDs, API Keys, Coordinates, Tracking Numbers"
+    },
+    "installation_steps": [
+      "npm install @fontsource/chivo @fontsource/manrope @fontsource/jetbrains-mono"
+    ]
+  },
+  "colors": {
+    "palette": {
+      "background": "#F8FAFC",
+      "foreground": "#0F172A",
+      "primary": "#0F172A",
+      "primary_foreground": "#FFFFFF",
+      "secondary": "#F1F5F9",
+      "secondary_foreground": "#0F172A",
+      "muted": "#F1F5F9",
+      "muted_foreground": "#64748B",
+      "accent": "#F1F5F9",
+      "accent_foreground": "#0F172A",
+      "border": "#E2E8F0",
+      "input": "#E2E8F0",
+      "ring": "#0F172A"
+    },
+    "semantic": {
+      "merchant_accent": "#2563EB",
+      "provider_accent": "#059669",
+      "alert": "#D97706",
+      "success": "#059669",
+      "error": "#DC2626"
+    },
+    "theme_strategy": "Light Mode default for trust/clarity. Context Switcher toggles accent colors (Blue for Merchant, Green for Provider)."
+  },
+  "visual_enhancers": {
+    "borders": "1px solid #E2E8F0. Use 'border-dashed' for pending/in-transit states.",
+    "shadows": "shadow-sm for cards. shadow-xl for floating maps/modals.",
+    "radius": "rounded-sm (2px) or rounded-md (4px). Avoid large rounded corners. Keep it industrial.",
+    "gradients": "No background gradients. Use gradients only for 'Trust Tier' badges or 'Premium' features.",
+    "textures": "Subtle dot-grid pattern in dashboard background (opacity 0.05)."
+  },
+  "layout_strategies": {
+    "dashboard": {
+      "type": "Bento Grid (Dense)",
+      "structure": "Sidebar (Collapsible) + Top Navigation (Context Switcher) + Main Grid",
+      "gap": "gap-4",
+      "padding": "p-6"
+    },
+    "marketing": {
+      "type": "Asymmetric Grid (The Tetris)",
+      "hero_height": "min-h-[90vh]",
+      "container": "max-w-7xl mx-auto"
+    }
+  },
+  "components": {
+    "buttons": {
+      "default": "h-10 px-4 py-2 bg-primary text-white hover:bg-primary/90 rounded-sm font-medium transition-transform active:scale-95",
+      "outline": "border border-input bg-background hover:bg-accent hover:text-accent-foreground",
+      "ghost": "hover:bg-accent hover:text-accent-foreground"
+    },
+    "cards": {
+      "base": "bg-card text-card-foreground border shadow-sm rounded-sm p-6",
+      "interactive": "hover:border-primary/20 transition-colors cursor-pointer"
+    },
+    "inputs": {
+      "base": "flex h-10 w-full rounded-sm border border-input bg-background px-3 py-2 text-sm ring-offset-background file:border-0 file:bg-transparent file:text-sm file:font-medium placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+    },
+    "badges": {
+      "trust_tier_gold": "bg-yellow-100 text-yellow-800 border border-yellow-200",
+      "trust_tier_silver": "bg-slate-100 text-slate-800 border border-slate-200",
+      "status_active": "bg-green-100 text-green-800 border border-green-200",
+      "status_pending": "bg-amber-100 text-amber-800 border border-amber-200"
+    }
+  },
+  "assets": {
+    "image_urls": {
+      "hero": [
+        "https://images.unsplash.com/photo-1601912552080-0fb89fd08042?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjA1MDZ8MHwxfHNlYXJjaHwyfHxtb2Rlcm4lMjBsb2dpc3RpY3MlMjB3YXJlaG91c2UlMjBkcm9uZSUyMGRlbGl2ZXJ5JTIwdHJ1Y2t8ZW58MHx8fHwxNzc0MDIwNzA5fDA&ixlib=rb-4.1.0&q=85",
+        "https://images.unsplash.com/photo-1724735847282-a7983da253bf?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjA1MDZ8MHwxfHNlYXJjaHw0fHxtb2Rlcm4lMjBsb2dpc3RpY3MlMjB3YXJlaG91c2UlMjBkcm9uZSUyMGRlbGl2ZXJ5JTIwdHJ1Y2t8ZW58MHx8fHwxNzc0MDIwNzA5fDA&ixlib=rb-4.1.0&q=85",
+        "https://images.unsplash.com/photo-1770837654811-2a49b9468a89?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjAzNDR8MHwxfHNlYXJjaHwyfHxsb2dpc3RpY3MlMjBjb250YWluZXIlMjB0ZXJtaW5hbCUyMGJ1c3l8ZW58MHx8fHwxNzc0MDIwNzExfDA&ixlib=rb-4.1.0&q=85"
+      ],
+      "fleet": [
+        "https://images.unsplash.com/photo-1681514583222-0579e6835666?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjA1MDZ8MHwxfHNlYXJjaHwxfHxtb2Rlcm4lMjBsb2dpc3RpY3MlMjB3YXJlaG91c2UlMjBkcm9uZSUyMGRlbGl2ZXJ5JTIwdHJ1Y2t8ZW58MHx8fHwxNzc0MDIwNzA5fDA&ixlib=rb-4.1.0&q=85",
+        "https://images.pexels.com/photos/2804929/pexels-photo-2804929.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940"
+      ],
+      "people": [
+        "https://images.unsplash.com/photo-1728892317635-daf62de5c316?crop=entropy&cs=srgb&fm=jpg&ixid=M3w4NjA1NTZ8MHwxfHNlYXJjaHwzfHxkZWxpdmVyeSUyMG1hbiUyMHJpZGluZyUyMGJpa2UlMjBhZnJpY2FuJTIwY2l0eXxlbnwwfHx8fDE3NzQwMjA3MTB8MA&ixlib=rb-4.1.0&q=85",
+        "https://images.pexels.com/photos/7706466/pexels-photo-7706466.jpeg?auto=compress&cs=tinysrgb&dpr=2&h=650&w=940"
+      ],
+      "cargo": [
+         "https://images.unsplash.com/photo-1707407087163-7ab35bca9ffc?crop=entropy&cs=srgb&fm=jpg&ixid=M3w3NDk1NzZ8MHwxfHNlYXJjaHwzfHxjYXJnbyUyMHZhbiUyMGRlbGl2ZXJ5JTIwcGFyY2VsfGVufDB8fHx8MTc3NDAyMDcxMnww&ixlib=rb-4.1.0&q=85"
+      ]
+    },
+    "icons": {
+      "library": "lucide-react",
+      "style": "Stroke width 1.5px. Crisp edges."
+    }
+  },
+  "tech_stack": {
+    "map": "react-leaflet + leaflet (OpenStreetMap)",
+    "animations": "framer-motion",
+    "charts": "recharts",
+    "ui_lib": "shadcn/ui (customized)",
+    "forms": "react-hook-form + zod"
+  },
+  "instructions_to_main_agent": [
+    "INSTALL_DEPENDENCIES: npm install framer-motion react-leaflet leaflet @fontsource/chivo @fontsource/manrope @fontsource/jetbrains-mono clsx tailwind-merge",
+    "THEME_SETUP: Update tailwind.config.js to use the 'Manrope' as default sans font and 'Chivo' for headings.",
+    "MAP_INTEGRATION: Create a reusable 'LogisticsMap' component using react-leaflet. Ensure it handles window resizing correctly.",
+    "CONTEXT_SWITCHER: Implement a global context 'RoleContext' that wraps the app. It should toggle between 'merchant' and 'provider' modes. This toggle should update a 'data-theme' attribute or CSS variable to shift the primary accent color.",
+    "COMPONENTS: Do not use default Shadcn rounded-xl. Override to rounded-sm or rounded-md in index.css or tailwind config.",
+    "Create a 'TrustTierBadge' component that accepts a tier (Gold, Silver, Bronze) and renders the appropriate metallic gradient style.",
+    "Ensure all monetary values are formatted with the Nigerian Naira symbol (₦)."
+  ],
+  "UNIVERSAL_GUIDELINES_FOR_MAIN_AGENT": [
+    "You tend to converge toward generic, 'on distribution' outputs. Avoid this.",
+    "Don't make generic centered layouts. Use grids, diagonals, and negative space.",
+    "Create depth through layered design elements with z-index hierarchy.",
+    "Use glass-morphism effects with backdrop filters (12-24px blur) for floating panels (like the map controls).",
+    "Every interaction needs micro-animations - hover states, transitions.",
+    "Use 2-3x more spacing than feels comfortable.",
+    "Main agent relies on provided image URLs. Missing categories = placeholder text which is FORBIDDEN.",
+    "Components MUST use named exports.",
+    "Pages MUST use default exports.",
+    "Use 'sonner' for toasts.",
+    "All interactive elements MUST include 'data-testid' attribute."
+  ]
+}
