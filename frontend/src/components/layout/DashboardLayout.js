@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '@/contexts/AuthContext';
+import { usePushNotifications } from '@/hooks/usePushNotifications';
 import { Button } from '@/components/ui/button';
 import { 
     Package, 
@@ -16,9 +17,13 @@ import {
     ChevronRight,
     Warehouse,
     Users,
-    Map
+    Map,
+    Bell,
+    BellOff,
+    BellRing
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { toast } from 'sonner';
 
 const merchantNavItems = [
     { path: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
@@ -40,10 +45,58 @@ export const DashboardLayout = ({ children }) => {
     const { user, logout, switchRole, isMerchant } = useAuth();
     const [sidebarOpen, setSidebarOpen] = useState(true);
     const [mobileOpen, setMobileOpen] = useState(false);
+    const [showNotificationPrompt, setShowNotificationPrompt] = useState(false);
     const location = useLocation();
     const navigate = useNavigate();
+    
+    const { 
+        isSupported: pushSupported, 
+        isSubscribed: pushSubscribed, 
+        permission: pushPermission,
+        loading: pushLoading, 
+        subscribe: subscribePush, 
+        unsubscribe: unsubscribePush 
+    } = usePushNotifications();
 
     const navItems = isMerchant ? merchantNavItems : providerNavItems;
+
+    // Show notification prompt on first load if not subscribed
+    useEffect(() => {
+        if (pushSupported && !pushSubscribed && pushPermission === 'default') {
+            const dismissed = localStorage.getItem('strapq_push_dismissed');
+            if (!dismissed) {
+                const timer = setTimeout(() => setShowNotificationPrompt(true), 3000);
+                return () => clearTimeout(timer);
+            }
+        }
+    }, [pushSupported, pushSubscribed, pushPermission]);
+
+    const handleEnableNotifications = async () => {
+        const success = await subscribePush();
+        if (success) {
+            toast.success('Notifications enabled!', { description: "You'll receive alerts for job updates" });
+        } else {
+            toast.error('Could not enable notifications');
+        }
+        setShowNotificationPrompt(false);
+    };
+
+    const dismissNotificationPrompt = () => {
+        localStorage.setItem('strapq_push_dismissed', 'true');
+        setShowNotificationPrompt(false);
+    };
+
+    const toggleNotifications = async () => {
+        if (pushSubscribed) {
+            await unsubscribePush();
+            toast.info('Notifications disabled');
+        } else {
+            const success = await subscribePush();
+            if (success) {
+                toast.success('Notifications enabled!');
+            }
+        }
+    };
 
     const handleLogout = () => {
         logout();
@@ -56,17 +109,67 @@ export const DashboardLayout = ({ children }) => {
 
     return (
         <div className="min-h-screen bg-background" data-role={user?.active_role}>
+            {/* Notification Prompt Banner */}
+            {showNotificationPrompt && (
+                <div className="fixed top-0 left-0 right-0 bg-gradient-to-r from-emerald-600 to-teal-600 text-white py-3 px-4 z-[60] flex items-center justify-between gap-4 shadow-lg" data-testid="push-notification-banner">
+                    <div className="flex items-center gap-3">
+                        <BellRing className="w-5 h-5 animate-pulse" />
+                        <span className="text-sm font-medium">Enable notifications to stay updated on your jobs</span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                        <Button 
+                            size="sm" 
+                            variant="secondary"
+                            onClick={handleEnableNotifications}
+                            disabled={pushLoading}
+                            data-testid="enable-notifications-btn"
+                        >
+                            {pushLoading ? 'Enabling...' : 'Enable'}
+                        </Button>
+                        <Button 
+                            size="sm" 
+                            variant="ghost"
+                            className="text-white hover:bg-white/20"
+                            onClick={dismissNotificationPrompt}
+                            data-testid="dismiss-notifications-btn"
+                        >
+                            <X className="w-4 h-4" />
+                        </Button>
+                    </div>
+                </div>
+            )}
+
             {/* Mobile Header */}
-            <div className="lg:hidden fixed top-0 left-0 right-0 h-16 bg-card border-b z-40 flex items-center justify-between px-4">
+            <div className={cn(
+                "lg:hidden fixed left-0 right-0 h-16 bg-card border-b z-40 flex items-center justify-between px-4",
+                showNotificationPrompt ? "top-12" : "top-0"
+            )}>
                 <Link to="/dashboard" className="flex items-center gap-2">
                     <div className="w-8 h-8 bg-primary rounded-sm flex items-center justify-center">
                         <Package className="w-5 h-5 text-primary-foreground" />
                     </div>
                     <span className="font-heading font-bold text-lg">strapQ</span>
                 </Link>
-                <Button variant="ghost" size="icon" onClick={() => setMobileOpen(!mobileOpen)} data-testid="mobile-menu-toggle">
-                    {mobileOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
-                </Button>
+                <div className="flex items-center gap-2">
+                    {pushSupported && (
+                        <Button 
+                            variant="ghost" 
+                            size="icon" 
+                            onClick={toggleNotifications}
+                            disabled={pushLoading}
+                            data-testid="mobile-notification-toggle"
+                        >
+                            {pushSubscribed ? (
+                                <Bell className="w-5 h-5 text-emerald-600" />
+                            ) : (
+                                <BellOff className="w-5 h-5 text-muted-foreground" />
+                            )}
+                        </Button>
+                    )}
+                    <Button variant="ghost" size="icon" onClick={() => setMobileOpen(!mobileOpen)} data-testid="mobile-menu-toggle">
+                        {mobileOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
+                    </Button>
+                </div>
             </div>
 
             {/* Mobile Sidebar Overlay */}
@@ -90,15 +193,34 @@ export const DashboardLayout = ({ children }) => {
                         </div>
                         {sidebarOpen && <span className="font-heading font-bold text-lg">strapQ</span>}
                     </Link>
-                    <Button 
-                        variant="ghost" 
-                        size="icon" 
-                        className="hidden lg:flex h-8 w-8"
-                        onClick={() => setSidebarOpen(!sidebarOpen)}
-                        data-testid="sidebar-toggle"
-                    >
-                        {sidebarOpen ? <ChevronLeft className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
-                    </Button>
+                    <div className="flex items-center gap-1">
+                        {pushSupported && sidebarOpen && (
+                            <Button 
+                                variant="ghost" 
+                                size="icon" 
+                                className="hidden lg:flex h-8 w-8"
+                                onClick={toggleNotifications}
+                                disabled={pushLoading}
+                                title={pushSubscribed ? 'Notifications enabled' : 'Enable notifications'}
+                                data-testid="desktop-notification-toggle"
+                            >
+                                {pushSubscribed ? (
+                                    <Bell className="w-4 h-4 text-emerald-600" />
+                                ) : (
+                                    <BellOff className="w-4 h-4 text-muted-foreground" />
+                                )}
+                            </Button>
+                        )}
+                        <Button 
+                            variant="ghost" 
+                            size="icon" 
+                            className="hidden lg:flex h-8 w-8"
+                            onClick={() => setSidebarOpen(!sidebarOpen)}
+                            data-testid="sidebar-toggle"
+                        >
+                            {sidebarOpen ? <ChevronLeft className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+                        </Button>
+                    </div>
                 </div>
 
                 {/* Role Switcher */}
@@ -181,7 +303,8 @@ export const DashboardLayout = ({ children }) => {
             {/* Main Content */}
             <main 
                 className={cn(
-                    "min-h-screen pt-16 lg:pt-0 transition-all duration-200",
+                    "min-h-screen transition-all duration-200",
+                    showNotificationPrompt ? "pt-28 lg:pt-12" : "pt-16 lg:pt-0",
                     sidebarOpen ? "lg:pl-64" : "lg:pl-[72px]"
                 )}
             >

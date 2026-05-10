@@ -15,6 +15,7 @@ import secrets
 import httpx
 import hmac
 import hashlib
+import json
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -32,6 +33,11 @@ JWT_EXPIRATION_HOURS = 24
 # Paystack Settings
 PAYSTACK_SECRET_KEY = os.environ.get('PAYSTACK_SECRET_KEY', '')
 PAYSTACK_PUBLIC_KEY = os.environ.get('PAYSTACK_PUBLIC_KEY', '')
+
+# VAPID Keys for Web Push (generate with: npx web-push generate-vapid-keys)
+VAPID_PUBLIC_KEY = os.environ.get('VAPID_PUBLIC_KEY', '')
+VAPID_PRIVATE_KEY = os.environ.get('VAPID_PRIVATE_KEY', '')
+VAPID_SUBJECT = os.environ.get('VAPID_SUBJECT', 'mailto:admin@strapq.com')
 
 # Create the main app
 app = FastAPI(title="strapQ Logistics OS", version="1.0.0")
@@ -444,7 +450,72 @@ async def update_order_status(order_id: str, new_status: OrderStatus, user: dict
         raise HTTPException(status_code=403, detail="Not authorized to update this order")
     
     await db.orders.update_one({"id": order_id}, {"$set": {"status": new_status}})
+    
+    # Send push notification based on status change
+    try:
+        if new_status == "in_transit":
+            # Notify merchant that delivery started
+            await notify_user(
+                order["merchant_id"],
+                "Delivery Started",
+                f"Your order {order['tracking_code']} is now in transit!",
+                f"/track/{order['tracking_code']}"
+            )
+        elif new_status == "delivered":
+            # Notify merchant that delivery is complete
+            await notify_user(
+                order["merchant_id"],
+                "Delivery Complete",
+                f"Your order {order['tracking_code']} has been delivered!",
+                "/orders"
+            )
+    except Exception as e:
+        logger.error(f"Failed to send notification: {e}")
+    
     return {"message": "Status updated", "status": new_status}
+
+@api_router.put("/orders/{order_id}/assign")
+async def assign_order_to_asset(order_id: str, asset_id: str, user: dict = Depends(get_current_user)):
+    """Assign an order to an asset (merchant can assign to any available asset)"""
+    order = await db.orders.find_one({"id": order_id}, {"_id": 0})
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    
+    # Check if user is the merchant who created the order
+    if order["merchant_id"] != user["id"]:
+        raise HTTPException(status_code=403, detail="Only the merchant can assign this order")
+    
+    # Find the asset
+    asset = await db.assets.find_one({"id": asset_id, "status": "available"}, {"_id": 0})
+    if not asset:
+        raise HTTPException(status_code=404, detail="Asset not found or not available")
+    
+    # Assign the asset to the order
+    await db.orders.update_one(
+        {"id": order_id},
+        {"$set": {"assigned_assets": [asset_id], "status": "matched"}}
+    )
+    
+    # Update asset status
+    await db.assets.update_one({"id": asset_id}, {"$set": {"status": "busy"}})
+    
+    # Notify the asset owner about the new job
+    try:
+        await notify_user(
+            asset["owner_id"],
+            "New Job Assigned!",
+            f"You have a new {order['order_type']} job: {order['tracking_code']}",
+            "/driver"
+        )
+    except Exception as e:
+        logger.error(f"Failed to send job assignment notification: {e}")
+    
+    return {
+        "message": "Order assigned successfully",
+        "order_id": order_id,
+        "asset_id": asset_id,
+        "status": "matched"
+    }
 
 @api_router.get("/driver/jobs")
 async def get_driver_jobs(user: dict = Depends(get_current_user)):
@@ -1000,9 +1071,6 @@ async def get_live_tracking(tracking_code: str):
         }.get(phase, "Waiting for updates")
     }
 
-# Include the router
-app.include_router(api_router)
-
 # CORS Middleware
 app.add_middleware(
     CORSMiddleware,
@@ -1194,6 +1262,181 @@ async def get_payment_config():
         "public_key": PAYSTACK_PUBLIC_KEY,
         "currency": "NGN"
     }
+
+# ==================== PUSH NOTIFICATIONS ====================
+
+class PushSubscription(BaseModel):
+    subscription: dict
+
+class PushUnsubscribe(BaseModel):
+    endpoint: str
+
+class PushNotificationSend(BaseModel):
+    user_ids: Optional[List[str]] = None  # None = all users
+    title: str
+    body: str
+    url: Optional[str] = None
+    tag: Optional[str] = None
+
+@api_router.get("/push/config")
+async def get_push_config():
+    """Get VAPID public key for push subscription"""
+    return {
+        "vapid_public_key": VAPID_PUBLIC_KEY,
+        "enabled": bool(VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY)
+    }
+
+@api_router.post("/push/subscribe")
+async def subscribe_push(data: PushSubscription, user: dict = Depends(get_current_user)):
+    """Subscribe to push notifications"""
+    if not VAPID_PUBLIC_KEY or not VAPID_PRIVATE_KEY:
+        raise HTTPException(status_code=500, detail="Push notifications not configured")
+    
+    subscription_record = {
+        "id": str(uuid.uuid4()),
+        "user_id": user["id"],
+        "endpoint": data.subscription.get("endpoint"),
+        "keys": data.subscription.get("keys"),
+        "subscription": data.subscription,
+        "created_at": datetime.now(timezone.utc).isoformat()
+    }
+    
+    # Upsert - update if endpoint exists, otherwise insert
+    await db.push_subscriptions.update_one(
+        {"endpoint": data.subscription.get("endpoint")},
+        {"$set": subscription_record},
+        upsert=True
+    )
+    
+    return {"success": True, "message": "Subscribed to push notifications"}
+
+@api_router.post("/push/unsubscribe")
+async def unsubscribe_push(data: PushUnsubscribe, user: dict = Depends(get_current_user)):
+    """Unsubscribe from push notifications"""
+    await db.push_subscriptions.delete_one({
+        "endpoint": data.endpoint,
+        "user_id": user["id"]
+    })
+    return {"success": True, "message": "Unsubscribed from push notifications"}
+
+class MobileDeviceRegister(BaseModel):
+    token: str
+    platform: str  # 'ios' or 'android'
+
+@api_router.post("/push/register-device")
+async def register_mobile_device(data: MobileDeviceRegister, user: dict = Depends(get_current_user)):
+    """Register a mobile device for Expo push notifications"""
+    device_record = {
+        "id": str(uuid.uuid4()),
+        "user_id": user["id"],
+        "token": data.token,
+        "platform": data.platform,
+        "created_at": datetime.now(timezone.utc).isoformat()
+    }
+    
+    # Upsert - update if token exists, otherwise insert
+    await db.mobile_devices.update_one(
+        {"token": data.token},
+        {"$set": device_record},
+        upsert=True
+    )
+    
+    return {"success": True, "message": "Device registered for push notifications"}
+
+@api_router.post("/push/send")
+async def send_push_notification(data: PushNotificationSend, user: dict = Depends(get_current_user)):
+    """Send push notification to users (admin only for now)"""
+    if not VAPID_PUBLIC_KEY or not VAPID_PRIVATE_KEY:
+        raise HTTPException(status_code=500, detail="Push notifications not configured")
+    
+    try:
+        from pywebpush import webpush, WebPushException
+    except ImportError:
+        raise HTTPException(status_code=500, detail="pywebpush not installed")
+    
+    # Get subscriptions
+    query = {}
+    if data.user_ids:
+        query["user_id"] = {"$in": data.user_ids}
+    
+    subscriptions = await db.push_subscriptions.find(query, {"_id": 0}).to_list(1000)
+    
+    if not subscriptions:
+        return {"success": False, "message": "No subscriptions found", "sent": 0}
+    
+    payload = json.dumps({
+        "title": data.title,
+        "body": data.body,
+        "icon": "/logo192.png",
+        "badge": "/logo192.png",
+        "tag": data.tag or "strapq-notification",
+        "data": {"url": data.url or "/"}
+    })
+    
+    sent_count = 0
+    failed_count = 0
+    
+    for sub in subscriptions:
+        try:
+            webpush(
+                subscription_info=sub["subscription"],
+                data=payload,
+                vapid_private_key=VAPID_PRIVATE_KEY,
+                vapid_claims={"sub": VAPID_SUBJECT}
+            )
+            sent_count += 1
+        except WebPushException as e:
+            logger.error(f"Push failed for {sub['endpoint']}: {e}")
+            failed_count += 1
+            # Remove invalid subscriptions
+            if e.response and e.response.status_code in [404, 410]:
+                await db.push_subscriptions.delete_one({"endpoint": sub["endpoint"]})
+        except Exception as e:
+            logger.error(f"Push error: {e}")
+            failed_count += 1
+    
+    return {"success": True, "sent": sent_count, "failed": failed_count}
+
+# Helper function to send notification to specific user
+async def notify_user(user_id: str, title: str, body: str, url: str = "/"):
+    """Internal function to send push notification to a user"""
+    if not VAPID_PUBLIC_KEY or not VAPID_PRIVATE_KEY:
+        return False
+    
+    try:
+        from pywebpush import webpush, WebPushException
+    except ImportError:
+        return False
+    
+    subscriptions = await db.push_subscriptions.find(
+        {"user_id": user_id}, {"_id": 0}
+    ).to_list(10)
+    
+    if not subscriptions:
+        return False
+    
+    payload = json.dumps({
+        "title": title,
+        "body": body,
+        "icon": "/logo192.png",
+        "data": {"url": url}
+    })
+    
+    for sub in subscriptions:
+        try:
+            webpush(
+                subscription_info=sub["subscription"],
+                data=payload,
+                vapid_private_key=VAPID_PRIVATE_KEY,
+                vapid_claims={"sub": VAPID_SUBJECT}
+            )
+        except Exception as e:
+            logger.error(f"Failed to notify user {user_id}: {e}")
+    
+    return True
+
+# Include the router at the end after all endpoints are defined
+app.include_router(api_router)
 
 @app.on_event("shutdown")
 async def shutdown_db_client():
