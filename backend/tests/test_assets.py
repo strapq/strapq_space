@@ -67,15 +67,15 @@ class TestAssets:
         # Cleanup
         authenticated_client.delete(f"{BASE_URL}/api/assets/{data['id']}")
 
-    def test_get_my_assets(self, authenticated_client):
+    def test_get_assets_includes_created(self, authenticated_client):
         # Create an asset first
         asset_data = {**SAMPLE_ASSET, "name": f"TEST_MyAsset_{uuid.uuid4().hex[:6]}"}
         create_resp = authenticated_client.post(f"{BASE_URL}/api/assets", json=asset_data)
         assert create_resp.status_code == 200
         asset_id = create_resp.json()["id"]
 
-        # Verify in my assets
-        response = authenticated_client.get(f"{BASE_URL}/api/assets/my")
+        # Verify in all assets list
+        response = authenticated_client.get(f"{BASE_URL}/api/assets")
         assert response.status_code == 200
         assets = response.json()
         asset_ids = [a["id"] for a in assets]
@@ -118,7 +118,7 @@ class TestAssets:
         create_resp = authenticated_client.post(f"{BASE_URL}/api/assets", json=asset_data)
         asset_id = create_resp.json()["id"]
 
-        response = authenticated_client.put(f"{BASE_URL}/api/assets/{asset_id}/status?status=busy")
+        response = authenticated_client.put(f"{BASE_URL}/api/assets/{asset_id}/status?new_status=busy")
         assert response.status_code == 200
         assert response.json()["status"] == "busy"
 

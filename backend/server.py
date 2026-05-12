@@ -1,77 +1,90 @@
-from fastapi import FastAPI, APIRouter, Depends, HTTPException, status, Header, Query, Request
-from dotenv import load_dotenv
-from starlette.middleware.cors import CORSMiddleware
-from motor.motor_asyncio import AsyncIOMotorClient
+# /app/backend/server.py
+# strapQ Logistics OS - FastAPI Backend with Supabase PostgreSQL
+
+from fastapi import FastAPI, HTTPException, Depends, Query, Header, Request
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field, EmailStr
+from typing import List, Optional, Dict, Any
+from datetime import datetime, timezone, timedelta
+from passlib.context import CryptContext
+import jwt
+import uuid
 import os
 import logging
-from pathlib import Path
-from pydantic import BaseModel, Field, ConfigDict, EmailStr
-from typing import List, Optional, Literal
-import uuid
-from datetime import datetime, timezone, timedelta
-import bcrypt
-import jwt
+import math
 import secrets
 import httpx
-import hmac
-import hashlib
-import json
+from pathlib import Path
+from dotenv import load_dotenv
+from sqlalchemy import select, update, delete, and_, or_, func
+from sqlalchemy.ext.asyncio import AsyncSession
 
-ROOT_DIR = Path(__file__).parent
-load_dotenv(ROOT_DIR / '.env')
+# Load environment variables
+load_dotenv(Path(__file__).parent / '.env')
 
-# MongoDB connection
-mongo_url = os.environ['MONGO_URL']
-client = AsyncIOMotorClient(mongo_url)
-db = client[os.environ['DB_NAME']]
+# Database imports
+from database import get_db, engine, Base
+from models import (
+    User, Asset, Order, APIKey, Payment, PushSubscription, MobileDevice,
+    OrderLocation, LogisticsPartner, PartnerConnection, WalletTransaction,
+    StorageBooking, AssetType, AssetStatus, OrderStatus, OrderType,
+    TrustTier, PricingModel, RoutingPriority, DeliveryCostBearer
+)
 
-# JWT Settings
-JWT_SECRET = os.environ.get('JWT_SECRET', 'strapq-secret-key-change-in-production')
-JWT_ALGORITHM = "HS256"
-JWT_EXPIRATION_HOURS = 24
+# Push notification imports
+try:
+    from pywebpush import webpush, WebPushException
+    PUSH_AVAILABLE = True
+except ImportError:
+    PUSH_AVAILABLE = False
 
-# Paystack Settings
+# ==================== APP SETUP ====================
+
+app = FastAPI(title="strapQ Logistics OS", version="2.0.0")
+
+# CORS
+app.add_middleware(
+    CORSMiddleware,
+    allow_credentials=True,
+    allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# Password hashing
+pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+
+# JWT Config
+SECRET_KEY = os.environ.get('SECRET_KEY', 'strapq-secret-key-2024')
+ALGORITHM = "HS256"
+ACCESS_TOKEN_EXPIRE_HOURS = 24
+
+# Paystack
 PAYSTACK_SECRET_KEY = os.environ.get('PAYSTACK_SECRET_KEY', '')
 PAYSTACK_PUBLIC_KEY = os.environ.get('PAYSTACK_PUBLIC_KEY', '')
 
-# VAPID Keys for Web Push (generate with: npx web-push generate-vapid-keys)
+# VAPID Keys for Push Notifications
 VAPID_PUBLIC_KEY = os.environ.get('VAPID_PUBLIC_KEY', '')
 VAPID_PRIVATE_KEY = os.environ.get('VAPID_PRIVATE_KEY', '')
 VAPID_SUBJECT = os.environ.get('VAPID_SUBJECT', 'mailto:admin@strapq.com')
 
-# Create the main app
-app = FastAPI(title="strapQ Logistics OS", version="1.0.0")
 
-# Create a router with the /api prefix
-api_router = APIRouter(prefix="/api")
+# ==================== PYDANTIC MODELS ====================
 
-# ==================== MODELS ====================
-
-# User Models
-class UserBase(BaseModel):
+class UserRegister(BaseModel):
     email: EmailStr
+    password: str
     full_name: str
     phone: str
     business_name: Optional[str] = None
 
-class UserCreate(UserBase):
-    password: str
-
 class UserLogin(BaseModel):
     email: EmailStr
     password: str
-
-class User(UserBase):
-    model_config = ConfigDict(extra="ignore")
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    roles: List[str] = Field(default_factory=lambda: ["merchant"])  # merchant, provider
-    active_role: str = "merchant"
-    trust_tier: str = "bronze"  # bronze, silver, gold
-    kyc_verified: bool = False
-    insurance_verified: bool = False
-    rating: float = 0.0
-    total_ratings: int = 0
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 class UserResponse(BaseModel):
     id: str
@@ -83,8 +96,11 @@ class UserResponse(BaseModel):
     active_role: str
     trust_tier: str
     kyc_verified: bool
-    insurance_verified: bool
     rating: float
+    wallet_balance: float
+
+class RoleSwitchRequest(BaseModel):
+    role: str
 
 class TokenResponse(BaseModel):
     access_token: str
@@ -92,128 +108,115 @@ class TokenResponse(BaseModel):
     user: UserResponse
 
 # Asset Models
-AssetType = Literal["warehouse", "cold_storage", "dark_store", "truck", "minivan", "bike", "drone", "tanker", "bicycle", "reefer_truck"]
-AssetStatus = Literal["available", "busy", "maintenance", "offline"]
+class LocationModel(BaseModel):
+    address: Optional[str] = None
+    city: Optional[str] = None
+    state: Optional[str] = None
+    lat: Optional[float] = None
+    lng: Optional[float] = None
 
-class AssetLocation(BaseModel):
-    address: str
-    city: str
-    state: str
-    lat: float
-    lng: float
-
-class AssetCapacity(BaseModel):
-    total_volume: float  # cubic meters
-    available_volume: float
-    total_weight: float  # kg
-    available_weight: float
-
-class AssetBase(BaseModel):
+class AssetCreate(BaseModel):
     name: str
-    asset_type: AssetType
-    location: AssetLocation
-    capacity: AssetCapacity
+    asset_type: str
     description: Optional[str] = None
-    price_per_km: Optional[float] = None  # For vehicles
-    price_per_day: Optional[float] = None  # For storage
-    features: List[str] = Field(default_factory=list)  # e.g., ["refrigerated", "gps_tracking"]
-
-class AssetCreate(AssetBase):
-    pass
-
-class Asset(AssetBase):
-    model_config = ConfigDict(extra="ignore")
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    owner_id: str
-    status: AssetStatus = "available"
-    current_capacity_percent: float = 100.0
-    is_trusted: bool = False
-    temperature: Optional[float] = None  # For cold storage
-    wheeler_type: Optional[int] = None  # 2, 3, 4, 6, 10, 18 wheelers
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    location: Optional[LocationModel] = None
+    # Dimensions for storage
+    length_m: Optional[float] = None
+    width_m: Optional[float] = None
+    height_m: Optional[float] = None
+    # Storage categories
+    storage_category: Optional[str] = None  # agricultural/non_agricultural
+    perishable_type: Optional[str] = None   # perishable/non_perishable
+    # Capacity
+    total_volume: Optional[float] = None
+    total_weight: Optional[float] = None
+    # Pricing
+    price_per_km: Optional[float] = None
+    price_per_day: Optional[float] = None
+    price_per_slot: Optional[float] = None
+    # Features
+    features: Optional[List[str]] = []
+    wheeler_type: Optional[int] = None
+    temperature: Optional[float] = None
 
 class AssetResponse(BaseModel):
     id: str
+    owner_id: str
     name: str
     asset_type: str
-    location: AssetLocation
-    capacity: AssetCapacity
     status: str
-    owner_id: str
-    current_capacity_percent: float
-    is_trusted: bool
+    description: Optional[str]
+    location: Optional[LocationModel]
+    total_volume: float
+    total_weight: float
+    # Slot system
+    total_slots: int
+    available_slots: int
+    booked_slots: int
+    storage_category: Optional[str]
+    perishable_type: Optional[str]
     price_per_km: Optional[float]
     price_per_day: Optional[float]
+    price_per_slot: Optional[float]
     features: List[str]
-    temperature: Optional[float]
-    wheeler_type: Optional[int]
-    description: Optional[str]
+    is_trusted: bool
+    created_at: str
 
-# Order/Booking Models
-OrderStatus = Literal["pending", "matched", "in_transit", "delivered", "cancelled"]
-OrderType = Literal["delivery", "storage", "bundled"]
-
-class OrderItem(BaseModel):
+# Order Models
+class ItemModel(BaseModel):
     name: str
     quantity: int
-    unit: str  # kg, crates, bags, tonnes
-    dimensions: Optional[dict] = None  # {length, width, height}
-    requires_refrigeration: bool = False
+    unit: str
+    weight: Optional[float] = None
+    slots: Optional[int] = None
 
-class OrderBase(BaseModel):
-    order_type: OrderType
-    items: List[OrderItem]
-    pickup_location: AssetLocation
-    delivery_location: Optional[AssetLocation] = None
+class OrderCreate(BaseModel):
+    order_type: str
+    items: List[ItemModel] = []
+    pickup_location: Optional[LocationModel] = None
+    delivery_location: Optional[LocationModel] = None
     storage_duration_days: Optional[int] = None
+    slots_needed: Optional[int] = None
+    # Storage quadrant
+    storage_category: Optional[str] = None
+    perishable_type: Optional[str] = None
     notes: Optional[str] = None
     preferred_date: Optional[str] = None
 
-class OrderCreate(OrderBase):
-    pass
-
-class Order(OrderBase):
-    model_config = ConfigDict(extra="ignore")
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    merchant_id: str
-    status: OrderStatus = "pending"
-    assigned_assets: List[str] = Field(default_factory=list)
-    total_price: float = 0.0
-    estimated_delivery: Optional[str] = None
-    tracking_code: str = Field(default_factory=lambda: f"STQ-{secrets.token_hex(4).upper()}")
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
-
 class OrderResponse(BaseModel):
     id: str
-    order_type: str
-    items: List[OrderItem]
-    pickup_location: AssetLocation
-    delivery_location: Optional[AssetLocation]
-    storage_duration_days: Optional[int]
-    status: str
     merchant_id: str
-    assigned_assets: List[str]
-    total_price: float
+    order_type: str
+    status: str
     tracking_code: str
-    estimated_delivery: Optional[str]
+    items: List[dict]
+    pickup_location: Optional[dict]
+    delivery_location: Optional[dict]
+    storage_duration_days: Optional[int]
+    slots_booked: Optional[int]
+    total_price: float
+    delivery_fee: float
+    assigned_assets: List[str]
     notes: Optional[str]
+    preferred_date: Optional[str]
+    paid: bool
     created_at: str
+
+# Slot Reference Model
+class SlotReferenceResponse(BaseModel):
+    quadrant: str
+    category: str
+    perishable: str
+    reference_text: str
+    examples: List[str]
 
 # API Key Models
 class APIKeyCreate(BaseModel):
     name: str
-    platform: str  # shopify, woocommerce, custom
-
-class APIKey(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    user_id: str
-    name: str
     platform: str
-    key: str = Field(default_factory=lambda: f"stq_live_{secrets.token_hex(24)}")
-    is_active: bool = True
     trusted_partners_only: bool = False
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    routing_priority: str = "cheapest_first"
+    delivery_cost_bearer: str = "customer"
 
 class APIKeyResponse(BaseModel):
     id: str
@@ -221,1223 +224,1815 @@ class APIKeyResponse(BaseModel):
     platform: str
     key: str
     is_active: bool
-    trusted_partners_only: bool
+    routing_priority: str
+    delivery_cost_bearer: str
     created_at: str
 
-# Smart Prompt Models
-class SmartPrompt(BaseModel):
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    user_id: str
-    role: str  # merchant or provider
-    message: str
-    action_type: str  # book_now, list_asset, optimize
-    action_data: dict
-    priority: int = 1
-    is_read: bool = False
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+# Logistics Partner Models
+class CoverageZone(BaseModel):
+    origin_cities: List[str]
+    destination_cities: List[str]
 
-# ==================== AUTH HELPERS ====================
+class LogisticsPartnerCreate(BaseModel):
+    business_name: str
+    description: Optional[str] = None
+    coverage_zones: List[CoverageZone] = []
+    pricing_model: str = "static"
+    static_rates: Optional[Dict[str, float]] = {}
+    base_drop_fee: Optional[float] = 0
+    price_per_km: Optional[float] = 0
+    price_per_slot: Optional[float] = 0
+
+# Wallet Models
+class WalletTopupRequest(BaseModel):
+    amount: float
+
+# Push Models
+class PushSubscribeRequest(BaseModel):
+    subscription: dict
+
+class PushUnsubscribeRequest(BaseModel):
+    endpoint: str
+
+# External Order Model (for E-commerce API)
+class ExternalOrderRequest(BaseModel):
+    origin_address: str
+    origin_city: str
+    origin_state: str
+    destination_address: str
+    destination_city: str
+    destination_state: str
+    items: List[ItemModel]
+    slots_needed: Optional[int] = None
+    customer_email: Optional[str] = None
+
+
+# ==================== HELPER FUNCTIONS ====================
+
+def create_access_token(data: dict, expires_delta: timedelta = None) -> str:
+    to_encode = data.copy()
+    expire = datetime.now(timezone.utc) + (expires_delta or timedelta(hours=ACCESS_TOKEN_EXPIRE_HOURS))
+    to_encode.update({"exp": expire})
+    return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+
+def verify_password(plain: str, hashed: str) -> bool:
+    return pwd_context.verify(plain, hashed)
 
 def hash_password(password: str) -> str:
-    return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
+    return pwd_context.hash(password)
 
-def verify_password(password: str, hashed: str) -> bool:
-    return bcrypt.checkpw(password.encode(), hashed.encode())
+def generate_tracking_code() -> str:
+    return f"STQ-{uuid.uuid4().hex[:8].upper()}"
 
-def create_token(user_id: str) -> str:
-    payload = {
-        "sub": user_id,
-        "exp": datetime.now(timezone.utc) + timedelta(hours=JWT_EXPIRATION_HOURS)
-    }
-    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+def generate_api_key() -> str:
+    return f"stq_{''.join(secrets.token_hex(16))}"
 
-async def get_current_user(authorization: str = Header(None)) -> dict:
-    if not authorization or not authorization.startswith("Bearer "):
+async def get_current_user(
+    authorization: str = Header(None),
+    db: AsyncSession = Depends(get_db)
+) -> User:
+    if not authorization or not authorization.startswith('Bearer '):
         raise HTTPException(status_code=401, detail="Not authenticated")
     
-    token = authorization.split(" ")[1]
+    token = authorization.replace('Bearer ', '')
     try:
-        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
-        user_id = payload.get("sub")
-        user = await db.users.find_one({"id": user_id}, {"_id": 0, "password": 0})
-        if not user:
-            raise HTTPException(status_code=401, detail="User not found")
-        return user
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        user_id = payload.get('sub')
+        if not user_id:
+            raise HTTPException(status_code=401, detail="Invalid token")
     except jwt.ExpiredSignatureError:
         raise HTTPException(status_code=401, detail="Token expired")
     except jwt.InvalidTokenError:
         raise HTTPException(status_code=401, detail="Invalid token")
+    
+    result = await db.execute(select(User).where(User.id == user_id))
+    user = result.scalar_one_or_none()
+    if not user:
+        raise HTTPException(status_code=401, detail="User not found")
+    
+    return user
+
+async def verify_api_key(
+    x_api_key: str = Header(None),
+    db: AsyncSession = Depends(get_db)
+) -> APIKey:
+    if not x_api_key:
+        raise HTTPException(status_code=401, detail="API key required")
+    
+    result = await db.execute(
+        select(APIKey).where(and_(APIKey.key == x_api_key, APIKey.is_active == True))
+    )
+    api_key = result.scalar_one_or_none()
+    if not api_key:
+        raise HTTPException(status_code=401, detail="Invalid API key")
+    
+    return api_key
+
+def calculate_storage_slots(length_m: float, width_m: float, height_m: float) -> dict:
+    """Calculate storage slots with 85% buffer rule"""
+    total_volume = length_m * width_m * height_m
+    raw_slots = int(total_volume / 0.1)  # 0.1 cubic meter per slot
+    available_slots = int(raw_slots * 0.85)  # 85% buffer
+    return {
+        "total_volume": total_volume,
+        "raw_slots": raw_slots,
+        "available_slots": available_slots
+    }
+
+def get_slot_reference(storage_category: str, perishable_type: str) -> SlotReferenceResponse:
+    """Get visual reference for slot capacity based on 4-quadrant system"""
+    quadrants = {
+        ("agricultural", "non_perishable"): {
+            "quadrant": "Q1",
+            "reference_text": "1 Slot holds 2 standard 50kg Bags",
+            "examples": ["Grains", "Beans", "Nuts", "Rice", "Flour"]
+        },
+        ("agricultural", "perishable"): {
+            "quadrant": "Q2",
+            "reference_text": "1 Slot holds 3 standard Plastic Crates",
+            "examples": ["Tomatoes", "Fresh Fruit", "Vegetables", "Yams"]
+        },
+        ("non_agricultural", "non_perishable"): {
+            "quadrant": "Q3",
+            "reference_text": "1 Slot holds 1 Large Carton (or 1 Inverter, 0.25 slot for 1 battery)",
+            "examples": ["Electronics", "Solar Panels", "Spare Parts", "Appliances"]
+        },
+        ("non_agricultural", "perishable"): {
+            "quadrant": "Q4",
+            "reference_text": "1 Slot holds 2 Medium Cartons",
+            "examples": ["Skincare", "Pharmaceuticals", "Cosmetics", "Perishable Goods"]
+        }
+    }
+    
+    key = (storage_category, perishable_type)
+    data = quadrants.get(key, quadrants[("non_agricultural", "non_perishable")])
+    
+    return SlotReferenceResponse(
+        quadrant=data["quadrant"],
+        category=storage_category,
+        perishable=perishable_type,
+        reference_text=data["reference_text"],
+        examples=data["examples"]
+    )
+
+def calculate_distance(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    """Calculate distance between two coordinates in kilometers (Haversine)"""
+    R = 6371  # Earth's radius in km
+    lat1_rad = math.radians(lat1)
+    lat2_rad = math.radians(lat2)
+    delta_lat = math.radians(lat2 - lat1)
+    delta_lng = math.radians(lng2 - lng1)
+    
+    a = math.sin(delta_lat/2)**2 + math.cos(lat1_rad) * math.cos(lat2_rad) * math.sin(delta_lng/2)**2
+    c = 2 * math.atan2(math.sqrt(a), math.sqrt(1-a))
+    
+    return R * c
+
+async def notify_user(user_id: str, title: str, body: str, url: str, db: AsyncSession):
+    """Send push notification to user"""
+    if not PUSH_AVAILABLE or not VAPID_PRIVATE_KEY:
+        return False
+    
+    result = await db.execute(
+        select(PushSubscription).where(PushSubscription.user_id == user_id)
+    )
+    subscriptions = result.scalars().all()
+    
+    for sub in subscriptions:
+        try:
+            webpush(
+                subscription_info=sub.subscription,
+                data=f'{{"title": "{title}", "body": "{body}", "url": "{url}"}}',
+                vapid_private_key=VAPID_PRIVATE_KEY,
+                vapid_claims={"sub": VAPID_SUBJECT}
+            )
+        except WebPushException as e:
+            logger.error(f"Push notification failed: {e}")
+    
+    return True
+
+
+# ==================== DATABASE INIT ====================
+
+@app.on_event("startup")
+async def startup():
+    logger.info("strapQ Backend starting up...")
+    # Tables are created via Alembic migrations
+
+@app.on_event("shutdown")
+async def shutdown():
+    logger.info("strapQ Backend shutting down...")
+
 
 # ==================== AUTH ENDPOINTS ====================
 
-@api_router.post("/auth/register", response_model=TokenResponse)
-async def register(user_data: UserCreate):
-    existing = await db.users.find_one({"email": user_data.email})
-    if existing:
+@app.post("/api/auth/register", response_model=TokenResponse)
+async def register(user_data: UserRegister, db: AsyncSession = Depends(get_db)):
+    # Check if email exists
+    result = await db.execute(select(User).where(User.email == user_data.email))
+    if result.scalar_one_or_none():
         raise HTTPException(status_code=400, detail="Email already registered")
     
-    user = User(**user_data.model_dump(exclude={"password"}))
-    user_dict = user.model_dump()
-    user_dict["password"] = hash_password(user_data.password)
-    user_dict["created_at"] = user_dict["created_at"].isoformat()
+    # Create user
+    user = User(
+        email=user_data.email,
+        password_hash=hash_password(user_data.password),
+        full_name=user_data.full_name,
+        phone=user_data.phone,
+        business_name=user_data.business_name,
+        roles=["merchant"],
+        active_role="merchant"
+    )
+    db.add(user)
+    await db.commit()
+    await db.refresh(user)
     
-    await db.users.insert_one(user_dict)
+    token = create_access_token({"sub": user.id})
     
-    token = create_token(user.id)
     return TokenResponse(
         access_token=token,
-        user=UserResponse(**{k: v for k, v in user_dict.items() if k != "password" and k != "created_at"})
+        user=UserResponse(
+            id=user.id,
+            email=user.email,
+            full_name=user.full_name,
+            phone=user.phone,
+            business_name=user.business_name,
+            roles=user.roles,
+            active_role=user.active_role,
+            trust_tier=user.trust_tier,
+            kyc_verified=user.kyc_verified,
+            rating=user.rating,
+            wallet_balance=user.wallet_balance
+        )
     )
 
-@api_router.post("/auth/login", response_model=TokenResponse)
-async def login(credentials: UserLogin):
-    user = await db.users.find_one({"email": credentials.email}, {"_id": 0})
-    if not user or not verify_password(credentials.password, user["password"]):
+@app.post("/api/auth/login", response_model=TokenResponse)
+async def login(credentials: UserLogin, db: AsyncSession = Depends(get_db)):
+    result = await db.execute(select(User).where(User.email == credentials.email))
+    user = result.scalar_one_or_none()
+    
+    if not user or not verify_password(credentials.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Invalid credentials")
     
-    token = create_token(user["id"])
-    user_response = {k: v for k, v in user.items() if k != "password" and k != "created_at"}
-    return TokenResponse(access_token=token, user=UserResponse(**user_response))
-
-@api_router.get("/auth/me", response_model=UserResponse)
-async def get_me(user: dict = Depends(get_current_user)):
-    return UserResponse(**user)
-
-@api_router.put("/auth/switch-role")
-async def switch_role(user: dict = Depends(get_current_user)):
-    new_role = "provider" if user["active_role"] == "merchant" else "merchant"
+    token = create_access_token({"sub": user.id})
     
-    # Add role if not exists
-    roles = user["roles"]
-    if new_role not in roles:
-        roles.append(new_role)
-    
-    await db.users.update_one(
-        {"id": user["id"]},
-        {"$set": {"active_role": new_role, "roles": roles}}
+    return TokenResponse(
+        access_token=token,
+        user=UserResponse(
+            id=user.id,
+            email=user.email,
+            full_name=user.full_name,
+            phone=user.phone,
+            business_name=user.business_name,
+            roles=user.roles,
+            active_role=user.active_role,
+            trust_tier=user.trust_tier,
+            kyc_verified=user.kyc_verified,
+            rating=user.rating,
+            wallet_balance=user.wallet_balance
+        )
     )
+
+@app.get("/api/auth/me", response_model=UserResponse)
+async def get_me(user: User = Depends(get_current_user)):
+    return UserResponse(
+        id=user.id,
+        email=user.email,
+        full_name=user.full_name,
+        phone=user.phone,
+        business_name=user.business_name,
+        roles=user.roles,
+        active_role=user.active_role,
+        trust_tier=user.trust_tier,
+        kyc_verified=user.kyc_verified,
+        rating=user.rating,
+        wallet_balance=user.wallet_balance
+    )
+
+@app.post("/api/auth/switch-role", response_model=UserResponse)
+async def switch_role(
+    request: RoleSwitchRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    if request.role not in user.roles:
+        # Add new role
+        new_roles = user.roles + [request.role]
+        await db.execute(
+            update(User).where(User.id == user.id).values(roles=new_roles, active_role=request.role)
+        )
+    else:
+        await db.execute(
+            update(User).where(User.id == user.id).values(active_role=request.role)
+        )
     
-    return {"message": f"Switched to {new_role} mode", "active_role": new_role}
+    await db.commit()
+    await db.refresh(user)
+    
+    return UserResponse(
+        id=user.id,
+        email=user.email,
+        full_name=user.full_name,
+        phone=user.phone,
+        business_name=user.business_name,
+        roles=user.roles,
+        active_role=user.active_role,
+        trust_tier=user.trust_tier,
+        kyc_verified=user.kyc_verified,
+        rating=user.rating,
+        wallet_balance=user.wallet_balance
+    )
+
 
 # ==================== ASSET ENDPOINTS ====================
 
-@api_router.post("/assets", response_model=AssetResponse)
-async def create_asset(asset_data: AssetCreate, user: dict = Depends(get_current_user)):
-    asset = Asset(**asset_data.model_dump(), owner_id=user["id"])
-    
-    # Set trusted status based on user trust tier
-    asset.is_trusted = user["trust_tier"] in ["silver", "gold"] and user["kyc_verified"]
-    
-    asset_dict = asset.model_dump()
-    asset_dict["created_at"] = asset_dict["created_at"].isoformat()
-    
-    await db.assets.insert_one(asset_dict)
-    return AssetResponse(**{k: v for k, v in asset_dict.items() if k != "created_at"})
-
-@api_router.get("/assets", response_model=List[AssetResponse])
+@app.get("/api/assets")
 async def get_assets(
     asset_type: Optional[str] = None,
     status: Optional[str] = None,
     city: Optional[str] = None,
-    trusted_only: bool = False,
-    user: dict = Depends(get_current_user)
+    storage_category: Optional[str] = None,
+    perishable_type: Optional[str] = None,
+    db: AsyncSession = Depends(get_db)
 ):
-    query = {}
-    if asset_type:
-        query["asset_type"] = asset_type
-    if status:
-        query["status"] = status
-    if city:
-        query["location.city"] = {"$regex": city, "$options": "i"}
-    if trusted_only:
-        query["is_trusted"] = True
+    query = select(Asset)
     
-    assets = await db.assets.find(query, {"_id": 0}).to_list(100)
-    return [AssetResponse(**{k: v for k, v in a.items() if k != "created_at"}) for a in assets]
+    if asset_type:
+        query = query.where(Asset.asset_type == asset_type)
+    if status:
+        query = query.where(Asset.status == status)
+    if city:
+        query = query.where(Asset.city == city)
+    if storage_category:
+        query = query.where(Asset.storage_category == storage_category)
+    if perishable_type:
+        query = query.where(Asset.perishable_type == perishable_type)
+    
+    result = await db.execute(query)
+    assets = result.scalars().all()
+    
+    return [{
+        "id": a.id,
+        "owner_id": a.owner_id,
+        "name": a.name,
+        "asset_type": a.asset_type,
+        "status": a.status,
+        "description": a.description,
+        "location": {
+            "address": a.address,
+            "city": a.city,
+            "state": a.state,
+            "lat": a.lat,
+            "lng": a.lng
+        } if a.city else None,
+        "total_volume": a.total_volume,
+        "total_weight": a.total_weight,
+        "total_slots": a.total_slots,
+        "available_slots": a.available_slots,
+        "booked_slots": a.booked_slots,
+        "storage_category": a.storage_category,
+        "perishable_type": a.perishable_type,
+        "price_per_km": a.price_per_km,
+        "price_per_day": a.price_per_day,
+        "price_per_slot": a.price_per_slot,
+        "features": a.features or [],
+        "is_trusted": a.is_trusted,
+        "created_at": a.created_at.isoformat() if a.created_at else None
+    } for a in assets]
 
-@api_router.get("/assets/my", response_model=List[AssetResponse])
-async def get_my_assets(user: dict = Depends(get_current_user)):
-    assets = await db.assets.find({"owner_id": user["id"]}, {"_id": 0}).to_list(100)
-    return [AssetResponse(**{k: v for k, v in a.items() if k != "created_at"}) for a in assets]
+@app.post("/api/assets")
+async def create_asset(
+    asset_data: AssetCreate,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    # Ensure user has provider role
+    if "provider" not in user.roles:
+        new_roles = user.roles + ["provider"]
+        await db.execute(
+            update(User).where(User.id == user.id).values(roles=new_roles)
+        )
+    
+    # Calculate slots for storage assets
+    total_slots = 0
+    available_slots = 0
+    if asset_data.asset_type in ["warehouse", "dark_store", "cold_storage"]:
+        if asset_data.length_m and asset_data.width_m and asset_data.height_m:
+            slot_data = calculate_storage_slots(
+                asset_data.length_m,
+                asset_data.width_m,
+                asset_data.height_m
+            )
+            total_slots = slot_data["raw_slots"]
+            available_slots = slot_data["available_slots"]
+    
+    asset = Asset(
+        owner_id=user.id,
+        name=asset_data.name,
+        asset_type=asset_data.asset_type,
+        description=asset_data.description,
+        address=asset_data.location.address if asset_data.location else None,
+        city=asset_data.location.city if asset_data.location else None,
+        state=asset_data.location.state if asset_data.location else None,
+        lat=asset_data.location.lat if asset_data.location else None,
+        lng=asset_data.location.lng if asset_data.location else None,
+        length_m=asset_data.length_m,
+        width_m=asset_data.width_m,
+        height_m=asset_data.height_m,
+        total_slots=total_slots,
+        available_slots=available_slots,
+        storage_category=asset_data.storage_category,
+        perishable_type=asset_data.perishable_type,
+        total_volume=asset_data.total_volume or 0,
+        total_weight=asset_data.total_weight or 0,
+        price_per_km=asset_data.price_per_km,
+        price_per_day=asset_data.price_per_day,
+        price_per_slot=asset_data.price_per_slot,
+        features=asset_data.features or [],
+        wheeler_type=asset_data.wheeler_type,
+        temperature=asset_data.temperature
+    )
+    
+    db.add(asset)
+    await db.commit()
+    await db.refresh(asset)
+    
+    return {
+        "id": asset.id,
+        "owner_id": asset.owner_id,
+        "name": asset.name,
+        "asset_type": asset.asset_type,
+        "status": asset.status,
+        "total_slots": asset.total_slots,
+        "available_slots": asset.available_slots,
+        "storage_category": asset.storage_category,
+        "perishable_type": asset.perishable_type,
+        "message": "Asset created successfully"
+    }
 
-@api_router.get("/assets/{asset_id}", response_model=AssetResponse)
-async def get_asset(asset_id: str, user: dict = Depends(get_current_user)):
-    asset = await db.assets.find_one({"id": asset_id}, {"_id": 0})
+@app.get("/api/assets/{asset_id}")
+async def get_asset(asset_id: str, db: AsyncSession = Depends(get_db)):
+    result = await db.execute(select(Asset).where(Asset.id == asset_id))
+    asset = result.scalar_one_or_none()
     if not asset:
         raise HTTPException(status_code=404, detail="Asset not found")
-    return AssetResponse(**{k: v for k, v in asset.items() if k != "created_at"})
-
-@api_router.put("/assets/{asset_id}/status")
-async def update_asset_status(asset_id: str, status: AssetStatus, user: dict = Depends(get_current_user)):
-    asset = await db.assets.find_one({"id": asset_id, "owner_id": user["id"]})
-    if not asset:
-        raise HTTPException(status_code=404, detail="Asset not found or unauthorized")
     
-    await db.assets.update_one({"id": asset_id}, {"$set": {"status": status}})
-    return {"message": "Status updated", "status": status}
+    return {
+        "id": asset.id,
+        "owner_id": asset.owner_id,
+        "name": asset.name,
+        "asset_type": asset.asset_type,
+        "status": asset.status,
+        "description": asset.description,
+        "location": {
+            "address": asset.address,
+            "city": asset.city,
+            "state": asset.state,
+            "lat": asset.lat,
+            "lng": asset.lng
+        } if asset.city else None,
+        "total_volume": asset.total_volume,
+        "total_slots": asset.total_slots,
+        "available_slots": asset.available_slots,
+        "booked_slots": asset.booked_slots,
+        "storage_category": asset.storage_category,
+        "perishable_type": asset.perishable_type,
+        "price_per_km": asset.price_per_km,
+        "price_per_day": asset.price_per_day,
+        "price_per_slot": asset.price_per_slot,
+        "features": asset.features or [],
+        "is_trusted": asset.is_trusted
+    }
 
-@api_router.delete("/assets/{asset_id}")
-async def delete_asset(asset_id: str, user: dict = Depends(get_current_user)):
-    result = await db.assets.delete_one({"id": asset_id, "owner_id": user["id"]})
-    if result.deleted_count == 0:
-        raise HTTPException(status_code=404, detail="Asset not found or unauthorized")
-    return {"message": "Asset deleted"}
-
-# ==================== ORDER ENDPOINTS ====================
-
-@api_router.post("/orders", response_model=OrderResponse)
-async def create_order(order_data: OrderCreate, user: dict = Depends(get_current_user)):
-    order = Order(**order_data.model_dump(), merchant_id=user["id"])
-    
-    # Calculate estimated price (simplified heuristic)
-    total_weight = sum(item.quantity for item in order_data.items)
-    if order_data.order_type == "delivery":
-        order.total_price = total_weight * 500  # ₦500 per unit
-    elif order_data.order_type == "storage":
-        order.total_price = total_weight * 200 * (order_data.storage_duration_days or 1)
-    else:  # bundled
-        order.total_price = total_weight * 600
-    
-    order_dict = order.model_dump()
-    order_dict["created_at"] = order_dict["created_at"].isoformat()
-    
-    await db.orders.insert_one(order_dict)
-    
-    response_dict = {k: v for k, v in order_dict.items()}
-    response_dict["created_at"] = order_dict["created_at"]
-    return OrderResponse(**response_dict)
-
-@api_router.get("/orders", response_model=List[OrderResponse])
-async def get_orders(
-    status: Optional[str] = None,
-    order_type: Optional[str] = None,
-    user: dict = Depends(get_current_user)
+@app.put("/api/assets/{asset_id}")
+async def update_asset(
+    asset_id: str,
+    asset_data: AssetCreate,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
 ):
-    query = {"merchant_id": user["id"]}
-    if status:
-        query["status"] = status
-    if order_type:
-        query["order_type"] = order_type
+    result = await db.execute(
+        select(Asset).where(and_(Asset.id == asset_id, Asset.owner_id == user.id))
+    )
+    asset = result.scalar_one_or_none()
+    if not asset:
+        raise HTTPException(status_code=404, detail="Asset not found or not authorized")
     
-    orders = await db.orders.find(query, {"_id": 0}).to_list(100)
-    return [OrderResponse(**o) for o in orders]
+    # Update fields
+    update_data = {
+        "name": asset_data.name,
+        "description": asset_data.description,
+        "features": asset_data.features or []
+    }
+    
+    if asset_data.location:
+        update_data.update({
+            "address": asset_data.location.address,
+            "city": asset_data.location.city,
+            "state": asset_data.location.state,
+            "lat": asset_data.location.lat,
+            "lng": asset_data.location.lng
+        })
+    
+    if asset_data.price_per_km:
+        update_data["price_per_km"] = asset_data.price_per_km
+    if asset_data.price_per_day:
+        update_data["price_per_day"] = asset_data.price_per_day
+    if asset_data.price_per_slot:
+        update_data["price_per_slot"] = asset_data.price_per_slot
+    
+    await db.execute(update(Asset).where(Asset.id == asset_id).values(**update_data))
+    await db.commit()
+    
+    return {"message": "Asset updated", "id": asset_id}
 
-@api_router.get("/orders/{order_id}", response_model=OrderResponse)
-async def get_order(order_id: str, user: dict = Depends(get_current_user)):
-    order = await db.orders.find_one({"id": order_id}, {"_id": 0})
-    if not order:
-        raise HTTPException(status_code=404, detail="Order not found")
-    return OrderResponse(**order)
+@app.delete("/api/assets/{asset_id}")
+async def delete_asset(
+    asset_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    result = await db.execute(
+        select(Asset).where(and_(Asset.id == asset_id, Asset.owner_id == user.id))
+    )
+    asset = result.scalar_one_or_none()
+    if not asset:
+        raise HTTPException(status_code=404, detail="Asset not found or not authorized")
+    
+    await db.execute(delete(Asset).where(Asset.id == asset_id))
+    await db.commit()
+    
+    return {"message": "Asset deleted", "id": asset_id}
 
-@api_router.put("/orders/{order_id}/status")
-async def update_order_status(order_id: str, new_status: OrderStatus, user: dict = Depends(get_current_user)):
-    """Update order status (for providers with assigned assets)"""
-    order = await db.orders.find_one({"id": order_id}, {"_id": 0})
-    if not order:
-        raise HTTPException(status_code=404, detail="Order not found")
+@app.put("/api/assets/{asset_id}/status")
+async def update_asset_status(
+    asset_id: str,
+    new_status: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    result = await db.execute(
+        select(Asset).where(and_(Asset.id == asset_id, Asset.owner_id == user.id))
+    )
+    asset = result.scalar_one_or_none()
+    if not asset:
+        raise HTTPException(status_code=404, detail="Asset not found")
     
-    # Check if user is merchant or provider with assigned asset
-    is_merchant = order["merchant_id"] == user["id"]
-    is_provider = False
-    if order.get("assigned_assets"):
-        asset = await db.assets.find_one(
-            {"id": {"$in": order["assigned_assets"]}, "owner_id": user["id"]},
-            {"_id": 0}
-        )
-        is_provider = asset is not None
-    
-    if not is_merchant and not is_provider:
-        raise HTTPException(status_code=403, detail="Not authorized to update this order")
-    
-    await db.orders.update_one({"id": order_id}, {"$set": {"status": new_status}})
-    
-    # Send push notification based on status change
-    try:
-        if new_status == "in_transit":
-            # Notify merchant that delivery started
-            await notify_user(
-                order["merchant_id"],
-                "Delivery Started",
-                f"Your order {order['tracking_code']} is now in transit!",
-                f"/track/{order['tracking_code']}"
-            )
-        elif new_status == "delivered":
-            # Notify merchant that delivery is complete
-            await notify_user(
-                order["merchant_id"],
-                "Delivery Complete",
-                f"Your order {order['tracking_code']} has been delivered!",
-                "/orders"
-            )
-    except Exception as e:
-        logger.error(f"Failed to send notification: {e}")
+    await db.execute(update(Asset).where(Asset.id == asset_id).values(status=new_status))
+    await db.commit()
     
     return {"message": "Status updated", "status": new_status}
 
-@api_router.put("/orders/{order_id}/assign")
-async def assign_order_to_asset(order_id: str, asset_id: str, user: dict = Depends(get_current_user)):
-    """Assign an order to an asset (merchant can assign to any available asset)"""
-    order = await db.orders.find_one({"id": order_id}, {"_id": 0})
+
+# ==================== SLOT REFERENCE ENDPOINT ====================
+
+@app.get("/api/slots/reference")
+async def get_slot_reference_endpoint(
+    storage_category: str = Query(..., description="agricultural or non_agricultural"),
+    perishable_type: str = Query(..., description="perishable or non_perishable")
+):
+    """Get visual reference for slot capacity based on 4-quadrant categorization"""
+    return get_slot_reference(storage_category, perishable_type)
+
+
+# ==================== ORDER ENDPOINTS ====================
+
+@app.get("/api/orders")
+async def get_orders(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    result = await db.execute(
+        select(Order).where(Order.merchant_id == user.id).order_by(Order.created_at.desc())
+    )
+    orders = result.scalars().all()
+    
+    return [{
+        "id": o.id,
+        "merchant_id": o.merchant_id,
+        "order_type": o.order_type,
+        "status": o.status,
+        "tracking_code": o.tracking_code,
+        "items": o.items or [],
+        "pickup_location": {
+            "address": o.pickup_address,
+            "city": o.pickup_city,
+            "state": o.pickup_state,
+            "lat": o.pickup_lat,
+            "lng": o.pickup_lng
+        } if o.pickup_city else None,
+        "delivery_location": {
+            "address": o.delivery_address,
+            "city": o.delivery_city,
+            "state": o.delivery_state,
+            "lat": o.delivery_lat,
+            "lng": o.delivery_lng
+        } if o.delivery_city else None,
+        "storage_duration_days": o.storage_duration_days,
+        "slots_booked": o.slots_booked,
+        "total_price": o.total_price,
+        "delivery_fee": o.delivery_fee,
+        "assigned_assets": o.assigned_assets or [],
+        "notes": o.notes,
+        "preferred_date": o.preferred_date,
+        "paid": o.paid,
+        "created_at": o.created_at.isoformat() if o.created_at else None
+    } for o in orders]
+
+@app.post("/api/orders")
+async def create_order(
+    order_data: OrderCreate,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    tracking_code = generate_tracking_code()
+    
+    # Calculate price
+    total_price = 0
+    if order_data.order_type == "storage" and order_data.slots_needed:
+        # Default rate: 500 per slot per day
+        total_price = order_data.slots_needed * 500 * (order_data.storage_duration_days or 1)
+    
+    order = Order(
+        merchant_id=user.id,
+        order_type=order_data.order_type,
+        tracking_code=tracking_code,
+        items=[item.dict() for item in order_data.items],
+        pickup_address=order_data.pickup_location.address if order_data.pickup_location else None,
+        pickup_city=order_data.pickup_location.city if order_data.pickup_location else None,
+        pickup_state=order_data.pickup_location.state if order_data.pickup_location else None,
+        pickup_lat=order_data.pickup_location.lat if order_data.pickup_location else None,
+        pickup_lng=order_data.pickup_location.lng if order_data.pickup_location else None,
+        delivery_address=order_data.delivery_location.address if order_data.delivery_location else None,
+        delivery_city=order_data.delivery_location.city if order_data.delivery_location else None,
+        delivery_state=order_data.delivery_location.state if order_data.delivery_location else None,
+        delivery_lat=order_data.delivery_location.lat if order_data.delivery_location else None,
+        delivery_lng=order_data.delivery_location.lng if order_data.delivery_location else None,
+        storage_duration_days=order_data.storage_duration_days,
+        slots_booked=order_data.slots_needed,
+        total_price=total_price,
+        notes=order_data.notes,
+        preferred_date=order_data.preferred_date
+    )
+    
+    db.add(order)
+    await db.commit()
+    await db.refresh(order)
+    
+    return {
+        "id": order.id,
+        "tracking_code": order.tracking_code,
+        "status": order.status,
+        "total_price": order.total_price,
+        "message": "Order created successfully"
+    }
+
+@app.post("/api/orders/match")
+async def match_order(
+    order_data: OrderCreate,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Find matching assets for an order with quadrant filtering"""
+    
+    # Build query based on order type and categories
+    query = select(Asset).where(Asset.status == "available")
+    
+    if order_data.order_type == "storage":
+        query = query.where(Asset.asset_type.in_(["warehouse", "dark_store", "cold_storage"]))
+        
+        # Apply 4-quadrant filter
+        if order_data.storage_category:
+            query = query.where(Asset.storage_category == order_data.storage_category)
+        if order_data.perishable_type:
+            query = query.where(Asset.perishable_type == order_data.perishable_type)
+        
+        # Filter by available slots
+        if order_data.slots_needed:
+            query = query.where(Asset.available_slots >= order_data.slots_needed)
+    else:
+        # Delivery order
+        query = query.where(Asset.asset_type.in_(["truck", "minivan", "bike", "drone", "tanker"]))
+    
+    # Location filter
+    if order_data.pickup_location and order_data.pickup_location.city:
+        query = query.where(Asset.city == order_data.pickup_location.city)
+    
+    result = await db.execute(query.limit(10))
+    assets = result.scalars().all()
+    
+    matches = []
+    for asset in assets:
+        match_data = {
+            "asset_id": asset.id,
+            "name": asset.name,
+            "asset_type": asset.asset_type,
+            "location": {
+                "city": asset.city,
+                "state": asset.state,
+                "lat": asset.lat,
+                "lng": asset.lng
+            },
+            "is_trusted": asset.is_trusted,
+            "available_slots": asset.available_slots,
+            "price_per_slot": asset.price_per_slot,
+            "price_per_day": asset.price_per_day
+        }
+        
+        # Calculate estimated price
+        if order_data.order_type == "storage" and order_data.slots_needed:
+            price = (asset.price_per_slot or 500) * order_data.slots_needed * (order_data.storage_duration_days or 1)
+            match_data["estimated_price"] = price
+            
+            # Get slot reference
+            if asset.storage_category and asset.perishable_type:
+                ref = get_slot_reference(asset.storage_category, asset.perishable_type)
+                match_data["slot_reference"] = ref.reference_text
+        
+        matches.append(match_data)
+    
+    # Sort by trusted status and price
+    matches.sort(key=lambda x: (-x.get("is_trusted", False), x.get("estimated_price", 0)))
+    
+    return {"matches": matches, "count": len(matches)}
+
+@app.put("/api/orders/{order_id}/status")
+async def update_order_status(
+    order_id: str,
+    new_status: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    result = await db.execute(select(Order).where(Order.id == order_id))
+    order = result.scalar_one_or_none()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
     
-    # Check if user is the merchant who created the order
-    if order["merchant_id"] != user["id"]:
-        raise HTTPException(status_code=403, detail="Only the merchant can assign this order")
+    # Check authorization
+    is_merchant = order.merchant_id == user.id
+    is_provider = False
     
-    # Find the asset
-    asset = await db.assets.find_one({"id": asset_id, "status": "available"}, {"_id": 0})
+    if order.assigned_assets:
+        provider_check = await db.execute(
+            select(Asset).where(and_(
+                Asset.id.in_(order.assigned_assets),
+                Asset.owner_id == user.id
+            ))
+        )
+        is_provider = provider_check.scalar_one_or_none() is not None
+    
+    if not is_merchant and not is_provider:
+        raise HTTPException(status_code=403, detail="Not authorized")
+    
+    await db.execute(update(Order).where(Order.id == order_id).values(status=new_status))
+    await db.commit()
+    
+    # Send notification
+    if new_status == "in_transit":
+        await notify_user(order.merchant_id, "Delivery Started",
+            f"Your order {order.tracking_code} is now in transit!", f"/track/{order.tracking_code}", db)
+    elif new_status == "delivered":
+        await notify_user(order.merchant_id, "Delivery Complete",
+            f"Your order {order.tracking_code} has been delivered!", "/orders", db)
+    
+    return {"message": "Status updated", "status": new_status}
+
+@app.put("/api/orders/{order_id}/assign")
+async def assign_order(
+    order_id: str,
+    asset_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    result = await db.execute(select(Order).where(Order.id == order_id))
+    order = result.scalar_one_or_none()
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    
+    if order.merchant_id != user.id:
+        raise HTTPException(status_code=403, detail="Only merchant can assign")
+    
+    asset_result = await db.execute(
+        select(Asset).where(and_(Asset.id == asset_id, Asset.status == "available"))
+    )
+    asset = asset_result.scalar_one_or_none()
     if not asset:
         raise HTTPException(status_code=404, detail="Asset not found or not available")
     
-    # Assign the asset to the order
-    await db.orders.update_one(
-        {"id": order_id},
-        {"$set": {"assigned_assets": [asset_id], "status": "matched"}}
-    )
+    # Assign
+    await db.execute(update(Order).where(Order.id == order_id).values(
+        assigned_assets=[asset_id], status="matched"
+    ))
+    await db.execute(update(Asset).where(Asset.id == asset_id).values(status="busy"))
+    await db.commit()
     
-    # Update asset status
-    await db.assets.update_one({"id": asset_id}, {"$set": {"status": "busy"}})
+    # Notify provider
+    await notify_user(asset.owner_id, "New Job Assigned!",
+        f"You have a new {order.order_type} job: {order.tracking_code}", "/driver", db)
     
-    # Notify the asset owner about the new job
-    try:
-        await notify_user(
-            asset["owner_id"],
-            "New Job Assigned!",
-            f"You have a new {order['order_type']} job: {order['tracking_code']}",
-            "/driver"
-        )
-    except Exception as e:
-        logger.error(f"Failed to send job assignment notification: {e}")
-    
-    return {
-        "message": "Order assigned successfully",
-        "order_id": order_id,
-        "asset_id": asset_id,
-        "status": "matched"
-    }
+    return {"message": "Order assigned", "asset_id": asset_id, "status": "matched"}
 
-@api_router.get("/driver/jobs")
-async def get_driver_jobs(user: dict = Depends(get_current_user)):
-    """Get all jobs assigned to the driver's assets"""
-    # Get user's asset IDs
-    assets = await db.assets.find({"owner_id": user["id"]}, {"_id": 0, "id": 1}).to_list(100)
-    asset_ids = [a["id"] for a in assets]
-    
-    if not asset_ids:
-        return {"jobs": [], "stats": {"total": 0, "in_transit": 0, "completed": 0, "earnings": 0}}
-    
-    # Get orders where user's assets are assigned
-    orders = await db.orders.find(
-        {"assigned_assets": {"$in": asset_ids}},
-        {"_id": 0}
-    ).sort("created_at", -1).to_list(100)
-    
-    # Calculate stats
-    total = len(orders)
-    in_transit = len([o for o in orders if o["status"] == "in_transit"])
-    completed = len([o for o in orders if o["status"] == "delivered"])
-    earnings = sum(o.get("total_price", 0) * 0.85 for o in orders if o["status"] == "delivered")
-    
-    return {
-        "jobs": orders,
-        "stats": {
-            "total": total,
-            "in_transit": in_transit,
-            "completed": completed,
-            "earnings": earnings
-        }
-    }
-
-@api_router.get("/orders/track/{tracking_code}")
-async def track_order(tracking_code: str):
-    order = await db.orders.find_one({"tracking_code": tracking_code}, {"_id": 0})
-    if not order:
-        raise HTTPException(status_code=404, detail="Order not found")
-    return {
-        "tracking_code": order["tracking_code"],
-        "status": order["status"],
-        "order_type": order["order_type"],
-        "estimated_delivery": order.get("estimated_delivery")
-    }
-
-# ==================== HEURISTIC MATCHER ====================
-
-@api_router.post("/match")
-async def find_matches(order_data: OrderCreate, user: dict = Depends(get_current_user)):
-    """
-    The Heuristic Matcher - finds optimal assets for an order
-    Prioritizes bundled logistics and top-up jobs
-    """
-    matches = []
-    
-    # Calculate total volume/weight needed
-    total_weight = sum(item.quantity for item in order_data.items)
-    requires_cold = any(item.requires_refrigeration for item in order_data.items)
-    
-    # Build query for assets
-    pickup_city = order_data.pickup_location.city
-    
-    if order_data.order_type == "delivery":
-        # Find vehicles
-        vehicle_query = {
-            "asset_type": {"$in": ["truck", "minivan", "bike", "drone"]},
-            "status": "available",
-            "location.city": {"$regex": pickup_city, "$options": "i"}
-        }
-        if requires_cold:
-            vehicle_query["features"] = "refrigerated"
-        
-        vehicles = await db.assets.find(vehicle_query, {"_id": 0}).to_list(10)
-        
-        for v in vehicles:
-            if v["capacity"]["available_weight"] >= total_weight:
-                price = (v.get("price_per_km") or 100) * 50  # Estimated 50km
-                matches.append({
-                    "asset": AssetResponse(**{k: val for k, val in v.items() if k != "created_at"}),
-                    "type": "vehicle",
-                    "estimated_price": price,
-                    "capacity_match": min(100, (v["capacity"]["available_weight"] / total_weight) * 100),
-                    "is_trusted": v.get("is_trusted", False)
-                })
-    
-    elif order_data.order_type == "storage":
-        # Find storage facilities
-        storage_query = {
-            "asset_type": {"$in": ["warehouse", "cold_storage", "dark_store"]},
-            "status": "available",
-            "location.city": {"$regex": pickup_city, "$options": "i"}
-        }
-        if requires_cold:
-            storage_query["asset_type"] = "cold_storage"
-        
-        storages = await db.assets.find(storage_query, {"_id": 0}).to_list(10)
-        
-        for s in storages:
-            if s["capacity"]["available_weight"] >= total_weight:
-                price = (s.get("price_per_day") or 5000) * (order_data.storage_duration_days or 1)
-                matches.append({
-                    "asset": AssetResponse(**{k: val for k, val in s.items() if k != "created_at"}),
-                    "type": "storage",
-                    "estimated_price": price,
-                    "capacity_match": min(100, (s["capacity"]["available_weight"] / total_weight) * 100),
-                    "is_trusted": s.get("is_trusted", False)
-                })
-    
-    else:  # bundled
-        # Find both storage and vehicle
-        delivery_city = order_data.delivery_location.city if order_data.delivery_location else pickup_city
-        
-        storage_query = {
-            "asset_type": {"$in": ["warehouse", "cold_storage", "dark_store"]},
-            "status": "available",
-            "location.city": {"$regex": delivery_city, "$options": "i"}
-        }
-        if requires_cold:
-            storage_query["asset_type"] = "cold_storage"
-        
-        storages = await db.assets.find(storage_query, {"_id": 0}).to_list(5)
-        
-        vehicle_query = {
-            "asset_type": {"$in": ["truck", "minivan"]},
-            "status": "available",
-            "location.city": {"$regex": pickup_city, "$options": "i"}
-        }
-        if requires_cold:
-            vehicle_query["features"] = "refrigerated"
-        
-        vehicles = await db.assets.find(vehicle_query, {"_id": 0}).to_list(5)
-        
-        # Create bundled matches
-        for s in storages:
-            for v in vehicles:
-                if (s["capacity"]["available_weight"] >= total_weight and 
-                    v["capacity"]["available_weight"] >= total_weight):
-                    storage_price = (s.get("price_per_day") or 5000) * (order_data.storage_duration_days or 1)
-                    transport_price = (v.get("price_per_km") or 100) * 100
-                    bundle_discount = 0.1  # 10% bundle discount
-                    total_price = (storage_price + transport_price) * (1 - bundle_discount)
-                    
-                    matches.append({
-                        "bundle": {
-                            "storage": AssetResponse(**{k: val for k, val in s.items() if k != "created_at"}),
-                            "vehicle": AssetResponse(**{k: val for k, val in v.items() if k != "created_at"})
-                        },
-                        "type": "bundled",
-                        "estimated_price": total_price,
-                        "savings": (storage_price + transport_price) * bundle_discount,
-                        "is_trusted": s.get("is_trusted", False) and v.get("is_trusted", False)
-                    })
-    
-    # Sort by trusted first, then by price
-    matches.sort(key=lambda x: (not x.get("is_trusted", False), x.get("estimated_price", 0)))
-    
-    return {
-        "matches": matches[:5],
-        "total_found": len(matches),
-        "query_params": {
-            "order_type": order_data.order_type,
-            "total_weight": total_weight,
-            "requires_cold": requires_cold,
-            "pickup_city": pickup_city
-        }
-    }
-
-# ==================== API KEY ENDPOINTS ====================
-
-@api_router.post("/api-keys", response_model=APIKeyResponse)
-async def create_api_key(key_data: APIKeyCreate, user: dict = Depends(get_current_user)):
-    api_key = APIKey(**key_data.model_dump(), user_id=user["id"])
-    api_key_dict = api_key.model_dump()
-    api_key_dict["created_at"] = api_key_dict["created_at"].isoformat()
-    
-    await db.api_keys.insert_one(api_key_dict)
-    return APIKeyResponse(**{k: v for k, v in api_key_dict.items()})
-
-@api_router.get("/api-keys", response_model=List[APIKeyResponse])
-async def get_api_keys(user: dict = Depends(get_current_user)):
-    keys = await db.api_keys.find({"user_id": user["id"]}, {"_id": 0}).to_list(100)
-    return [APIKeyResponse(**k) for k in keys]
-
-@api_router.put("/api-keys/{key_id}/toggle-trusted")
-async def toggle_trusted_partners(key_id: str, user: dict = Depends(get_current_user)):
-    key = await db.api_keys.find_one({"id": key_id, "user_id": user["id"]})
-    if not key:
-        raise HTTPException(status_code=404, detail="API Key not found")
-    
-    new_value = not key.get("trusted_partners_only", False)
-    await db.api_keys.update_one({"id": key_id}, {"$set": {"trusted_partners_only": new_value}})
-    return {"trusted_partners_only": new_value}
-
-@api_router.delete("/api-keys/{key_id}")
-async def delete_api_key(key_id: str, user: dict = Depends(get_current_user)):
-    result = await db.api_keys.delete_one({"id": key_id, "user_id": user["id"]})
-    if result.deleted_count == 0:
-        raise HTTPException(status_code=404, detail="API Key not found")
-    return {"message": "API Key deleted"}
-
-# ==================== SMART PROMPTS ====================
-
-@api_router.get("/prompts")
-async def get_smart_prompts(user: dict = Depends(get_current_user)):
-    """Generate context-aware smart prompts based on user data"""
-    prompts = []
-    
-    if user["active_role"] == "merchant":
-        # Check for pending orders
-        pending_orders = await db.orders.count_documents({"merchant_id": user["id"], "status": "pending"})
-        if pending_orders > 0:
-            prompts.append({
-                "id": str(uuid.uuid4()),
-                "message": f"You have {pending_orders} pending orders. Find available trucks nearby?",
-                "action_type": "find_transport",
-                "priority": 1
-            })
-        
-        # Check for available trucks with empty space
-        available_trucks = await db.assets.find({
-            "asset_type": {"$in": ["truck", "minivan"]},
-            "status": "available",
-            "current_capacity_percent": {"$gt": 30}
-        }, {"_id": 0}).to_list(3)
-        
-        if available_trucks:
-            prompts.append({
-                "id": str(uuid.uuid4()),
-                "message": f"{len(available_trucks)} trucks nearby with empty space. Save up to ₦15,000 by booking now!",
-                "action_type": "book_now",
-                "priority": 2
-            })
-    
-    else:  # provider
-        # Check for idle assets
-        my_assets = await db.assets.find({"owner_id": user["id"]}, {"_id": 0}).to_list(100)
-        idle_assets = [a for a in my_assets if a["status"] == "available"]
-        
-        if idle_assets:
-            asset = idle_assets[0]
-            if asset["asset_type"] in ["warehouse", "cold_storage", "dark_store"]:
-                prompts.append({
-                    "id": str(uuid.uuid4()),
-                    "message": f"Your {asset['name']} has been idle. List it as a Dark Store for local retailers?",
-                    "action_type": "list_asset",
-                    "priority": 1
-                })
-            else:
-                prompts.append({
-                    "id": str(uuid.uuid4()),
-                    "message": f"Your {asset['name']} is available. Accept third-party deliveries to earn extra?",
-                    "action_type": "accept_jobs",
-                    "priority": 1
-                })
-        
-        # Check earnings potential
-        total_assets = len(my_assets)
-        if total_assets > 0:
-            prompts.append({
-                "id": str(uuid.uuid4()),
-                "message": f"You have {total_assets} assets. Upgrade to Trusted Partner for 20% more bookings!",
-                "action_type": "upgrade_tier",
-                "priority": 3
-            })
-    
-    return {"prompts": prompts, "role": user["active_role"]}
-
-# ==================== DASHBOARD STATS ====================
-
-@api_router.get("/stats/merchant")
-async def get_merchant_stats(user: dict = Depends(get_current_user)):
-    total_orders = await db.orders.count_documents({"merchant_id": user["id"]})
-    pending_orders = await db.orders.count_documents({"merchant_id": user["id"], "status": "pending"})
-    in_transit = await db.orders.count_documents({"merchant_id": user["id"], "status": "in_transit"})
-    delivered = await db.orders.count_documents({"merchant_id": user["id"], "status": "delivered"})
-    
-    # Calculate total spent
-    orders = await db.orders.find({"merchant_id": user["id"]}, {"_id": 0, "total_price": 1}).to_list(1000)
-    total_spent = sum(o.get("total_price", 0) for o in orders)
-    
-    return {
-        "total_orders": total_orders,
-        "pending_orders": pending_orders,
-        "in_transit": in_transit,
-        "delivered": delivered,
-        "total_spent": total_spent
-    }
-
-@api_router.get("/stats/provider")
-async def get_provider_stats(user: dict = Depends(get_current_user)):
-    total_assets = await db.assets.count_documents({"owner_id": user["id"]})
-    active_assets = await db.assets.count_documents({"owner_id": user["id"], "status": {"$in": ["available", "busy"]}})
-    
-    # Get jobs assigned to user's assets
-    my_asset_ids = [a["id"] async for a in db.assets.find({"owner_id": user["id"]}, {"id": 1})]
-    completed_jobs = await db.orders.count_documents({"assigned_assets": {"$in": my_asset_ids}, "status": "delivered"})
-    
-    # Calculate earnings (simplified)
-    earnings = completed_jobs * 5000  # Average ₦5000 per job
-    
-    return {
-        "total_assets": total_assets,
-        "active_assets": active_assets,
-        "completed_jobs": completed_jobs,
-        "total_earnings": earnings,
-        "rating": user.get("rating", 0),
-        "trust_tier": user.get("trust_tier", "bronze")
-    }
-
-# ==================== EXTERNAL API (E-commerce) ====================
-
-async def validate_api_key(x_api_key: str = Header(None)):
-    if not x_api_key:
-        raise HTTPException(status_code=401, detail="API Key required")
-    
-    api_key = await db.api_keys.find_one({"key": x_api_key, "is_active": True}, {"_id": 0})
-    if not api_key:
-        raise HTTPException(status_code=401, detail="Invalid API Key")
-    
-    return api_key
-
-@api_router.post("/external/orders")
-async def create_external_order(order_data: OrderCreate, api_key: dict = Depends(validate_api_key)):
-    """External endpoint for e-commerce platforms to create orders"""
-    order = Order(**order_data.model_dump(), merchant_id=api_key["user_id"])
-    
-    # Calculate price
-    total_weight = sum(item.quantity for item in order_data.items)
-    order.total_price = total_weight * 500
-    
-    # Find trusted partner if required
-    if api_key.get("trusted_partners_only"):
-        trusted_asset = await db.assets.find_one({
-            "is_trusted": True,
-            "status": "available",
-            "asset_type": {"$in": ["truck", "minivan", "bike"]},
-            "capacity.available_weight": {"$gte": total_weight}
-        }, {"_id": 0})
-        
-        if trusted_asset:
-            order.assigned_assets = [trusted_asset["id"]]
-            order.status = "matched"
-    
-    order_dict = order.model_dump()
-    order_dict["created_at"] = order_dict["created_at"].isoformat()
-    
-    await db.orders.insert_one(order_dict)
-    
-    return {
-        "success": True,
-        "order_id": order.id,
-        "tracking_code": order.tracking_code,
-        "status": order.status,
-        "assigned_partner": order.assigned_assets[0] if order.assigned_assets else None,
-        "webhook_url": f"/api/orders/track/{order.tracking_code}"
-    }
-
-# ==================== LOCATION TRACKING (Adaptive Polling) ====================
-
-class LocationUpdate(BaseModel):
-    lat: float
-    lng: float
-    speed: Optional[float] = None  # km/h
-    heading: Optional[float] = None  # degrees
-
-class TrackingPhase:
-    ARRIVING = "arriving"      # < 1km - poll every 90s
-    CLOSE = "close"            # ≤ 10km - poll every 900s (15 min)
-    MEDIUM = "medium"          # ≤ 100km - poll every 9000s (2.5 hrs)
-    FAR = "far"                # ≤ 500km - poll every 120000s (33 hrs)
-    VERY_FAR = "very_far"      # > 500km - poll every 1200000s (333 hrs)
-
-def calculate_distance(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
-    """Calculate distance between two points in km using Haversine formula"""
-    from math import radians, cos, sin, asin, sqrt
-    
-    lat1, lng1, lat2, lng2 = map(radians, [lat1, lng1, lat2, lng2])
-    dlat = lat2 - lat1
-    dlng = lng2 - lng1
-    
-    a = sin(dlat/2)**2 + cos(lat1) * cos(lat2) * sin(dlng/2)**2
-    c = 2 * asin(sqrt(a))
-    km = 6371 * c  # Earth's radius in km
-    return km
-
-def get_tracking_phase(distance_km: float) -> tuple:
-    """Returns (phase, poll_interval_seconds)"""
-    if distance_km < 1:
-        return TrackingPhase.ARRIVING, 90          # < 1km: 90 sec
-    elif distance_km <= 10:
-        return TrackingPhase.CLOSE, 900            # ≤ 10km: 900 sec (15 min)
-    elif distance_km <= 100:
-        return TrackingPhase.MEDIUM, 9000          # ≤ 100km: 9000 sec (2.5 hrs)
-    elif distance_km <= 500:
-        return TrackingPhase.FAR, 120000           # ≤ 500km: 120000 sec (33 hrs)
-    else:
-        return TrackingPhase.VERY_FAR, 1200000     # > 500km: 1200000 sec (333 hrs)
-
-@api_router.put("/orders/{order_id}/location")
-async def update_order_location(
-    order_id: str, 
-    location: LocationUpdate, 
-    user: dict = Depends(get_current_user)
-):
-    """Update current location for an order (called by driver/asset owner)"""
-    order = await db.orders.find_one({"id": order_id}, {"_id": 0})
-    if not order:
-        raise HTTPException(status_code=404, detail="Order not found")
-    
-    # Verify user owns the assigned asset
-    if order.get("assigned_assets"):
-        asset = await db.assets.find_one(
-            {"id": {"$in": order["assigned_assets"]}, "owner_id": user["id"]},
-            {"_id": 0}
-        )
-        if not asset:
-            raise HTTPException(status_code=403, detail="Not authorized to update this order")
-    
-    # Calculate distance to destination
-    destination = order.get("delivery_location") or order.get("pickup_location")
-    distance_km = calculate_distance(
-        location.lat, location.lng,
-        destination["lat"], destination["lng"]
-    )
-    
-    phase, poll_interval = get_tracking_phase(distance_km)
-    
-    # Calculate ETA based on speed
-    eta_minutes = None
-    if location.speed and location.speed > 0:
-        eta_minutes = int((distance_km / location.speed) * 60)
-    
-    # Store location update
-    location_record = {
-        "order_id": order_id,
-        "lat": location.lat,
-        "lng": location.lng,
-        "speed": location.speed,
-        "heading": location.heading,
-        "distance_to_destination": round(distance_km, 2),
-        "phase": phase,
-        "eta_minutes": eta_minutes,
-        "timestamp": datetime.now(timezone.utc).isoformat()
-    }
-    
-    # Update or insert location record
-    await db.order_locations.update_one(
-        {"order_id": order_id},
-        {"$set": location_record},
-        upsert=True
-    )
-    
-    # Update order status if arriving
-    if phase == TrackingPhase.ARRIVING and order["status"] == "in_transit":
-        # Could trigger notification here
-        pass
-    
-    return {
-        "success": True,
-        "distance_km": round(distance_km, 2),
-        "phase": phase,
-        "poll_interval": poll_interval,
-        "eta_minutes": eta_minutes
-    }
-
-@api_router.get("/orders/{order_id}/tracking")
-async def get_order_tracking(order_id: str):
-    """Get current tracking info with adaptive polling interval"""
-    order = await db.orders.find_one({"id": order_id}, {"_id": 0})
+@app.get("/api/track/{tracking_code}")
+async def track_order(tracking_code: str, db: AsyncSession = Depends(get_db)):
+    result = await db.execute(select(Order).where(Order.tracking_code == tracking_code))
+    order = result.scalar_one_or_none()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
     
     # Get latest location
-    location = await db.order_locations.find_one({"order_id": order_id}, {"_id": 0})
-    
-    if location:
-        phase, poll_interval = get_tracking_phase(location.get("distance_to_destination", 999))
-    else:
-        phase, poll_interval = TrackingPhase.FAR, 30
-    
-    # Get assigned asset info
-    asset_info = None
-    if order.get("assigned_assets"):
-        asset = await db.assets.find_one(
-            {"id": order["assigned_assets"][0]},
-            {"_id": 0, "name": 1, "asset_type": 1, "owner_id": 1}
-        )
-        if asset:
-            owner = await db.users.find_one({"id": asset["owner_id"]}, {"_id": 0, "full_name": 1, "phone": 1})
-            asset_info = {
-                "name": asset["name"],
-                "type": asset["asset_type"],
-                "driver_name": owner.get("full_name") if owner else None,
-                "driver_phone": owner.get("phone") if owner else None
-            }
+    loc_result = await db.execute(
+        select(OrderLocation).where(OrderLocation.order_id == order.id)
+        .order_by(OrderLocation.timestamp.desc()).limit(1)
+    )
+    location = loc_result.scalar_one_or_none()
     
     return {
-        "order_id": order_id,
-        "tracking_code": order["tracking_code"],
-        "status": order["status"],
-        "order_type": order["order_type"],
-        "pickup": order["pickup_location"],
-        "delivery": order.get("delivery_location"),
+        "tracking_code": order.tracking_code,
+        "status": order.status,
+        "order_type": order.order_type,
+        "pickup_location": {"city": order.pickup_city, "state": order.pickup_state},
+        "delivery_location": {"city": order.delivery_city, "state": order.delivery_state},
         "current_location": {
-            "lat": location["lat"],
-            "lng": location["lng"],
-            "speed": location.get("speed"),
-            "heading": location.get("heading"),
-            "updated_at": location.get("timestamp")
+            "lat": location.lat,
+            "lng": location.lng,
+            "speed": location.speed,
+            "heading": location.heading,
+            "distance_km": location.distance_to_destination,
+            "eta_minutes": location.eta_minutes
         } if location else None,
-        "distance_km": location.get("distance_to_destination") if location else None,
-        "eta_minutes": location.get("eta_minutes") if location else None,
-        "phase": phase,
-        "poll_interval": poll_interval,  # Frontend uses this for adaptive polling
-        "asset": asset_info
+        "created_at": order.created_at.isoformat() if order.created_at else None
     }
 
-@api_router.get("/orders/track/{tracking_code}/live")
-async def get_live_tracking(tracking_code: str):
-    """Public endpoint for tracking with adaptive polling"""
-    order = await db.orders.find_one({"tracking_code": tracking_code}, {"_id": 0})
+
+# ==================== DRIVER ENDPOINTS ====================
+
+@app.get("/api/driver/jobs")
+async def get_driver_jobs(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    # Get user's assets
+    assets_result = await db.execute(select(Asset).where(Asset.owner_id == user.id))
+    assets = assets_result.scalars().all()
+    asset_ids = [a.id for a in assets]
+    
+    if not asset_ids:
+        return {"jobs": [], "stats": {"total": 0}}
+    
+    # Get orders assigned to user's assets
+    orders_result = await db.execute(
+        select(Order).where(
+            or_(*[Order.assigned_assets.contains([aid]) for aid in asset_ids])
+        ).order_by(Order.created_at.desc())
+    )
+    orders = orders_result.scalars().all()
+    
+    jobs = [{
+        "id": o.id,
+        "tracking_code": o.tracking_code,
+        "order_type": o.order_type,
+        "status": o.status,
+        "pickup_location": {"city": o.pickup_city, "state": o.pickup_state, "address": o.pickup_address},
+        "delivery_location": {"city": o.delivery_city, "state": o.delivery_state, "address": o.delivery_address},
+        "items": o.items or [],
+        "total_price": o.total_price,
+        "notes": o.notes,
+        "created_at": o.created_at.isoformat() if o.created_at else None
+    } for o in orders]
+    
+    stats = {
+        "total": len(jobs),
+        "in_transit": len([j for j in jobs if j["status"] == "in_transit"]),
+        "completed": len([j for j in jobs if j["status"] == "delivered"])
+    }
+    
+    return {"jobs": jobs, "stats": stats}
+
+@app.get("/api/driver/stats")
+async def get_driver_stats(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    # Get assets count
+    assets_result = await db.execute(
+        select(func.count()).select_from(Asset).where(Asset.owner_id == user.id)
+    )
+    total_assets = assets_result.scalar()
+    
+    active_result = await db.execute(
+        select(func.count()).select_from(Asset).where(
+            and_(Asset.owner_id == user.id, Asset.status == "available")
+        )
+    )
+    active_assets = active_result.scalar()
+    
+    return {
+        "total_assets": total_assets,
+        "active_assets": active_assets,
+        "completed_jobs": 0,  # Calculate from orders
+        "total_earnings": 0,
+        "rating": user.rating,
+        "trust_tier": user.trust_tier
+    }
+
+
+# ==================== LOCATION TRACKING ====================
+
+@app.post("/api/track/{order_id}/location")
+async def update_location(
+    order_id: str,
+    lat: float,
+    lng: float,
+    speed: Optional[float] = None,
+    heading: Optional[float] = None,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    result = await db.execute(select(Order).where(Order.id == order_id))
+    order = result.scalar_one_or_none()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
     
-    location = await db.order_locations.find_one({"order_id": order["id"]}, {"_id": 0})
+    # Calculate distance to destination
+    distance_km = None
+    if order.delivery_lat and order.delivery_lng:
+        distance_km = calculate_distance(lat, lng, order.delivery_lat, order.delivery_lng)
     
-    if location:
-        phase, poll_interval = get_tracking_phase(location.get("distance_to_destination", 999))
+    # Determine phase based on distance
+    phase = "unknown"
+    if distance_km is not None:
+        if distance_km < 1:
+            phase = "nearby"
+        elif distance_km <= 10:
+            phase = "approaching"
+        elif distance_km <= 100:
+            phase = "en_route"
+        elif distance_km <= 500:
+            phase = "far"
+        else:
+            phase = "very_far"
+    
+    # Calculate ETA (rough estimate: 30 km/h average)
+    eta_minutes = int(distance_km / 0.5) if distance_km else None
+    
+    location = OrderLocation(
+        order_id=order_id,
+        lat=lat,
+        lng=lng,
+        speed=speed,
+        heading=heading,
+        distance_to_destination=distance_km,
+        phase=phase,
+        eta_minutes=eta_minutes
+    )
+    
+    db.add(location)
+    await db.commit()
+    
+    return {
+        "success": True,
+        "distance_km": round(distance_km, 2) if distance_km else None,
+        "phase": phase,
+        "eta_minutes": eta_minutes
+    }
+
+@app.get("/api/track/{order_id}/location")
+async def get_location(order_id: str, db: AsyncSession = Depends(get_db)):
+    result = await db.execute(
+        select(OrderLocation).where(OrderLocation.order_id == order_id)
+        .order_by(OrderLocation.timestamp.desc()).limit(1)
+    )
+    location = result.scalar_one_or_none()
+    
+    if not location:
+        return {"location": None, "message": "No location data"}
+    
+    # Get poll interval based on phase
+    poll_intervals = {
+        "nearby": 90,
+        "approaching": 900,
+        "en_route": 9000,
+        "far": 120000,
+        "very_far": 1200000
+    }
+    
+    return {
+        "location": {
+            "lat": location.lat,
+            "lng": location.lng,
+            "speed": location.speed,
+            "heading": location.heading
+        },
+        "distance_km": location.distance_to_destination,
+        "phase": location.phase,
+        "eta_minutes": location.eta_minutes,
+        "poll_interval": poll_intervals.get(location.phase, 90),
+        "timestamp": location.timestamp.isoformat() if location.timestamp else None
+    }
+
+
+# ==================== API KEY MANAGEMENT ====================
+
+@app.get("/api/api-keys")
+async def get_api_keys(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    result = await db.execute(select(APIKey).where(APIKey.user_id == user.id))
+    keys = result.scalars().all()
+    
+    return [{
+        "id": k.id,
+        "name": k.name,
+        "platform": k.platform,
+        "key": k.key,
+        "is_active": k.is_active,
+        "routing_priority": k.routing_priority,
+        "delivery_cost_bearer": k.delivery_cost_bearer,
+        "created_at": k.created_at.isoformat() if k.created_at else None
+    } for k in keys]
+
+@app.post("/api/api-keys")
+async def create_api_key(
+    key_data: APIKeyCreate,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    api_key = APIKey(
+        user_id=user.id,
+        name=key_data.name,
+        platform=key_data.platform,
+        key=generate_api_key(),
+        trusted_partners_only=key_data.trusted_partners_only,
+        routing_priority=key_data.routing_priority,
+        delivery_cost_bearer=key_data.delivery_cost_bearer
+    )
+    
+    db.add(api_key)
+    await db.commit()
+    await db.refresh(api_key)
+    
+    return {"id": api_key.id, "key": api_key.key, "message": "API key created"}
+
+@app.delete("/api/api-keys/{key_id}")
+async def delete_api_key(
+    key_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    result = await db.execute(
+        select(APIKey).where(and_(APIKey.id == key_id, APIKey.user_id == user.id))
+    )
+    key = result.scalar_one_or_none()
+    if not key:
+        raise HTTPException(status_code=404, detail="API key not found")
+    
+    await db.execute(delete(APIKey).where(APIKey.id == key_id))
+    await db.commit()
+    
+    return {"message": "API key deleted"}
+
+
+# ==================== E-COMMERCE ROUTING API ====================
+
+@app.post("/api/external/quote")
+async def get_delivery_quote(
+    order_data: ExternalOrderRequest,
+    api_key: APIKey = Depends(verify_api_key),
+    db: AsyncSession = Depends(get_db)
+):
+    """Get delivery quote for e-commerce checkout - The Automated Routing Logic"""
+    
+    # Get business user
+    user_result = await db.execute(select(User).where(User.id == api_key.user_id))
+    business = user_result.scalar_one_or_none()
+    
+    # Get connected partners
+    connections_result = await db.execute(
+        select(PartnerConnection, LogisticsPartner)
+        .join(LogisticsPartner, PartnerConnection.partner_id == LogisticsPartner.id)
+        .where(and_(
+            PartnerConnection.business_id == api_key.user_id,
+            PartnerConnection.status == "approved",
+            LogisticsPartner.is_active == True
+        ))
+        .order_by(PartnerConnection.priority_order)
+    )
+    connections = connections_result.all()
+    
+    if not connections:
+        raise HTTPException(status_code=400, detail="No logistics partners connected")
+    
+    # Filter partners by coverage
+    qualified_partners = []
+    for conn, partner in connections:
+        for zone in (partner.coverage_zones or []):
+            origin_match = order_data.origin_city in zone.get("origin_cities", [])
+            dest_match = order_data.destination_city in zone.get("destination_cities", [])
+            if origin_match and dest_match:
+                qualified_partners.append((conn, partner))
+                break
+    
+    if not qualified_partners:
+        raise HTTPException(status_code=400, detail="No partners cover this route")
+    
+    # Calculate prices for qualified partners
+    quotes = []
+    for conn, partner in qualified_partners:
+        price = 0
+        route_key = f"{order_data.origin_city}->{order_data.destination_city}"
+        
+        if partner.pricing_model == "static":
+            # Static zonal flat rate
+            price = partner.static_rates.get(route_key, 2000)  # Default 2000
+        else:
+            # Dynamic pricing
+            price = partner.base_drop_fee or 1000
+            # Estimate distance (rough calculation)
+            price += (partner.price_per_km or 100) * 10  # Assume 10km
+            if order_data.slots_needed:
+                price += (partner.price_per_slot or 50) * order_data.slots_needed
+        
+        quotes.append({
+            "partner_id": partner.id,
+            "partner_name": partner.business_name,
+            "price": price,
+            "priority_order": conn.priority_order
+        })
+    
+    # Apply routing priority
+    if api_key.routing_priority == "cheapest_first":
+        quotes.sort(key=lambda x: x["price"])
+    else:  # preferred_sequence
+        quotes.sort(key=lambda x: x["priority_order"])
+    
+    best_quote = quotes[0]
+    
+    # Determine delivery fee based on cost bearer
+    if api_key.delivery_cost_bearer == "business":
+        # Business pays - check wallet
+        if business.wallet_balance < best_quote["price"]:
+            return {
+                "delivery_fee": best_quote["price"],
+                "error": "Insufficient wallet balance",
+                "wallet_balance": business.wallet_balance
+            }
+        delivery_fee = 0  # Free for customer
     else:
-        phase, poll_interval = TrackingPhase.FAR, 30
+        delivery_fee = best_quote["price"]
+    
+    return {
+        "delivery_fee": delivery_fee,
+        "selected_partner": best_quote["partner_name"],
+        "partner_id": best_quote["partner_id"],
+        "all_quotes": quotes if len(quotes) > 1 else None,
+        "cost_bearer": api_key.delivery_cost_bearer
+    }
+
+@app.post("/api/external/order")
+async def create_external_order(
+    order_data: ExternalOrderRequest,
+    partner_id: str = Query(...),
+    api_key: APIKey = Depends(verify_api_key),
+    db: AsyncSession = Depends(get_db)
+):
+    """Create order from e-commerce platform - The Dispatch"""
+    
+    # Get quote first
+    quote_response = await get_delivery_quote(order_data, api_key, db)
+    delivery_fee = quote_response["delivery_fee"]
+    
+    # Create order
+    tracking_code = generate_tracking_code()
+    order = Order(
+        merchant_id=api_key.user_id,
+        order_type="delivery",
+        tracking_code=tracking_code,
+        items=[item.dict() for item in order_data.items],
+        pickup_address=order_data.origin_address,
+        pickup_city=order_data.origin_city,
+        pickup_state=order_data.origin_state,
+        delivery_address=order_data.destination_address,
+        delivery_city=order_data.destination_city,
+        delivery_state=order_data.destination_state,
+        delivery_fee=delivery_fee,
+        total_price=delivery_fee,
+        assigned_partner_id=partner_id,
+        status="matched"
+    )
+    
+    db.add(order)
+    
+    # Deduct from wallet if business bears cost
+    if api_key.delivery_cost_bearer == "business" and delivery_fee > 0:
+        user_result = await db.execute(select(User).where(User.id == api_key.user_id))
+        business = user_result.scalar_one_or_none()
+        
+        new_balance = business.wallet_balance - quote_response.get("delivery_fee", 0)
+        await db.execute(
+            update(User).where(User.id == api_key.user_id).values(wallet_balance=new_balance)
+        )
+        
+        # Log transaction
+        transaction = WalletTransaction(
+            user_id=api_key.user_id,
+            transaction_type="debit",
+            amount=quote_response.get("delivery_fee", 0),
+            balance_after=new_balance,
+            description=f"Delivery fee for order {tracking_code}",
+            order_id=order.id
+        )
+        db.add(transaction)
+    
+    await db.commit()
+    await db.refresh(order)
+    
+    # Notify partner
+    partner_result = await db.execute(
+        select(LogisticsPartner).where(LogisticsPartner.id == partner_id)
+    )
+    partner = partner_result.scalar_one_or_none()
+    if partner:
+        await notify_user(partner.user_id, "New Order Received!",
+            f"New delivery job from {order_data.origin_city} to {order_data.destination_city}",
+            "/driver", db)
     
     return {
         "tracking_code": tracking_code,
-        "status": order["status"],
-        "order_type": order["order_type"],
-        "pickup_city": order["pickup_location"]["city"],
-        "delivery_city": order.get("delivery_location", {}).get("city"),
-        "current_location": {
-            "lat": location["lat"],
-            "lng": location["lng"],
-            "updated_at": location.get("timestamp")
-        } if location else None,
-        "distance_km": location.get("distance_to_destination") if location else None,
-        "eta_minutes": location.get("eta_minutes") if location else None,
-        "phase": phase,
-        "poll_interval": poll_interval,
-        "phase_description": {
-            "arriving": "Driver is almost there (<1km away)",
-            "close": "Driver is getting close (within 10km)",
-            "medium": "Driver is on the way (within 100km)",
-            "far": "Driver is in transit (within 500km)",
-            "very_far": "Long haul delivery (>500km away)"
-        }.get(phase, "Waiting for updates")
+        "order_id": order.id,
+        "status": "matched",
+        "delivery_fee": delivery_fee,
+        "partner": partner.business_name if partner else None
     }
 
-# CORS Middleware
-app.add_middleware(
-    CORSMiddleware,
-    allow_credentials=True,
-    allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
-# Logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
-logger = logging.getLogger(__name__)
+# ==================== LOGISTICS PARTNER ENDPOINTS ====================
 
-# ==================== PAYMENT MODELS ====================
+@app.post("/api/logistics-partners")
+async def register_logistics_partner(
+    partner_data: LogisticsPartnerCreate,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Register as a logistics partner for B2B services"""
+    
+    # Add logistics role
+    if "logistics" not in user.roles:
+        new_roles = user.roles + ["logistics"]
+        await db.execute(
+            update(User).where(User.id == user.id).values(roles=new_roles)
+        )
+    
+    partner = LogisticsPartner(
+        user_id=user.id,
+        business_name=partner_data.business_name,
+        description=partner_data.description,
+        coverage_zones=[z.dict() for z in partner_data.coverage_zones],
+        pricing_model=partner_data.pricing_model,
+        static_rates=partner_data.static_rates or {},
+        base_drop_fee=partner_data.base_drop_fee,
+        price_per_km=partner_data.price_per_km,
+        price_per_slot=partner_data.price_per_slot
+    )
+    
+    db.add(partner)
+    await db.commit()
+    await db.refresh(partner)
+    
+    return {"id": partner.id, "message": "Logistics partner registered"}
 
-class PaymentInitialize(BaseModel):
-    amount: float  # In Naira
-    email: str
-    callback_url: str
-    order_id: Optional[str] = None
-    metadata: Optional[dict] = None
+@app.get("/api/logistics-partners")
+async def list_logistics_partners(
+    city: Optional[str] = None,
+    db: AsyncSession = Depends(get_db)
+):
+    """List available logistics partners"""
+    result = await db.execute(
+        select(LogisticsPartner).where(LogisticsPartner.is_active == True)
+    )
+    partners = result.scalars().all()
+    
+    # Filter by city if provided
+    if city:
+        filtered = []
+        for p in partners:
+            for zone in (p.coverage_zones or []):
+                if city in zone.get("origin_cities", []) or city in zone.get("destination_cities", []):
+                    filtered.append(p)
+                    break
+        partners = filtered
+    
+    return [{
+        "id": p.id,
+        "business_name": p.business_name,
+        "description": p.description,
+        "is_verified": p.is_verified,
+        "rating": p.rating,
+        "completed_jobs": p.completed_jobs,
+        "pricing_model": p.pricing_model,
+        "coverage_zones": p.coverage_zones
+    } for p in partners]
 
-class PaymentResponse(BaseModel):
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    user_id: str
-    order_id: Optional[str]
-    reference: str
-    amount: float
-    status: str  # pending, success, failed
-    payment_type: str  # delivery, storage, subscription
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+@app.post("/api/logistics-partners/{partner_id}/connect")
+async def connect_to_partner(
+    partner_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Connect to a logistics partner (business sends request)"""
+    
+    # Check partner exists
+    partner_result = await db.execute(
+        select(LogisticsPartner).where(LogisticsPartner.id == partner_id)
+    )
+    partner = partner_result.scalar_one_or_none()
+    if not partner:
+        raise HTTPException(status_code=404, detail="Partner not found")
+    
+    # Check existing connection
+    existing = await db.execute(
+        select(PartnerConnection).where(and_(
+            PartnerConnection.business_id == user.id,
+            PartnerConnection.partner_id == partner_id
+        ))
+    )
+    if existing.scalar_one_or_none():
+        raise HTTPException(status_code=400, detail="Already connected")
+    
+    connection = PartnerConnection(
+        business_id=user.id,
+        partner_id=partner_id,
+        status="pending"
+    )
+    
+    db.add(connection)
+    await db.commit()
+    
+    # Notify partner
+    await notify_user(partner.user_id, "New Connection Request",
+        f"{user.business_name or user.full_name} wants to connect with your logistics service",
+        "/dashboard", db)
+    
+    return {"message": "Connection request sent"}
+
+@app.put("/api/logistics-partners/connections/{connection_id}")
+async def update_connection(
+    connection_id: str,
+    status: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Approve or reject a connection request"""
+    
+    # Get connection
+    conn_result = await db.execute(
+        select(PartnerConnection, LogisticsPartner)
+        .join(LogisticsPartner, PartnerConnection.partner_id == LogisticsPartner.id)
+        .where(PartnerConnection.id == connection_id)
+    )
+    row = conn_result.first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Connection not found")
+    
+    connection, partner = row
+    
+    # Check authorization
+    if partner.user_id != user.id:
+        raise HTTPException(status_code=403, detail="Not authorized")
+    
+    await db.execute(
+        update(PartnerConnection).where(PartnerConnection.id == connection_id)
+        .values(status=status)
+    )
+    await db.commit()
+    
+    return {"message": f"Connection {status}"}
+
+
+# ==================== WALLET ENDPOINTS ====================
+
+@app.get("/api/wallet")
+async def get_wallet(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Get wallet balance and transactions"""
+    
+    result = await db.execute(
+        select(WalletTransaction).where(WalletTransaction.user_id == user.id)
+        .order_by(WalletTransaction.created_at.desc()).limit(20)
+    )
+    transactions = result.scalars().all()
+    
+    return {
+        "balance": user.wallet_balance,
+        "transactions": [{
+            "id": t.id,
+            "type": t.transaction_type,
+            "amount": t.amount,
+            "balance_after": t.balance_after,
+            "description": t.description,
+            "created_at": t.created_at.isoformat() if t.created_at else None
+        } for t in transactions]
+    }
+
+@app.post("/api/wallet/topup")
+async def initiate_wallet_topup(
+    topup: WalletTopupRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Initiate wallet top-up via Paystack"""
+    
+    if topup.amount < 100:
+        raise HTTPException(status_code=400, detail="Minimum top-up is 100")
+    
+    reference = f"wal_{uuid.uuid4().hex[:12]}"
+    
+    # Create payment record
+    payment = Payment(
+        user_id=user.id,
+        reference=reference,
+        amount=topup.amount,
+        payment_type="wallet_topup"
+    )
+    db.add(payment)
+    await db.commit()
+    
+    # Initialize Paystack transaction
+    async with httpx.AsyncClient() as client:
+        response = await client.post(
+            "https://api.paystack.co/transaction/initialize",
+            headers={"Authorization": f"Bearer {PAYSTACK_SECRET_KEY}"},
+            json={
+                "email": user.email,
+                "amount": int(topup.amount * 100),
+                "reference": reference,
+                "callback_url": f"{os.environ.get('FRONTEND_URL', '')}/wallet/callback"
+            }
+        )
+        data = response.json()
+    
+    if not data.get("status"):
+        raise HTTPException(status_code=400, detail="Payment initialization failed")
+    
+    return {
+        "authorization_url": data["data"]["authorization_url"],
+        "reference": reference,
+        "amount": topup.amount
+    }
+
+@app.get("/api/wallet/verify/{reference}")
+async def verify_wallet_topup(
+    reference: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Verify wallet top-up payment"""
+    
+    payment_result = await db.execute(
+        select(Payment).where(and_(
+            Payment.reference == reference,
+            Payment.user_id == user.id
+        ))
+    )
+    payment = payment_result.scalar_one_or_none()
+    if not payment:
+        raise HTTPException(status_code=404, detail="Payment not found")
+    
+    if payment.status == "success":
+        return {"status": "success", "message": "Already verified"}
+    
+    # Verify with Paystack
+    async with httpx.AsyncClient() as client:
+        response = await client.get(
+            f"https://api.paystack.co/transaction/verify/{reference}",
+            headers={"Authorization": f"Bearer {PAYSTACK_SECRET_KEY}"}
+        )
+        data = response.json()
+    
+    if data.get("data", {}).get("status") == "success":
+        # Update payment status
+        await db.execute(
+            update(Payment).where(Payment.id == payment.id)
+            .values(status="success", verified_at=datetime.now(timezone.utc))
+        )
+        
+        # Credit wallet
+        new_balance = user.wallet_balance + payment.amount
+        await db.execute(
+            update(User).where(User.id == user.id).values(wallet_balance=new_balance)
+        )
+        
+        # Log transaction
+        transaction = WalletTransaction(
+            user_id=user.id,
+            transaction_type="topup",
+            amount=payment.amount,
+            balance_after=new_balance,
+            description=f"Wallet top-up via Paystack",
+            reference=reference
+        )
+        db.add(transaction)
+        await db.commit()
+        
+        return {"status": "success", "balance": new_balance}
+    
+    return {"status": "pending", "message": "Payment not yet confirmed"}
+
+
+# ==================== PUSH NOTIFICATION ENDPOINTS ====================
+
+@app.get("/api/push/config")
+async def get_push_config():
+    return {
+        "vapid_public_key": VAPID_PUBLIC_KEY,
+        "enabled": bool(VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY)
+    }
+
+@app.post("/api/push/subscribe")
+async def subscribe_push(
+    data: PushSubscribeRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    subscription = PushSubscription(
+        user_id=user.id,
+        endpoint=data.subscription.get("endpoint"),
+        keys=data.subscription.get("keys"),
+        subscription=data.subscription
+    )
+    
+    # Upsert
+    existing = await db.execute(
+        select(PushSubscription).where(
+            PushSubscription.endpoint == data.subscription.get("endpoint")
+        )
+    )
+    if existing.scalar_one_or_none():
+        await db.execute(
+            update(PushSubscription)
+            .where(PushSubscription.endpoint == data.subscription.get("endpoint"))
+            .values(user_id=user.id, subscription=data.subscription)
+        )
+    else:
+        db.add(subscription)
+    
+    await db.commit()
+    
+    return {"success": True, "message": "Subscribed to push notifications"}
+
+@app.post("/api/push/unsubscribe")
+async def unsubscribe_push(
+    data: PushUnsubscribeRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    await db.execute(
+        delete(PushSubscription).where(and_(
+            PushSubscription.endpoint == data.endpoint,
+            PushSubscription.user_id == user.id
+        ))
+    )
+    await db.commit()
+    
+    return {"success": True, "message": "Unsubscribed from push notifications"}
+
+@app.post("/api/push/register-device")
+async def register_mobile_device(
+    token: str,
+    platform: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Register mobile device for push notifications"""
+    
+    device = MobileDevice(
+        user_id=user.id,
+        token=token,
+        platform=platform
+    )
+    
+    # Upsert
+    existing = await db.execute(
+        select(MobileDevice).where(MobileDevice.token == token)
+    )
+    if existing.scalar_one_or_none():
+        await db.execute(
+            update(MobileDevice).where(MobileDevice.token == token)
+            .values(user_id=user.id, platform=platform)
+        )
+    else:
+        db.add(device)
+    
+    await db.commit()
+    
+    return {"success": True, "message": "Device registered"}
+
 
 # ==================== PAYMENT ENDPOINTS ====================
 
-@api_router.post("/payments/initialize")
-async def initialize_payment(data: PaymentInitialize, user: dict = Depends(get_current_user)):
-    """Initialize a Paystack payment"""
-    if not PAYSTACK_SECRET_KEY:
-        raise HTTPException(status_code=500, detail="Payment not configured. Please add PAYSTACK_SECRET_KEY to environment.")
+@app.post("/api/payments/initiate")
+async def initiate_payment(
+    order_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    order_result = await db.execute(
+        select(Order).where(and_(Order.id == order_id, Order.merchant_id == user.id))
+    )
+    order = order_result.scalar_one_or_none()
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
     
-    amount_kobo = int(data.amount * 100)  # Convert Naira to Kobo
-    reference = f"stq_{uuid.uuid4().hex[:16]}"
+    if order.paid:
+        raise HTTPException(status_code=400, detail="Order already paid")
+    
+    reference = f"ord_{uuid.uuid4().hex[:12]}"
+    
+    payment = Payment(
+        user_id=user.id,
+        order_id=order_id,
+        reference=reference,
+        amount=order.total_price,
+        payment_type="order"
+    )
+    db.add(payment)
+    await db.commit()
     
     async with httpx.AsyncClient() as client:
         response = await client.post(
             "https://api.paystack.co/transaction/initialize",
-            headers={
-                "Authorization": f"Bearer {PAYSTACK_SECRET_KEY}",
-                "Content-Type": "application/json"
-            },
+            headers={"Authorization": f"Bearer {PAYSTACK_SECRET_KEY}"},
             json={
-                "email": data.email,
-                "amount": amount_kobo,
+                "email": user.email,
+                "amount": int(order.total_price * 100),
                 "reference": reference,
-                "callback_url": data.callback_url,
-                "metadata": {
-                    "user_id": user["id"],
-                    "order_id": data.order_id,
-                    **(data.metadata or {})
-                }
+                "metadata": {"order_id": order_id}
             }
         )
-        result = response.json()
+        data = response.json()
     
-    if result.get("status"):
-        # Store payment record
-        payment_record = {
-            "id": str(uuid.uuid4()),
-            "user_id": user["id"],
-            "order_id": data.order_id,
-            "reference": reference,
-            "amount": data.amount,
-            "status": "pending",
-            "payment_type": "order",
-            "created_at": datetime.now(timezone.utc).isoformat()
-        }
-        await db.payments.insert_one(payment_record)
-        
-        return {
-            "authorization_url": result["data"]["authorization_url"],
-            "reference": result["data"]["reference"],
-            "access_code": result["data"]["access_code"]
-        }
+    if not data.get("status"):
+        raise HTTPException(status_code=400, detail="Payment initialization failed")
     
-    raise HTTPException(status_code=400, detail=result.get("message", "Payment initialization failed"))
+    return {
+        "authorization_url": data["data"]["authorization_url"],
+        "reference": reference,
+        "amount": order.total_price
+    }
 
-@api_router.get("/payments/verify/{reference}")
-async def verify_payment(reference: str, user: dict = Depends(get_current_user)):
-    """Verify a Paystack payment"""
-    if not PAYSTACK_SECRET_KEY:
-        raise HTTPException(status_code=500, detail="Payment not configured")
+@app.get("/api/payments/verify/{reference}")
+async def verify_payment(
+    reference: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    payment_result = await db.execute(
+        select(Payment).where(and_(
+            Payment.reference == reference,
+            Payment.user_id == user.id
+        ))
+    )
+    payment = payment_result.scalar_one_or_none()
+    if not payment:
+        raise HTTPException(status_code=404, detail="Payment not found")
+    
+    if payment.status == "success":
+        return {"status": "success", "message": "Already verified"}
     
     async with httpx.AsyncClient() as client:
         response = await client.get(
             f"https://api.paystack.co/transaction/verify/{reference}",
             headers={"Authorization": f"Bearer {PAYSTACK_SECRET_KEY}"}
         )
-        result = response.json()
+        data = response.json()
     
-    if result.get("status") and result["data"]["status"] == "success":
-        # Update payment record
-        await db.payments.update_one(
-            {"reference": reference},
-            {"$set": {"status": "success", "verified_at": datetime.now(timezone.utc).isoformat()}}
+    if data.get("data", {}).get("status") == "success":
+        await db.execute(
+            update(Payment).where(Payment.id == payment.id)
+            .values(status="success", verified_at=datetime.now(timezone.utc))
         )
         
-        # Update order status if applicable
-        payment = await db.payments.find_one({"reference": reference}, {"_id": 0})
-        if payment and payment.get("order_id"):
-            await db.orders.update_one(
-                {"id": payment["order_id"]},
-                {"$set": {"status": "matched", "paid": True}}
+        if payment.order_id:
+            await db.execute(
+                update(Order).where(Order.id == payment.order_id)
+                .values(paid=True, payment_reference=reference)
             )
+        
+        await db.commit()
+        
+        return {"status": "success", "message": "Payment verified"}
+    
+    return {"status": "pending", "message": "Payment not yet confirmed"}
+
+
+# ==================== DASHBOARD STATS ====================
+
+@app.get("/api/dashboard/stats")
+async def get_dashboard_stats(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    if user.active_role == "merchant":
+        # Merchant stats
+        orders_result = await db.execute(
+            select(func.count()).select_from(Order).where(Order.merchant_id == user.id)
+        )
+        total_orders = orders_result.scalar()
+        
+        active_result = await db.execute(
+            select(func.count()).select_from(Order).where(and_(
+                Order.merchant_id == user.id,
+                Order.status.in_(["pending", "matched", "in_transit"])
+            ))
+        )
+        active_orders = active_result.scalar()
         
         return {
-            "status": "success",
-            "amount": result["data"]["amount"] / 100,  # Convert back to Naira
-            "reference": reference,
-            "paid_at": result["data"]["paid_at"]
+            "total_orders": total_orders,
+            "active_orders": active_orders,
+            "wallet_balance": user.wallet_balance,
+            "api_keys_count": 0  # Calculate if needed
         }
-    
-    # Update payment as failed
-    await db.payments.update_one(
-        {"reference": reference},
-        {"$set": {"status": "failed"}}
-    )
-    
-    return {"status": "failed", "message": "Payment verification failed"}
-
-@api_router.post("/payments/webhook")
-async def paystack_webhook(request: Request):
-    """Handle Paystack webhook events"""
-    if not PAYSTACK_SECRET_KEY:
-        raise HTTPException(status_code=500, detail="Payment not configured")
-    
-    signature = request.headers.get("x-paystack-signature")
-    body = await request.body()
-    
-    # Verify signature
-    computed_signature = hmac.new(
-        PAYSTACK_SECRET_KEY.encode('utf-8'),
-        body,
-        hashlib.sha512
-    ).hexdigest()
-    
-    if not hmac.compare_digest(computed_signature, signature or ""):
-        raise HTTPException(status_code=401, detail="Invalid signature")
-    
-    event = await request.json()
-    
-    if event.get("event") == "charge.success":
-        reference = event["data"]["reference"]
-        
-        # Update payment record
-        await db.payments.update_one(
-            {"reference": reference},
-            {"$set": {"status": "success", "webhook_verified": True}}
+    else:
+        # Provider stats
+        assets_result = await db.execute(
+            select(func.count()).select_from(Asset).where(Asset.owner_id == user.id)
         )
+        total_assets = assets_result.scalar()
         
-        # Update order status
-        payment = await db.payments.find_one({"reference": reference}, {"_id": 0})
-        if payment and payment.get("order_id"):
-            await db.orders.update_one(
-                {"id": payment["order_id"]},
-                {"$set": {"status": "matched", "paid": True}}
-            )
+        active_result = await db.execute(
+            select(func.count()).select_from(Asset).where(and_(
+                Asset.owner_id == user.id,
+                Asset.status == "available"
+            ))
+        )
+        active_assets = active_result.scalar()
         
-        logger.info(f"Payment successful for reference: {reference}")
-    
-    return {"status": "ok"}
+        return {
+            "total_assets": total_assets,
+            "active_assets": active_assets,
+            "completed_jobs": 0,
+            "total_earnings": 0,
+            "rating": user.rating,
+            "trust_tier": user.trust_tier
+        }
 
-@api_router.get("/payments/history")
-async def get_payment_history(user: dict = Depends(get_current_user)):
-    """Get user's payment history"""
-    payments = await db.payments.find(
-        {"user_id": user["id"]},
-        {"_id": 0}
-    ).sort("created_at", -1).to_list(100)
-    
-    return {"payments": payments}
 
-@api_router.get("/payments/config")
-async def get_payment_config():
-    """Get Paystack public key for frontend"""
-    return {
-        "public_key": PAYSTACK_PUBLIC_KEY,
-        "currency": "NGN"
-    }
+@app.get("/api/prompts")
+async def get_prompts(user: User = Depends(get_current_user)):
+    """Get smart prompts for the user based on their role and data"""
+    prompts = []
+    
+    if user.active_role == "merchant":
+        prompts = [
+            {
+                "id": "1",
+                "text": "Book storage for your inventory",
+                "action": "/orders/new",
+                "icon": "warehouse"
+            },
+            {
+                "id": "2", 
+                "text": "Find transport for your goods",
+                "action": "/orders/new",
+                "icon": "truck"
+            },
+            {
+                "id": "3",
+                "text": "Generate API keys for e-commerce integration",
+                "action": "/api-keys",
+                "icon": "key"
+            }
+        ]
+    else:
+        prompts = [
+            {
+                "id": "1",
+                "text": "Add a new asset to your fleet",
+                "action": "/assets",
+                "icon": "plus"
+            },
+            {
+                "id": "2",
+                "text": "View your assigned jobs",
+                "action": "/driver",
+                "icon": "truck"
+            },
+            {
+                "id": "3",
+                "text": "Check your earnings",
+                "action": "/driver",
+                "icon": "dollar"
+            }
+        ]
+    
+    return {"prompts": prompts}
 
-# ==================== PUSH NOTIFICATIONS ====================
 
-class PushSubscription(BaseModel):
-    subscription: dict
+# ==================== HEALTH CHECK ====================
 
-class PushUnsubscribe(BaseModel):
-    endpoint: str
-
-class PushNotificationSend(BaseModel):
-    user_ids: Optional[List[str]] = None  # None = all users
-    title: str
-    body: str
-    url: Optional[str] = None
-    tag: Optional[str] = None
-
-@api_router.get("/push/config")
-async def get_push_config():
-    """Get VAPID public key for push subscription"""
-    return {
-        "vapid_public_key": VAPID_PUBLIC_KEY,
-        "enabled": bool(VAPID_PUBLIC_KEY and VAPID_PRIVATE_KEY)
-    }
-
-@api_router.post("/push/subscribe")
-async def subscribe_push(data: PushSubscription, user: dict = Depends(get_current_user)):
-    """Subscribe to push notifications"""
-    if not VAPID_PUBLIC_KEY or not VAPID_PRIVATE_KEY:
-        raise HTTPException(status_code=500, detail="Push notifications not configured")
-    
-    subscription_record = {
-        "id": str(uuid.uuid4()),
-        "user_id": user["id"],
-        "endpoint": data.subscription.get("endpoint"),
-        "keys": data.subscription.get("keys"),
-        "subscription": data.subscription,
-        "created_at": datetime.now(timezone.utc).isoformat()
-    }
-    
-    # Upsert - update if endpoint exists, otherwise insert
-    await db.push_subscriptions.update_one(
-        {"endpoint": data.subscription.get("endpoint")},
-        {"$set": subscription_record},
-        upsert=True
-    )
-    
-    return {"success": True, "message": "Subscribed to push notifications"}
-
-@api_router.post("/push/unsubscribe")
-async def unsubscribe_push(data: PushUnsubscribe, user: dict = Depends(get_current_user)):
-    """Unsubscribe from push notifications"""
-    await db.push_subscriptions.delete_one({
-        "endpoint": data.endpoint,
-        "user_id": user["id"]
-    })
-    return {"success": True, "message": "Unsubscribed from push notifications"}
-
-class MobileDeviceRegister(BaseModel):
-    token: str
-    platform: str  # 'ios' or 'android'
-
-@api_router.post("/push/register-device")
-async def register_mobile_device(data: MobileDeviceRegister, user: dict = Depends(get_current_user)):
-    """Register a mobile device for Expo push notifications"""
-    device_record = {
-        "id": str(uuid.uuid4()),
-        "user_id": user["id"],
-        "token": data.token,
-        "platform": data.platform,
-        "created_at": datetime.now(timezone.utc).isoformat()
-    }
-    
-    # Upsert - update if token exists, otherwise insert
-    await db.mobile_devices.update_one(
-        {"token": data.token},
-        {"$set": device_record},
-        upsert=True
-    )
-    
-    return {"success": True, "message": "Device registered for push notifications"}
-
-@api_router.post("/push/send")
-async def send_push_notification(data: PushNotificationSend, user: dict = Depends(get_current_user)):
-    """Send push notification to users (admin only for now)"""
-    if not VAPID_PUBLIC_KEY or not VAPID_PRIVATE_KEY:
-        raise HTTPException(status_code=500, detail="Push notifications not configured")
-    
-    try:
-        from pywebpush import webpush, WebPushException
-    except ImportError:
-        raise HTTPException(status_code=500, detail="pywebpush not installed")
-    
-    # Get subscriptions
-    query = {}
-    if data.user_ids:
-        query["user_id"] = {"$in": data.user_ids}
-    
-    subscriptions = await db.push_subscriptions.find(query, {"_id": 0}).to_list(1000)
-    
-    if not subscriptions:
-        return {"success": False, "message": "No subscriptions found", "sent": 0}
-    
-    payload = json.dumps({
-        "title": data.title,
-        "body": data.body,
-        "icon": "/logo192.png",
-        "badge": "/logo192.png",
-        "tag": data.tag or "strapq-notification",
-        "data": {"url": data.url or "/"}
-    })
-    
-    sent_count = 0
-    failed_count = 0
-    
-    for sub in subscriptions:
-        try:
-            webpush(
-                subscription_info=sub["subscription"],
-                data=payload,
-                vapid_private_key=VAPID_PRIVATE_KEY,
-                vapid_claims={"sub": VAPID_SUBJECT}
-            )
-            sent_count += 1
-        except WebPushException as e:
-            logger.error(f"Push failed for {sub['endpoint']}: {e}")
-            failed_count += 1
-            # Remove invalid subscriptions
-            if e.response and e.response.status_code in [404, 410]:
-                await db.push_subscriptions.delete_one({"endpoint": sub["endpoint"]})
-        except Exception as e:
-            logger.error(f"Push error: {e}")
-            failed_count += 1
-    
-    return {"success": True, "sent": sent_count, "failed": failed_count}
-
-# Helper function to send notification to specific user
-async def notify_user(user_id: str, title: str, body: str, url: str = "/"):
-    """Internal function to send push notification to a user"""
-    if not VAPID_PUBLIC_KEY or not VAPID_PRIVATE_KEY:
-        return False
-    
-    try:
-        from pywebpush import webpush, WebPushException
-    except ImportError:
-        return False
-    
-    subscriptions = await db.push_subscriptions.find(
-        {"user_id": user_id}, {"_id": 0}
-    ).to_list(10)
-    
-    if not subscriptions:
-        return False
-    
-    payload = json.dumps({
-        "title": title,
-        "body": body,
-        "icon": "/logo192.png",
-        "data": {"url": url}
-    })
-    
-    for sub in subscriptions:
-        try:
-            webpush(
-                subscription_info=sub["subscription"],
-                data=payload,
-                vapid_private_key=VAPID_PRIVATE_KEY,
-                vapid_claims={"sub": VAPID_SUBJECT}
-            )
-        except Exception as e:
-            logger.error(f"Failed to notify user {user_id}: {e}")
-    
-    return True
-
-# Include the router at the end after all endpoints are defined
-app.include_router(api_router)
-
-@app.on_event("shutdown")
-async def shutdown_db_client():
-    client.close()
+@app.get("/api/health")
+async def health_check():
+    return {"status": "healthy", "version": "2.0.0", "database": "postgresql"}

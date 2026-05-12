@@ -52,8 +52,13 @@ export default function NewOrderPage() {
         pickup_location: { address: '', city: '', state: '', lat: 6.5244, lng: 3.3792 },
         delivery_location: { address: '', city: '', state: '', lat: 9.0820, lng: 8.6753 },
         storage_duration_days: 1,
+        slots_needed: 1,
+        storage_category: '',  // agricultural / non_agricultural
+        perishable_type: '',   // perishable / non_perishable
         notes: ''
     });
+    
+    const [slotReference, setSlotReference] = useState(null);
 
     const addItem = () => {
         setFormData({
@@ -74,6 +79,49 @@ export default function NewOrderPage() {
         const newItems = [...formData.items];
         newItems[index][field] = value;
         setFormData({ ...formData, items: newItems });
+    };
+
+    // Fetch slot reference when category is selected
+    const fetchSlotReference = async (storageCategory, perishableType) => {
+        if (!storageCategory || !perishableType) {
+            setSlotReference(null);
+            return;
+        }
+        try {
+            const response = await axios.get(`${API}/slots/reference`, {
+                params: { storage_category: storageCategory, perishable_type: perishableType }
+            });
+            setSlotReference(response.data);
+        } catch (error) {
+            console.error('Failed to fetch slot reference:', error);
+        }
+    };
+
+    const handleCategoryChange = (field, value) => {
+        const newData = { ...formData, [field]: value };
+        setFormData(newData);
+        fetchSlotReference(
+            field === 'storage_category' ? value : formData.storage_category,
+            field === 'perishable_type' ? value : formData.perishable_type
+        );
+    };
+
+    // Calculate dynamic output text based on slots
+    const getSlotOutputText = () => {
+        if (!slotReference || !formData.slots_needed) return '';
+        const slots = formData.slots_needed;
+        
+        // Parse reference text to get multiplier
+        if (slotReference.quadrant === 'Q1') {
+            return `${slots} Slots = ~${slots * 2} Bags of Rice/Grains`;
+        } else if (slotReference.quadrant === 'Q2') {
+            return `${slots} Slots = ~${slots * 3} Plastic Crates of Produce`;
+        } else if (slotReference.quadrant === 'Q3') {
+            return `${slots} Slots = ~${slots} Large Cartons`;
+        } else if (slotReference.quadrant === 'Q4') {
+            return `${slots} Slots = ~${slots * 2} Medium Cartons`;
+        }
+        return '';
     };
 
     const findMatches = async () => {
@@ -385,18 +433,123 @@ export default function NewOrderPage() {
                                 )}
 
                                 {(formData.order_type === 'storage' || formData.order_type === 'bundled') && (
-                                    <div className="space-y-2 pt-4 border-t">
-                                        <Label>Storage Duration (days)</Label>
-                                        <Input
-                                            type="number"
-                                            min="1"
-                                            value={formData.storage_duration_days}
-                                            onChange={(e) => setFormData({
-                                                ...formData,
-                                                storage_duration_days: parseInt(e.target.value) || 1
-                                            })}
-                                            className="rounded-sm w-32"
-                                        />
+                                    <div className="space-y-6 pt-4 border-t">
+                                        {/* 4-Quadrant Category Selection */}
+                                        <div className="space-y-4">
+                                            <Label className="text-base font-medium">What are you storing?</Label>
+                                            
+                                            {/* Storage Category */}
+                                            <div className="space-y-2">
+                                                <Label>Category</Label>
+                                                <div className="grid grid-cols-2 gap-3">
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleCategoryChange('storage_category', 'agricultural')}
+                                                        className={`p-4 border rounded-sm text-left transition-colors ${formData.storage_category === 'agricultural' ? 'border-[#0952b5] bg-[#0952b5]/5' : 'hover:border-[#0952b5]/50'}`}
+                                                        data-testid="category-agricultural"
+                                                    >
+                                                        <div className="font-medium">Agricultural</div>
+                                                        <div className="text-xs text-muted-foreground">Grains, produce, livestock feed</div>
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleCategoryChange('storage_category', 'non_agricultural')}
+                                                        className={`p-4 border rounded-sm text-left transition-colors ${formData.storage_category === 'non_agricultural' ? 'border-[#0952b5] bg-[#0952b5]/5' : 'hover:border-[#0952b5]/50'}`}
+                                                        data-testid="category-non-agricultural"
+                                                    >
+                                                        <div className="font-medium">Non-Agricultural</div>
+                                                        <div className="text-xs text-muted-foreground">Electronics, goods, materials</div>
+                                                    </button>
+                                                </div>
+                                            </div>
+                                            
+                                            {/* Perishable Type */}
+                                            <div className="space-y-2">
+                                                <Label>Type</Label>
+                                                <div className="grid grid-cols-2 gap-3">
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleCategoryChange('perishable_type', 'perishable')}
+                                                        className={`p-4 border rounded-sm text-left transition-colors ${formData.perishable_type === 'perishable' ? 'border-emerald-600 bg-emerald-600/5' : 'hover:border-emerald-600/50'}`}
+                                                        data-testid="type-perishable"
+                                                    >
+                                                        <div className="font-medium">Perishable</div>
+                                                        <div className="text-xs text-muted-foreground">Requires cold storage</div>
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => handleCategoryChange('perishable_type', 'non_perishable')}
+                                                        className={`p-4 border rounded-sm text-left transition-colors ${formData.perishable_type === 'non_perishable' ? 'border-emerald-600 bg-emerald-600/5' : 'hover:border-emerald-600/50'}`}
+                                                        data-testid="type-non-perishable"
+                                                    >
+                                                        <div className="font-medium">Non-Perishable</div>
+                                                        <div className="text-xs text-muted-foreground">Standard storage</div>
+                                                    </button>
+                                                </div>
+                                            </div>
+                                        </div>
+                                        
+                                        {/* Slot Booking */}
+                                        <div className="space-y-3">
+                                            <Label className="text-base font-medium">How many slots do you need?</Label>
+                                            
+                                            {/* Slot Reference Hint */}
+                                            {slotReference && (
+                                                <div className="p-4 bg-[#0952b5]/5 rounded-sm border border-[#0952b5]/20">
+                                                    <div className="flex items-center gap-2 mb-2">
+                                                        <Badge variant="outline" className="bg-[#0952b5]/10 text-[#0952b5] border-[#0952b5]/30">
+                                                            {slotReference.quadrant}
+                                                        </Badge>
+                                                        <span className="text-sm font-medium text-[#0952b5]">Reference Guide</span>
+                                                    </div>
+                                                    <p className="text-sm text-foreground font-medium">{slotReference.reference_text}</p>
+                                                    <p className="text-xs text-muted-foreground mt-1">
+                                                        Examples: {slotReference.examples.join(', ')}
+                                                    </p>
+                                                </div>
+                                            )}
+                                            
+                                            {/* Slot Input */}
+                                            <div className="flex items-end gap-4">
+                                                <div className="space-y-1">
+                                                    <Label>Number of Slots</Label>
+                                                    <Input
+                                                        type="number"
+                                                        min="1"
+                                                        value={formData.slots_needed}
+                                                        onChange={(e) => setFormData({
+                                                            ...formData,
+                                                            slots_needed: parseInt(e.target.value) || 1
+                                                        })}
+                                                        className="rounded-sm w-32"
+                                                        data-testid="slots-input"
+                                                    />
+                                                </div>
+                                                <div className="space-y-1">
+                                                    <Label>Duration (days)</Label>
+                                                    <Input
+                                                        type="number"
+                                                        min="1"
+                                                        value={formData.storage_duration_days}
+                                                        onChange={(e) => setFormData({
+                                                            ...formData,
+                                                            storage_duration_days: parseInt(e.target.value) || 1
+                                                        })}
+                                                        className="rounded-sm w-32"
+                                                    />
+                                                </div>
+                                            </div>
+                                            
+                                            {/* Dynamic Output */}
+                                            {slotReference && formData.slots_needed > 0 && (
+                                                <div className="p-3 bg-emerald-50 rounded-sm border border-emerald-200">
+                                                    <p className="text-sm text-emerald-800">
+                                                        <span className="font-bold">You are booking {formData.slots_needed} Slots.</span>
+                                                        {' '}This space fits roughly {getSlotOutputText().split('=')[1]?.trim() || 'N/A'}
+                                                    </p>
+                                                </div>
+                                            )}
+                                        </div>
                                     </div>
                                 )}
                             </CardContent>

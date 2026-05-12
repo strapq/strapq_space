@@ -60,12 +60,13 @@ class TestAuth:
         assert response.status_code == 401
 
     def test_switch_role(self, authenticated_client):
-        response = authenticated_client.put(f"{BASE_URL}/api/auth/switch-role")
+        # Switch to provider
+        response = authenticated_client.post(f"{BASE_URL}/api/auth/switch-role", json={"role": "provider"})
         assert response.status_code == 200
         data = response.json()
         assert data["active_role"] == "provider"
 
-        # Switch back
-        response2 = authenticated_client.put(f"{BASE_URL}/api/auth/switch-role")
+        # Switch back to merchant
+        response2 = authenticated_client.post(f"{BASE_URL}/api/auth/switch-role", json={"role": "merchant"})
         assert response2.status_code == 200
         assert response2.json()["active_role"] == "merchant"

@@ -43,8 +43,8 @@ export default function DashboardPage() {
     const fetchData = async () => {
         try {
             const [statsRes, promptsRes] = await Promise.all([
-                axios.get(`${API}/stats/${isMerchant ? 'merchant' : 'provider'}`),
-                axios.get(`${API}/prompts`)
+                axios.get(`${API}/dashboard/stats`),
+                axios.get(`${API}/prompts`).catch(() => ({ data: { prompts: [] } }))
             ]);
             setStats(statsRes.data);
             setPrompts(promptsRes.data.prompts || []);

@@ -11,37 +11,42 @@
 
 @layer base {
     :root {
-        /* strapQ Design System - Light Theme */
+        /* strapQ Design System - Light Theme with Blue (#0952b5) */
         --background: 210 40% 98%;
-        --foreground: 222 84% 5%;
+        --foreground: 215 90% 37%;
         --card: 0 0% 100%;
-        --card-foreground: 222 84% 5%;
+        --card-foreground: 215 90% 25%;
         --popover: 0 0% 100%;
-        --popover-foreground: 222 84% 5%;
-        --primary: 222 84% 5%;
+        --popover-foreground: 215 90% 25%;
+        --primary: 215 90% 37%;
         --primary-foreground: 210 40% 98%;
         --secondary: 214 32% 91%;
-        --secondary-foreground: 222 84% 5%;
+        --secondary-foreground: 215 90% 37%;
         --muted: 214 32% 91%;
-        --muted-foreground: 215 16% 47%;
-        --accent: 214 32% 91%;
-        --accent-foreground: 222 84% 5%;
+        --muted-foreground: 215 25% 50%;
+        --accent: 215 90% 95%;
+        --accent-foreground: 215 90% 37%;
         --destructive: 0 84% 60%;
         --destructive-foreground: 210 40% 98%;
         --border: 214 32% 91%;
         --input: 214 32% 91%;
-        --ring: 222 84% 5%;
+        --ring: 215 90% 37%;
         --radius: 0.25rem;
         
+        /* strapQ Brand Color */
+        --strapq-blue: 215 90% 37%;
+        --strapq-blue-light: 215 90% 50%;
+        --strapq-blue-dark: 215 90% 30%;
+        
         /* strapQ Custom Colors */
-        --merchant-accent: 217 91% 60%;
+        --merchant-accent: 215 90% 37%;
         --provider-accent: 160 84% 39%;
         --alert: 38 92% 50%;
         --success: 160 84% 39%;
         --error: 0 72% 51%;
         
         /* Charts */
-        --chart-1: 217 91% 60%;
+        --chart-1: 215 90% 37%;
         --chart-2: 160 84% 39%;
         --chart-3: 38 92% 50%;
         --chart-4: 280 65% 60%;
@@ -49,30 +54,30 @@
     }
 
     .dark {
-        --background: 222 84% 5%;
+        --background: 215 90% 8%;
         --foreground: 210 40% 98%;
-        --card: 222 47% 11%;
+        --card: 215 70% 12%;
         --card-foreground: 210 40% 98%;
-        --popover: 222 47% 11%;
+        --popover: 215 70% 12%;
         --popover-foreground: 210 40% 98%;
-        --primary: 210 40% 98%;
-        --primary-foreground: 222 47% 11%;
-        --secondary: 217 33% 17%;
+        --primary: 215 90% 50%;
+        --primary-foreground: 210 40% 98%;
+        --secondary: 215 50% 20%;
         --secondary-foreground: 210 40% 98%;
-        --muted: 217 33% 17%;
+        --muted: 215 50% 20%;
         --muted-foreground: 215 20% 65%;
-        --accent: 217 33% 17%;
+        --accent: 215 50% 20%;
         --accent-foreground: 210 40% 98%;
         --destructive: 0 62% 30%;
         --destructive-foreground: 210 40% 98%;
-        --border: 217 33% 17%;
-        --input: 217 33% 17%;
-        --ring: 212 27% 84%;
+        --border: 215 50% 20%;
+        --input: 215 50% 20%;
+        --ring: 215 90% 60%;
     }
 
     /* Role-based accent colors */
     [data-role="merchant"] {
-        --role-accent: 217 91% 60%;
+        --role-accent: 215 90% 37%;
         --role-accent-foreground: 210 40% 98%;
     }
 
@@ -171,7 +176,7 @@
 
     /* Merchant accent button */
     .btn-merchant {
-        @apply bg-blue-600 hover:bg-blue-700 text-white;
+        @apply bg-[#0952b5] hover:bg-[#073d8a] text-white;
     }
 
     /* Provider accent button */
@@ -269,7 +274,7 @@
     /* Text gradient */
     .text-gradient {
         @apply bg-clip-text text-transparent;
-        background-image: linear-gradient(135deg, #0f172a 0%, #334155 100%);
+        background-image: linear-gradient(135deg, #0952b5 0%, #0a6dd6 100%);
     }
 
     /* Nigerian Naira formatting */

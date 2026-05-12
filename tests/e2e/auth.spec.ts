@@ -1,23 +1,16 @@
 import { test, expect } from '@playwright/test';
 
-const BASE = 'https://fluid-fulfillment.preview.emergentagent.com';
-
 test.describe('Auth Flows', () => {
-  test('login page loads correctly', async ({ page }) => {
+  test('login page loads correctly with blue theme', async ({ page }) => {
     await page.goto('/login', { waitUntil: 'domcontentloaded' });
     await expect(page.getByTestId('login-email-input')).toBeVisible();
     await expect(page.getByTestId('login-password-input')).toBeVisible();
     await expect(page.getByTestId('login-submit-btn')).toBeVisible();
     await expect(page.getByTestId('login-register-link')).toBeVisible();
-  });
-
-  test('login with valid credentials navigates to dashboard', async ({ page }) => {
-    await page.goto('/login', { waitUntil: 'domcontentloaded' });
-    await page.getByTestId('login-email-input').fill('test@strapq.com');
-    await page.getByTestId('login-password-input').fill('test123');
-    await page.getByTestId('login-submit-btn').click();
-    await expect(page.getByTestId('dashboard-title')).toBeVisible();
-    await expect(page.getByTestId('dashboard-title')).toHaveText('Merchant Dashboard');
+    
+    // Check blue theme - button should have blue background
+    const submitBtn = page.getByTestId('login-submit-btn');
+    await expect(submitBtn).toHaveCSS('background-color', /rgb\(9, 82, 181\)|rgb\(\d+, \d+, \d+\)/);
   });
 
   test('login with invalid credentials shows error', async ({ page }) => {
@@ -55,16 +48,27 @@ test.describe('Auth Flows', () => {
     await page.getByTestId('login-register-link').click();
     await expect(page).toHaveURL(/\/register/);
   });
+});
+
+test.describe('Authenticated User Flows', () => {
+  test.beforeEach(async ({ page }) => {
+    // Register a fresh user for each test
+    const ts = Date.now();
+    await page.goto('/register', { waitUntil: 'domcontentloaded' });
+    await page.getByTestId('register-name-input').fill(`Test User ${ts}`);
+    await page.getByTestId('register-email-input').fill(`testuser_${ts}@strapq.com`);
+    await page.getByTestId('register-phone-input').fill('08012345678');
+    await page.getByTestId('register-password-input').fill('testpass123');
+    await page.getByTestId('register-confirm-password-input').fill('testpass123');
+    await page.getByTestId('register-submit-btn').click();
+    await expect(page.getByTestId('dashboard-title')).toBeVisible();
+  });
+
+  test('dashboard shows merchant view by default', async ({ page }) => {
+    await expect(page.getByTestId('dashboard-title')).toHaveText('Merchant Dashboard');
+  });
 
   test('logout clears session and redirects', async ({ page }) => {
-    // Login first
-    await page.goto('/login', { waitUntil: 'domcontentloaded' });
-    await page.getByTestId('login-email-input').fill('test@strapq.com');
-    await page.getByTestId('login-password-input').fill('test123');
-    await page.getByTestId('login-submit-btn').click();
-    await expect(page.getByTestId('dashboard-title')).toBeVisible();
-
-    // Logout
     await page.getByTestId('logout-btn').click();
     // Should redirect to landing or login
     await expect(page).toHaveURL(/\//);

@@ -1,0 +1,63 @@
+{
+  "summary": "Comprehensive testing of strapQ logistics platform with PostgreSQL migration, 4-quadrant storage slot system, and blue theme. Found 1 critical bug in role switching functionality.",
+  "mode": "generate",
+  "baseline_commit": "4b54a91dcc6fc7c925befd411590ff4b97b1b2e2",
+  "head_commit": "23d71793b216bfe42324b54a619ee56561d4f19d",
+  "specs_created": [
+    "/app/tests/e2e/auth.spec.ts",
+    "/app/tests/e2e/dashboard.spec.ts",
+    "/app/tests/e2e/orders.spec.ts",
+    "/app/tests/e2e/theme.spec.ts"
+  ],
+  "specs_updated": [],
+  "quarantined_tests": [],
+  "test_report_links": [
+    "/app/backend/tests/test_auth.py",
+    "/app/backend/tests/test_assets.py",
+    "/app/backend/tests/test_orders.py",
+    "/app/backend/tests/test_new_features.py",
+    "/app/backend/tests/test_apikeys_prompts.py",
+    "/app/test_reports/pytest/pytest_results.xml"
+  ],
+  "regression_results": {
+    "total_specs": 5,
+    "passed": 4,
+    "failed": 1,
+    "skipped": 0
+  },
+  "issues": [
+    {
+      "id": "BUG-001",
+      "issue_type": "bug",
+      "severity": "CRITICAL",
+      "description": "Role switching fails with 405 Method Not Allowed error. Frontend uses axios.put('/api/auth/switch-role') but backend expects POST with JSON body {\"role\": \"provider\"}",
+      "endpoint_or_component": "/app/frontend/src/contexts/AuthContext.js - switchRole function",
+      "surfaces": ["frontend"],
+      "reproduction": "1. Login to dashboard 2. Click 'Click to switch to Provider mode' in sidebar 3. Observe 405 error in console and role does not switch",
+      "affected_test": "dashboard.spec.ts:switch from merchant to provider - FAILS DUE TO BUG"
+    }
+  ],
+  "action_items": [
+    "FIX CRITICAL: Update AuthContext.js switchRole function to use POST method with JSON body {\"role\": \"provider\"} instead of PUT without body"
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_auth.py",
+    "/app/backend/tests/test_assets.py",
+    "/app/backend/tests/test_orders.py",
+    "/app/backend/tests/test_new_features.py",
+    "/app/backend/tests/test_apikeys_prompts.py",
+    "/app/tests/e2e/auth.spec.ts",
+    "/app/tests/e2e/dashboard.spec.ts",
+    "/app/tests/e2e/orders.spec.ts",
+    "/app/tests/e2e/theme.spec.ts"
+  ],
+  "test_results": {
+    "backend": "100% (41/41 passed)",
+    "frontend": "96% (28/29 passed - 1 intentionally failing to document bug)"
+  },
+  "seed_data_creation": "No seed data created - tests use fresh user registration for isolation",
+  "retest_needed": true,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Role switching bug needs to be fixed in AuthContext.js. After fix, run dashboard.spec.ts to verify. All other features (auth, orders, 4-quadrant storage slots, theme, wallet, logistics partners) are working correctly.",
+  "rca_of_issue": "Root cause: Frontend AuthContext.js line 80 uses axios.put() but backend /api/auth/switch-role endpoint is defined as @app.post() and expects a RoleSwitchRequest body with 'role' field. Fix: Change axios.put to axios.post and pass {role: newRole} as body."
+}

@@ -51,10 +51,15 @@ module.exports = {
                     5: "hsl(var(--chart-5))",
                 },
                 // strapQ custom colors
+                strapq: {
+                    DEFAULT: "#0952b5",
+                    light: "#0a6dd6",
+                    dark: "#073d8a",
+                },
                 merchant: {
-                    DEFAULT: "#2563EB",
-                    light: "#3B82F6",
-                    dark: "#1D4ED8",
+                    DEFAULT: "#0952b5",
+                    light: "#0a6dd6",
+                    dark: "#073d8a",
                 },
                 provider: {
                     DEFAULT: "#059669",

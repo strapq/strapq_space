@@ -35,10 +35,8 @@ export default function LandingPage() {
             <nav className="fixed top-0 left-0 right-0 z-50 glass border-b border-border/50">
                 <div className="max-w-7xl mx-auto px-6 py-4 flex items-center justify-between">
                     <Link to="/" className="flex items-center gap-2" data-testid="nav-logo">
-                        <div className="w-8 h-8 bg-primary rounded-sm flex items-center justify-center">
-                            <Package className="w-5 h-5 text-primary-foreground" />
-                        </div>
-                        <span className="font-heading font-bold text-xl tracking-tight">strapQ</span>
+                        <img src="/strapq-logo.png" alt="strapQ" className="w-8 h-8 object-contain" />
+                        <span className="font-heading font-bold text-xl tracking-tight text-[#0952b5]">strapQ</span>
                     </Link>
                     
                     <div className="hidden md:flex items-center gap-8">

@@ -145,10 +145,8 @@ export const DashboardLayout = ({ children }) => {
                 showNotificationPrompt ? "top-12" : "top-0"
             )}>
                 <Link to="/dashboard" className="flex items-center gap-2">
-                    <div className="w-8 h-8 bg-primary rounded-sm flex items-center justify-center">
-                        <Package className="w-5 h-5 text-primary-foreground" />
-                    </div>
-                    <span className="font-heading font-bold text-lg">strapQ</span>
+                    <img src="/strapq-logo.png" alt="strapQ" className="w-8 h-8 object-contain" />
+                    <span className="font-heading font-bold text-lg text-[#0952b5]">strapQ</span>
                 </Link>
                 <div className="flex items-center gap-2">
                     {pushSupported && (
@@ -188,10 +186,8 @@ export const DashboardLayout = ({ children }) => {
                 {/* Logo */}
                 <div className="h-16 border-b flex items-center justify-between px-4">
                     <Link to="/dashboard" className="flex items-center gap-2">
-                        <div className="w-8 h-8 bg-primary rounded-sm flex items-center justify-center flex-shrink-0">
-                            <Package className="w-5 h-5 text-primary-foreground" />
-                        </div>
-                        {sidebarOpen && <span className="font-heading font-bold text-lg">strapQ</span>}
+                        <img src="/strapq-logo.png" alt="strapQ" className="w-8 h-8 object-contain flex-shrink-0" />
+                        {sidebarOpen && <span className="font-heading font-bold text-lg text-[#0952b5]">strapQ</span>}
                     </Link>
                     <div className="flex items-center gap-1">
                         {pushSupported && sidebarOpen && (
@@ -229,7 +225,7 @@ export const DashboardLayout = ({ children }) => {
                         onClick={handleSwitchRole}
                         className={cn(
                             "w-full flex items-center gap-3 p-3 rounded-sm transition-colors",
-                            isMerchant ? "bg-blue-50 text-blue-700" : "bg-emerald-50 text-emerald-700"
+                            isMerchant ? "bg-[#0952b5]/10 text-[#0952b5]" : "bg-emerald-50 text-emerald-700"
                         )}
                         data-testid="role-switcher"
                     >
