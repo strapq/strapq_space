@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import axios from 'axios';
 import { DashboardLayout } from '@/components/layout/DashboardLayout';
@@ -21,7 +21,10 @@ import {
     CheckCircle2,
     Shield,
     Zap,
-    CreditCard
+    CreditCard,
+    Star,
+    MapPin,
+    Sparkles
 } from 'lucide-react';
 import { toast } from 'sonner';
 
@@ -59,6 +62,8 @@ export default function NewOrderPage() {
     });
     
     const [slotReference, setSlotReference] = useState(null);
+    const [recommendations, setRecommendations] = useState([]);
+    const [recommendationsLoading, setRecommendationsLoading] = useState(false);
 
     const addItem = () => {
         setFormData({
@@ -85,6 +90,7 @@ export default function NewOrderPage() {
     const fetchSlotReference = async (storageCategory, perishableType) => {
         if (!storageCategory || !perishableType) {
             setSlotReference(null);
+            setRecommendations([]);
             return;
         }
         try {
@@ -92,9 +98,65 @@ export default function NewOrderPage() {
                 params: { storage_category: storageCategory, perishable_type: perishableType }
             });
             setSlotReference(response.data);
+            
+            // Fetch smart recommendations
+            fetchRecommendations(storageCategory, perishableType);
         } catch (error) {
             console.error('Failed to fetch slot reference:', error);
         }
+    };
+
+    // Fetch smart recommendations
+    const fetchRecommendations = async (storageCategory, perishableType) => {
+        setRecommendationsLoading(true);
+        try {
+            const response = await axios.post(`${API}/recommendations/storage`, {
+                storage_category: storageCategory,
+                perishable_type: perishableType,
+                slots_needed: formData.slots_needed || 1,
+                user_city: formData.pickup_location.city,
+                user_state: formData.pickup_location.state
+            });
+            setRecommendations(response.data.recommendations || []);
+        } catch (error) {
+            console.error('Failed to fetch recommendations:', error);
+            setRecommendations([]);
+        } finally {
+            setRecommendationsLoading(false);
+        }
+    };
+
+    // Refresh recommendations when slots change
+    useEffect(() => {
+        if (formData.storage_category && formData.perishable_type && formData.order_type === 'storage') {
+            const timer = setTimeout(() => {
+                fetchRecommendations(formData.storage_category, formData.perishable_type);
+            }, 500);
+            return () => clearTimeout(timer);
+        }
+    }, [formData.slots_needed, formData.pickup_location.city]);
+
+    // Select a recommended asset
+    const selectRecommendation = (recommendation) => {
+        // Pre-fill the form with the recommendation
+        toast.success(`Selected ${recommendation.name}`);
+        
+        // Add to matches and go to step 2
+        setMatches([{
+            asset_id: recommendation.id,
+            name: recommendation.name,
+            asset_type: recommendation.asset_type,
+            location: recommendation.location,
+            is_trusted: recommendation.is_trusted,
+            available_slots: recommendation.available_slots,
+            price_per_slot: recommendation.price_per_slot,
+            estimated_price: recommendation.estimated_price,
+            slot_reference: recommendation.slot_reference,
+            match_score: recommendation.match_score,
+            match_reasons: recommendation.match_reasons
+        }]);
+        setSelectedMatch(0);
+        setStep(2);
     };
 
     const handleCategoryChange = (field, value) => {
@@ -547,6 +609,94 @@ export default function NewOrderPage() {
                                                         <span className="font-bold">You are booking {formData.slots_needed} Slots.</span>
                                                         {' '}This space fits roughly {getSlotOutputText().split('=')[1]?.trim() || 'N/A'}
                                                     </p>
+                                                </div>
+                                            )}
+                                            
+                                            {/* Smart Recommendations */}
+                                            {slotReference && (
+                                                <div className="mt-6 space-y-4">
+                                                    <div className="flex items-center gap-2">
+                                                        <Sparkles className="w-5 h-5 text-[#0952b5]" />
+                                                        <Label className="text-base font-medium">Smart Recommendations</Label>
+                                                        {recommendationsLoading && <Loader2 className="w-4 h-4 animate-spin text-[#0952b5]" />}
+                                                    </div>
+                                                    
+                                                    {recommendations.length > 0 ? (
+                                                        <div className="space-y-3">
+                                                            {recommendations.map((rec, index) => (
+                                                                <div 
+                                                                    key={rec.id}
+                                                                    className={`p-4 border rounded-sm cursor-pointer transition-all hover:border-[#0952b5] hover:shadow-md ${index === 0 ? 'border-[#0952b5] bg-[#0952b5]/5 ring-1 ring-[#0952b5]/20' : ''}`}
+                                                                    onClick={() => selectRecommendation(rec)}
+                                                                    data-testid={`recommendation-${index}`}
+                                                                >
+                                                                    <div className="flex items-start justify-between mb-2">
+                                                                        <div className="flex items-center gap-2">
+                                                                            <Warehouse className="w-5 h-5 text-[#0952b5]" />
+                                                                            <div>
+                                                                                <span className="font-medium">{rec.name}</span>
+                                                                                {index === 0 && (
+                                                                                    <Badge className="ml-2 bg-[#0952b5] text-white">Best Match</Badge>
+                                                                                )}
+                                                                                {rec.is_trusted && (
+                                                                                    <Badge variant="outline" className="ml-2 border-emerald-500 text-emerald-600">
+                                                                                        <Shield className="w-3 h-3 mr-1" />
+                                                                                        Trusted
+                                                                                    </Badge>
+                                                                                )}
+                                                                            </div>
+                                                                        </div>
+                                                                        <div className="text-right">
+                                                                            <div className="text-lg font-bold text-[#0952b5]">
+                                                                                {formatNaira(rec.estimated_price)}
+                                                                            </div>
+                                                                            <div className="text-xs text-muted-foreground">
+                                                                                {formatNaira(rec.price_per_slot)}/slot
+                                                                            </div>
+                                                                        </div>
+                                                                    </div>
+                                                                    
+                                                                    <div className="flex items-center gap-4 text-sm text-muted-foreground mb-2">
+                                                                        <span className="flex items-center gap-1">
+                                                                            <MapPin className="w-4 h-4" />
+                                                                            {rec.location.city}, {rec.location.state}
+                                                                        </span>
+                                                                        <span className="flex items-center gap-1">
+                                                                            <Star className="w-4 h-4 text-yellow-500" />
+                                                                            {rec.owner_rating?.toFixed(1) || '0.0'}
+                                                                        </span>
+                                                                        <Badge variant="secondary" className="text-xs">
+                                                                            {rec.proximity}
+                                                                        </Badge>
+                                                                    </div>
+                                                                    
+                                                                    <div className="flex flex-wrap gap-1">
+                                                                        {rec.match_reasons?.map((reason, i) => (
+                                                                            <Badge key={i} variant="outline" className="text-xs bg-emerald-50 text-emerald-700 border-emerald-200">
+                                                                                <CheckCircle2 className="w-3 h-3 mr-1" />
+                                                                                {reason}
+                                                                            </Badge>
+                                                                        ))}
+                                                                    </div>
+                                                                    
+                                                                    <div className="mt-2 flex items-center justify-between text-xs">
+                                                                        <span className="text-muted-foreground">
+                                                                            {rec.available_slots} slots available
+                                                                        </span>
+                                                                        <span className="text-[#0952b5] font-medium">
+                                                                            Match Score: {rec.match_score}%
+                                                                        </span>
+                                                                    </div>
+                                                                </div>
+                                                            ))}
+                                                        </div>
+                                                    ) : !recommendationsLoading ? (
+                                                        <div className="p-4 text-center text-muted-foreground bg-muted/50 rounded-sm">
+                                                            <Warehouse className="w-8 h-8 mx-auto mb-2 opacity-50" />
+                                                            <p className="text-sm">No storage facilities match your criteria yet.</p>
+                                                            <p className="text-xs">Try adjusting your location or category.</p>
+                                                        </div>
+                                                    ) : null}
                                                 </div>
                                             )}
                                         </div>

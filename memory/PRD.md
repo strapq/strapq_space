@@ -86,6 +86,18 @@ The 85% buffer rule and 4-quadrant categorization:
 | Q3 | Non-Agricultural | Non-Perishable | 1 Slot = 1 Large Carton |
 | Q4 | Non-Agricultural | Perishable | 1 Slot = 2 Medium Cartons |
 
+### Smart Recommendations - COMPLETE (March 2026)
+- [x] Storage recommendations based on 4-quadrant matching
+- [x] Proximity scoring (same city > same state > other)
+- [x] Availability scoring (high > medium)
+- [x] Trusted partner bonus scoring
+- [x] Price competitiveness scoring
+- [x] Match score calculation (0-100%)
+- [x] Match reasons display (top 3)
+- [x] Quick selection to proceed with booking
+- [x] Real-time recommendations refresh on slot change
+- [x] Transport recommendations endpoint (pickup city based)
+
 ### E-Commerce Routing Logic - COMPLETE
 - [x] Logistics partner coverage zones (city-based)
 - [x] Pricing models (static flat rate / dynamic distance-based)
