@@ -77,10 +77,12 @@ export const AuthProvider = ({ children }) => {
     };
 
     const switchRole = async () => {
-        const response = await axios.put(`${API}/auth/switch-role`);
+        const newRole = user?.active_role === 'merchant' ? 'provider' : 'merchant';
+        const response = await axios.post(`${API}/auth/switch-role`, { role: newRole });
         setUser(prev => ({
             ...prev,
-            active_role: response.data.active_role
+            active_role: response.data.active_role,
+            roles: response.data.roles
         }));
         return response.data.active_role;
     };
