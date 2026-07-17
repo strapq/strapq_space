@@ -12,6 +12,7 @@ import AssetsPage from "@/pages/AssetsPage";
 import OrdersPage from "@/pages/OrdersPage";
 import NewOrderPage from "@/pages/NewOrderPage";
 import APIKeysPage from "@/pages/APIKeysPage";
+import CarrierRosterPage from "@/pages/CarrierRosterPage";
 import TrackingPage from "@/pages/TrackingPage";
 import MapPage from "@/pages/MapPage";
 import PaymentCallbackPage from "@/pages/PaymentCallbackPage";
@@ -70,6 +71,7 @@ function AppRoutes() {
             <Route path="/orders" element={<ProtectedRoute><OrdersPage /></ProtectedRoute>} />
             <Route path="/orders/new" element={<ProtectedRoute><NewOrderPage /></ProtectedRoute>} />
             <Route path="/api-keys" element={<ProtectedRoute><APIKeysPage /></ProtectedRoute>} />
+            <Route path="/carrier-roster" element={<ProtectedRoute><CarrierRosterPage /></ProtectedRoute>} />
             <Route path="/map" element={<ProtectedRoute><MapPage /></ProtectedRoute>} />
             <Route path="/payment/callback" element={<ProtectedRoute><PaymentCallbackPage /></ProtectedRoute>} />
             <Route path="/driver" element={<ProtectedRoute><DriverAppPage /></ProtectedRoute>} />

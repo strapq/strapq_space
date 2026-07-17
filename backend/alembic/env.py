@@ -1,5 +1,6 @@
 from logging.config import fileConfig
 import os
+import re
 from pathlib import Path
 from dotenv import load_dotenv
 
@@ -27,7 +28,20 @@ target_metadata = Base.metadata
 
 
 def get_url():
-    return os.environ.get('DATABASE_URL')
+    """Get database URL, converting transaction pooler to session pooler for Alembic.
+    
+    Supabase transaction pooler (port 6543) doesn't work with Alembic because it
+    closes connections after each transaction. Session pooler (port 5432) on the
+    same pooler host maintains session state which Alembic needs.
+    
+    Transaction pooler: postgresql://postgres.REF:PASS@pooler.supabase.com:6543/postgres
+    Session pooler:     postgresql://postgres.REF:PASS@pooler.supabase.com:5432/postgres
+    """
+    url = os.environ.get('DATABASE_URL')
+    if url and '.pooler.supabase.com' in url:
+        # Simply change port from 6543 (transaction) to 5432 (session)
+        url = url.replace(':6543/', ':5432/')
+    return url
 
 
 def run_migrations_offline() -> None:

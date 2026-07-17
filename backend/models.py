@@ -134,14 +134,14 @@ class Asset(Base):
     lng = Column(Float, nullable=True)
     
     # Capacity (raw)
-    total_volume = Column(Float, default=0)  # cubic meters
+    floor_area_sqm = Column(Float, default=0)  # Square meters (Length x Width)
     total_weight = Column(Float, default=0)  # kg
     
-    # For Storage: Slot System with 85% buffer
+    # For Storage: Slot System with 85% buffer (1 slot = 1 sqm)
     length_m = Column(Float, nullable=True)  # Length in meters
     width_m = Column(Float, nullable=True)   # Width in meters  
-    height_m = Column(Float, nullable=True)  # Height in meters
-    total_slots = Column(Integer, default=0)  # Raw slots (volume / 0.1)
+    height_m = Column(Float, nullable=True)  # Height in meters (for reference)
+    total_slots = Column(Integer, default=0)  # Raw slots (floor area in sqm)
     available_slots = Column(Integer, default=0)  # After 85% buffer
     booked_slots = Column(Integer, default=0)
     
@@ -416,5 +416,34 @@ class StorageBooking(Base):
     reference_text = Column(String(255), nullable=True)  # "50 slots = ~100 Bags of Rice"
     
     status = Column(String(20), default="active")  # active, completed, cancelled
+    
+    created_at = Column(DateTime(timezone=True), default=utc_now)
+
+
+class PriceAlert(Base):
+    """Price alerts for storage locations"""
+    __tablename__ = 'price_alerts'
+    
+    id = Column(String(36), primary_key=True, default=generate_uuid)
+    user_id = Column(String(36), ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True)
+    
+    # Location preferences
+    city = Column(String(100), nullable=True)
+    state = Column(String(100), nullable=True)
+    
+    # Category preferences
+    storage_category = Column(String(50), nullable=False)  # agricultural/non_agricultural
+    perishable_type = Column(String(50), nullable=False)   # perishable/non_perishable
+    
+    # Price threshold
+    max_price_per_slot = Column(Float, nullable=False)  # Alert when price drops below this
+    
+    # Alert settings
+    is_active = Column(Boolean, default=True)
+    notification_method = Column(String(20), default="push")  # push, email, both
+    
+    # Stats
+    last_triggered = Column(DateTime(timezone=True), nullable=True)
+    trigger_count = Column(Integer, default=0)
     
     created_at = Column(DateTime(timezone=True), default=utc_now)

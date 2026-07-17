@@ -30,6 +30,7 @@ const merchantNavItems = [
     { path: '/map', label: 'Asset Map', icon: Map },
     { path: '/orders', label: 'Orders', icon: ShoppingCart },
     { path: '/orders/new', label: 'New Order', icon: Package },
+    { path: '/carrier-roster', label: 'Carrier Roster', icon: Truck },
     { path: '/api-keys', label: 'API Keys', icon: Key },
 ];
 

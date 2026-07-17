@@ -120,15 +120,15 @@ class AssetCreate(BaseModel):
     asset_type: str
     description: Optional[str] = None
     location: Optional[LocationModel] = None
-    # Dimensions for storage
+    # Dimensions for storage (square meters)
     length_m: Optional[float] = None
     width_m: Optional[float] = None
-    height_m: Optional[float] = None
+    height_m: Optional[float] = None  # For reference only
     # Storage categories
     storage_category: Optional[str] = None  # agricultural/non_agricultural
     perishable_type: Optional[str] = None   # perishable/non_perishable
     # Capacity
-    total_volume: Optional[float] = None
+    floor_area_sqm: Optional[float] = None  # Square meters (auto-calculated if dimensions provided)
     total_weight: Optional[float] = None
     # Pricing
     price_per_km: Optional[float] = None
@@ -147,9 +147,9 @@ class AssetResponse(BaseModel):
     status: str
     description: Optional[str]
     location: Optional[LocationModel]
-    total_volume: float
+    floor_area_sqm: float
     total_weight: float
-    # Slot system
+    # Slot system (1 slot = 1 sqm)
     total_slots: int
     available_slots: int
     booked_slots: int
@@ -328,51 +328,94 @@ async def verify_api_key(
     
     return api_key
 
-def calculate_storage_slots(length_m: float, width_m: float, height_m: float) -> dict:
-    """Calculate storage slots with 85% buffer rule"""
-    total_volume = length_m * width_m * height_m
-    raw_slots = int(total_volume / 0.1)  # 0.1 cubic meter per slot
+def calculate_storage_slots(length_m: float, width_m: float, height_m: float = None) -> dict:
+    """Calculate storage slots with 85% buffer rule using square meters (floor area)
+    
+    1 strapQ Slot = 1 square meter (1m²) of floor space
+    """
+    floor_area = length_m * width_m  # Square meters
+    raw_slots = int(floor_area)  # 1 slot = 1 square meter
     available_slots = int(raw_slots * 0.85)  # 85% buffer
     return {
-        "total_volume": total_volume,
+        "floor_area_sqm": floor_area,
         "raw_slots": raw_slots,
-        "available_slots": available_slots
+        "available_slots": available_slots,
+        "height_m": height_m  # Keep for reference but not used in slot calculation
     }
+
+# ==================== COMPREHENSIVE SLOT MATRIX ====================
+# 1 strapQ Slot = 1 square meter (1m²) of floor space
+# Benchmark: 1 Slot (1m²) safely holds 2 standard 50kg bags of rice tightly stacked
+
+SLOT_MATRIX = {
+    # Quadrant 1: Agricultural + Non-Perishable
+    "agricultural_non_perishable": {
+        "quadrant": "Q1",
+        "items": [
+            {"name": "50kg Bag of Rice", "slot_value": 0.5, "reference": "1 Slot (1m²) holds 2 Bags of Rice"},
+            {"name": "25L Jerrycan (Palm Oil)", "slot_value": 0.5, "reference": "1 Slot (1m²) holds 2 Jerrycans"},
+            {"name": "Large Sack of Watermelons/Oranges", "slot_value": 2.5, "reference": "2.5 Slots (2.5m²) holds 1 Large Sack"},
+        ],
+        "examples": ["Grains", "Nuts", "Tubers", "Hard Fruits", "Rice", "Beans", "Palm Oil"]
+    },
+    
+    # Quadrant 2: Agricultural + Perishable
+    "agricultural_perishable": {
+        "quadrant": "Q2",
+        "items": [
+            {"name": "Standard Plastic Crate (Tomatoes)", "slot_value": 0.33, "reference": "1 Slot (1m²) holds 3 Plastic Crates"},
+        ],
+        "examples": ["Fresh Produce", "Soft Fruits", "Vegetables", "Tomatoes", "Peppers"]
+    },
+    
+    # Quadrant 3: Non-Agricultural + Non-Perishable
+    "non_agricultural_non_perishable": {
+        "quadrant": "Q3",
+        "items": [
+            {"name": "Solar Panel (400W/500W)", "slot_value": 0.2, "reference": "1 Slot (1m²) holds 5 Solar Panels (Stacked)"},
+            {"name": "Small Inverter & Battery", "slot_value": 0.3, "reference": "1 Slot (1m²) holds 3 Small Inverters/Batteries"},
+            {"name": "Small Carton (Laptop, Blender)", "slot_value": 0.3, "reference": "1 Slot (1m²) holds 3 Small Cartons"},
+            {"name": "Medium Carton", "slot_value": 0.5, "reference": "1 Slot (1m²) holds 2 Medium Cartons"},
+            {"name": "Large Inverter & Large Battery", "slot_value": 0.5, "reference": "1 Slot (1m²) holds 2 Large Inverters/Batteries"},
+            {"name": "Large Carton (Small Tiger Gen, Computer)", "slot_value": 1.0, "reference": "1 Slot (1m²) holds 1 Large Carton"},
+        ],
+        "examples": ["Tech", "Electronics", "Hardware", "Appliances", "Solar", "Inverters"]
+    },
+    
+    # Quadrant 4: Non-Agricultural + Perishable
+    "non_agricultural_perishable": {
+        "quadrant": "Q4",
+        "items": [
+            {"name": "Medium Skincare/Pharma Carton", "slot_value": 0.5, "reference": "1 Slot (1m²) holds 2 Medium Cartons"},
+        ],
+        "examples": ["Skincare", "Pharmaceuticals", "Cosmetics", "Temperature-Sensitive Goods"]
+    }
+}
+
+# Visual Proxy Fallback for unlisted items
+VISUAL_PROXY_OPTIONS = [
+    {"label": "Half the size of a rice bag", "slot_value": 0.25, "items_per_slot": 4},
+    {"label": "Exactly the same size as a rice bag", "slot_value": 0.5, "items_per_slot": 2},
+    {"label": "Twice as big as a rice bag", "slot_value": 1.0, "items_per_slot": 1},
+    {"label": "Five times as big as a rice bag", "slot_value": 2.5, "items_per_slot": 0.4},
+]
+
 
 def get_slot_reference(storage_category: str, perishable_type: str) -> SlotReferenceResponse:
     """Get visual reference for slot capacity based on 4-quadrant system"""
-    quadrants = {
-        ("agricultural", "non_perishable"): {
-            "quadrant": "Q1",
-            "reference_text": "1 Slot holds 2 standard 50kg Bags",
-            "examples": ["Grains", "Beans", "Nuts", "Rice", "Flour"]
-        },
-        ("agricultural", "perishable"): {
-            "quadrant": "Q2",
-            "reference_text": "1 Slot holds 3 standard Plastic Crates",
-            "examples": ["Tomatoes", "Fresh Fruit", "Vegetables", "Yams"]
-        },
-        ("non_agricultural", "non_perishable"): {
-            "quadrant": "Q3",
-            "reference_text": "1 Slot holds 1 Large Carton (or 1 Inverter, 0.25 slot for 1 battery)",
-            "examples": ["Electronics", "Solar Panels", "Spare Parts", "Appliances"]
-        },
-        ("non_agricultural", "perishable"): {
-            "quadrant": "Q4",
-            "reference_text": "1 Slot holds 2 Medium Cartons",
-            "examples": ["Skincare", "Pharmaceuticals", "Cosmetics", "Perishable Goods"]
-        }
-    }
+    matrix_key = f"{storage_category}_{perishable_type}"
+    matrix_data = SLOT_MATRIX.get(matrix_key, SLOT_MATRIX["non_agricultural_non_perishable"])
     
-    key = (storage_category, perishable_type)
-    data = quadrants.get(key, quadrants[("non_agricultural", "non_perishable")])
+    # Get primary reference (first item in the list)
+    primary_item = matrix_data["items"][0] if matrix_data["items"] else None
+    reference_text = primary_item["reference"] if primary_item else "1 Slot holds standard items"
     
     return SlotReferenceResponse(
-        quadrant=data["quadrant"],
+        quadrant=matrix_data["quadrant"],
         category=storage_category,
         perishable=perishable_type,
-        reference_text=data["reference_text"],
-        examples=data["examples"]
+        reference_text=reference_text,
+        examples=matrix_data["examples"]
     )
 
 def calculate_distance(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
@@ -585,8 +628,8 @@ async def get_assets(
             "lat": a.lat,
             "lng": a.lng
         } if a.city else None,
-        "total_volume": a.total_volume,
-        "total_weight": a.total_weight,
+        "floor_area_sqm": a.floor_area_sqm or 0,
+        "total_weight": a.total_weight or 0,
         "total_slots": a.total_slots,
         "available_slots": a.available_slots,
         "booked_slots": a.booked_slots,
@@ -613,16 +656,18 @@ async def create_asset(
             update(User).where(User.id == user.id).values(roles=new_roles)
         )
     
-    # Calculate slots for storage assets
+    # Calculate slots for storage assets (1 slot = 1 sqm)
     total_slots = 0
     available_slots = 0
+    floor_area_sqm = 0
     if asset_data.asset_type in ["warehouse", "dark_store", "cold_storage"]:
-        if asset_data.length_m and asset_data.width_m and asset_data.height_m:
+        if asset_data.length_m and asset_data.width_m:
             slot_data = calculate_storage_slots(
                 asset_data.length_m,
                 asset_data.width_m,
                 asset_data.height_m
             )
+            floor_area_sqm = slot_data["floor_area_sqm"]
             total_slots = slot_data["raw_slots"]
             available_slots = slot_data["available_slots"]
     
@@ -639,11 +684,11 @@ async def create_asset(
         length_m=asset_data.length_m,
         width_m=asset_data.width_m,
         height_m=asset_data.height_m,
+        floor_area_sqm=floor_area_sqm,
         total_slots=total_slots,
         available_slots=available_slots,
         storage_category=asset_data.storage_category,
         perishable_type=asset_data.perishable_type,
-        total_volume=asset_data.total_volume or 0,
         total_weight=asset_data.total_weight or 0,
         price_per_km=asset_data.price_per_km,
         price_per_day=asset_data.price_per_day,
@@ -691,7 +736,7 @@ async def get_asset(asset_id: str, db: AsyncSession = Depends(get_db)):
             "lat": asset.lat,
             "lng": asset.lng
         } if asset.city else None,
-        "total_volume": asset.total_volume,
+        "floor_area_sqm": asset.floor_area_sqm or 0,
         "total_slots": asset.total_slots,
         "available_slots": asset.available_slots,
         "booked_slots": asset.booked_slots,
@@ -793,6 +838,108 @@ async def get_slot_reference_endpoint(
 ):
     """Get visual reference for slot capacity based on 4-quadrant categorization"""
     return get_slot_reference(storage_category, perishable_type)
+
+
+@app.get("/api/slots/matrix")
+async def get_full_slot_matrix(
+    storage_category: Optional[str] = None,
+    perishable_type: Optional[str] = None
+):
+    """Get the complete slot matrix with all items and their slot values"""
+    
+    if storage_category and perishable_type:
+        # Return specific quadrant
+        matrix_key = f"{storage_category}_{perishable_type}"
+        matrix_data = SLOT_MATRIX.get(matrix_key)
+        if not matrix_data:
+            raise HTTPException(status_code=404, detail="Invalid category combination")
+        
+        return {
+            "quadrant": matrix_data["quadrant"],
+            "category": storage_category,
+            "perishable_type": perishable_type,
+            "items": matrix_data["items"],
+            "examples": matrix_data["examples"],
+            "visual_proxy_options": VISUAL_PROXY_OPTIONS
+        }
+    
+    # Return full matrix
+    full_matrix = {}
+    for key, data in SLOT_MATRIX.items():
+        parts = key.split("_", 1)  # Split at first underscore
+        category = parts[0]
+        perishable = parts[1] if len(parts) > 1 else "non_perishable"
+        
+        full_matrix[key] = {
+            "quadrant": data["quadrant"],
+            "category": category,
+            "perishable_type": perishable,
+            "items": data["items"],
+            "examples": data["examples"]
+        }
+    
+    return {
+        "matrix": full_matrix,
+        "visual_proxy_options": VISUAL_PROXY_OPTIONS,
+        "baseline": {
+            "slot_area_sqm": 1,
+            "benchmark": "1 Slot (1m²) safely holds 2 standard 50kg bags of rice tightly stacked"
+        }
+    }
+
+
+@app.post("/api/slots/calculate")
+async def calculate_slots_needed(
+    item_name: str,
+    quantity: int,
+    storage_category: str,
+    perishable_type: str,
+    visual_proxy: Optional[str] = None  # For unlisted items
+):
+    """Calculate the number of slots needed for a given quantity of items"""
+    
+    matrix_key = f"{storage_category}_{perishable_type}"
+    matrix_data = SLOT_MATRIX.get(matrix_key)
+    
+    if not matrix_data:
+        raise HTTPException(status_code=400, detail="Invalid category combination")
+    
+    # Try to find the item in the matrix
+    item_slot_value = None
+    matched_item = None
+    
+    for item in matrix_data["items"]:
+        if item_name.lower() in item["name"].lower() or item["name"].lower() in item_name.lower():
+            item_slot_value = item["slot_value"]
+            matched_item = item
+            break
+    
+    # If not found, use visual proxy
+    if item_slot_value is None:
+        if visual_proxy:
+            for proxy in VISUAL_PROXY_OPTIONS:
+                if proxy["label"] == visual_proxy:
+                    item_slot_value = proxy["slot_value"]
+                    break
+        
+        if item_slot_value is None:
+            # Default to medium size
+            item_slot_value = 0.5
+    
+    # Calculate total slots needed
+    total_slots = math.ceil(quantity * item_slot_value)
+    items_per_slot = 1 / item_slot_value if item_slot_value < 1 else 1
+    
+    return {
+        "item_name": item_name,
+        "quantity": quantity,
+        "item_slot_value": item_slot_value,
+        "total_slots_needed": total_slots,
+        "items_per_slot": round(items_per_slot, 2),
+        "matched_item": matched_item["name"] if matched_item else None,
+        "used_visual_proxy": visual_proxy if not matched_item else None,
+        "reference": matched_item["reference"] if matched_item else f"1 Slot holds {round(items_per_slot)} items of this size"
+    }
 
 
 # ==================== ORDER ENDPOINTS ====================
@@ -1247,6 +1394,7 @@ async def get_api_keys(
         "platform": k.platform,
         "key": k.key,
         "is_active": k.is_active,
+        "trusted_partners_only": k.trusted_partners_only,
         "routing_priority": k.routing_priority,
         "delivery_cost_bearer": k.delivery_cost_bearer,
         "created_at": k.created_at.isoformat() if k.created_at else None
@@ -1607,6 +1755,161 @@ async def update_connection(
     await db.commit()
     
     return {"message": f"Connection {status}"}
+
+
+# ==================== CARRIER ROSTER ENDPOINTS ====================
+
+@app.get("/api/carrier-roster")
+async def get_carrier_roster(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Get business's carrier roster (connected partners)"""
+    
+    result = await db.execute(
+        select(PartnerConnection, LogisticsPartner)
+        .join(LogisticsPartner, PartnerConnection.partner_id == LogisticsPartner.id)
+        .where(PartnerConnection.business_id == user.id)
+        .order_by(PartnerConnection.priority_order)
+    )
+    rows = result.all()
+    
+    return [{
+        "id": conn.id,
+        "partner_id": partner.id,
+        "partner_name": partner.business_name,
+        "partner_description": partner.description,
+        "partner_is_verified": partner.is_verified,
+        "partner_rating": partner.rating,
+        "partner_completed_jobs": partner.completed_jobs,
+        "partner_pricing_model": partner.pricing_model,
+        "status": conn.status,
+        "priority_order": conn.priority_order,
+        "coverage_zones": partner.coverage_zones,
+        "created_at": conn.created_at.isoformat() if conn.created_at else None
+    } for conn, partner in rows]
+
+
+@app.delete("/api/carrier-roster/{connection_id}")
+async def remove_from_roster(
+    connection_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Remove a partner from carrier roster"""
+    
+    result = await db.execute(
+        select(PartnerConnection).where(and_(
+            PartnerConnection.id == connection_id,
+            PartnerConnection.business_id == user.id
+        ))
+    )
+    connection = result.scalar_one_or_none()
+    if not connection:
+        raise HTTPException(status_code=404, detail="Connection not found")
+    
+    await db.delete(connection)
+    await db.commit()
+    
+    return {"message": "Partner removed from roster"}
+
+
+@app.put("/api/carrier-roster/{connection_id}/priority")
+async def update_roster_priority(
+    connection_id: str,
+    direction: str = Query(..., regex="^(up|down)$"),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Update partner priority in roster (move up or down)"""
+    
+    # Get current connection
+    result = await db.execute(
+        select(PartnerConnection).where(and_(
+            PartnerConnection.id == connection_id,
+            PartnerConnection.business_id == user.id
+        ))
+    )
+    connection = result.scalar_one_or_none()
+    if not connection:
+        raise HTTPException(status_code=404, detail="Connection not found")
+    
+    current_priority = connection.priority_order
+    
+    # Get all connections for this business ordered by priority
+    all_conns = await db.execute(
+        select(PartnerConnection).where(PartnerConnection.business_id == user.id)
+        .order_by(PartnerConnection.priority_order)
+    )
+    connections_list = list(all_conns.scalars().all())
+    
+    # Find current index
+    current_index = next((i for i, c in enumerate(connections_list) if c.id == connection_id), None)
+    if current_index is None:
+        raise HTTPException(status_code=404, detail="Connection not found")
+    
+    # Swap with adjacent
+    if direction == "up" and current_index > 0:
+        swap_index = current_index - 1
+    elif direction == "down" and current_index < len(connections_list) - 1:
+        swap_index = current_index + 1
+    else:
+        return {"message": "Already at boundary"}
+    
+    # Swap priorities
+    swap_conn = connections_list[swap_index]
+    await db.execute(
+        update(PartnerConnection).where(PartnerConnection.id == connection.id)
+        .values(priority_order=swap_conn.priority_order)
+    )
+    await db.execute(
+        update(PartnerConnection).where(PartnerConnection.id == swap_conn.id)
+        .values(priority_order=current_priority)
+    )
+    await db.commit()
+    
+    return {"message": f"Priority moved {direction}"}
+
+
+@app.put("/api/api-keys/{key_id}/settings")
+async def update_api_key_settings(
+    key_id: str,
+    settings: dict,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Update routing settings for an API key"""
+    
+    result = await db.execute(
+        select(APIKey).where(and_(APIKey.id == key_id, APIKey.user_id == user.id))
+    )
+    api_key = result.scalar_one_or_none()
+    if not api_key:
+        raise HTTPException(status_code=404, detail="API key not found")
+    
+    # Validate settings
+    routing_priority = settings.get("routing_priority", api_key.routing_priority)
+    delivery_cost_bearer = settings.get("delivery_cost_bearer", api_key.delivery_cost_bearer)
+    
+    if routing_priority not in ["cheapest_first", "preferred_sequence"]:
+        raise HTTPException(status_code=400, detail="Invalid routing priority")
+    if delivery_cost_bearer not in ["business", "customer"]:
+        raise HTTPException(status_code=400, detail="Invalid delivery cost bearer")
+    
+    await db.execute(
+        update(APIKey).where(APIKey.id == key_id)
+        .values(
+            routing_priority=routing_priority,
+            delivery_cost_bearer=delivery_cost_bearer
+        )
+    )
+    await db.commit()
+    
+    return {
+        "message": "Settings updated",
+        "routing_priority": routing_priority,
+        "delivery_cost_bearer": delivery_cost_bearer
+    }
 
 
 # ==================== WALLET ENDPOINTS ====================
@@ -2227,6 +2530,201 @@ async def get_transport_recommendations(
         "total_found": len(recommendations),
         "pickup_city": pickup_city
     }
+
+
+# ==================== PRICE ALERTS ====================
+
+class PriceAlertCreate(BaseModel):
+    city: Optional[str] = None
+    state: Optional[str] = None
+    storage_category: str
+    perishable_type: str
+    max_price_per_slot: float
+    notification_method: str = "push"
+
+class PriceAlertResponse(BaseModel):
+    id: str
+    city: Optional[str]
+    state: Optional[str]
+    storage_category: str
+    perishable_type: str
+    max_price_per_slot: float
+    is_active: bool
+    notification_method: str
+    trigger_count: int
+    created_at: str
+
+# Import PriceAlert model
+from models import PriceAlert
+
+@app.get("/api/price-alerts")
+async def get_price_alerts(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Get all price alerts for the current user"""
+    result = await db.execute(
+        select(PriceAlert).where(PriceAlert.user_id == user.id).order_by(PriceAlert.created_at.desc())
+    )
+    alerts = result.scalars().all()
+    
+    return [{
+        "id": a.id,
+        "city": a.city,
+        "state": a.state,
+        "storage_category": a.storage_category,
+        "perishable_type": a.perishable_type,
+        "max_price_per_slot": a.max_price_per_slot,
+        "is_active": a.is_active,
+        "notification_method": a.notification_method,
+        "trigger_count": a.trigger_count,
+        "last_triggered": a.last_triggered.isoformat() if a.last_triggered else None,
+        "created_at": a.created_at.isoformat() if a.created_at else None
+    } for a in alerts]
+
+@app.post("/api/price-alerts")
+async def create_price_alert(
+    alert_data: PriceAlertCreate,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Create a new price alert"""
+    
+    # Check for duplicate alerts
+    existing = await db.execute(
+        select(PriceAlert).where(and_(
+            PriceAlert.user_id == user.id,
+            PriceAlert.city == alert_data.city,
+            PriceAlert.storage_category == alert_data.storage_category,
+            PriceAlert.perishable_type == alert_data.perishable_type,
+            PriceAlert.is_active == True
+        ))
+    )
+    if existing.scalar_one_or_none():
+        raise HTTPException(status_code=400, detail="Similar alert already exists")
+    
+    alert = PriceAlert(
+        user_id=user.id,
+        city=alert_data.city,
+        state=alert_data.state,
+        storage_category=alert_data.storage_category,
+        perishable_type=alert_data.perishable_type,
+        max_price_per_slot=alert_data.max_price_per_slot,
+        notification_method=alert_data.notification_method
+    )
+    
+    db.add(alert)
+    await db.commit()
+    await db.refresh(alert)
+    
+    return {
+        "id": alert.id,
+        "message": "Price alert created successfully",
+        "alert": {
+            "city": alert.city,
+            "storage_category": alert.storage_category,
+            "max_price_per_slot": alert.max_price_per_slot
+        }
+    }
+
+@app.delete("/api/price-alerts/{alert_id}")
+async def delete_price_alert(
+    alert_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Delete a price alert"""
+    result = await db.execute(
+        select(PriceAlert).where(and_(PriceAlert.id == alert_id, PriceAlert.user_id == user.id))
+    )
+    alert = result.scalar_one_or_none()
+    if not alert:
+        raise HTTPException(status_code=404, detail="Alert not found")
+    
+    await db.execute(delete(PriceAlert).where(PriceAlert.id == alert_id))
+    await db.commit()
+    
+    return {"message": "Alert deleted"}
+
+@app.put("/api/price-alerts/{alert_id}/toggle")
+async def toggle_price_alert(
+    alert_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Toggle a price alert on/off"""
+    result = await db.execute(
+        select(PriceAlert).where(and_(PriceAlert.id == alert_id, PriceAlert.user_id == user.id))
+    )
+    alert = result.scalar_one_or_none()
+    if not alert:
+        raise HTTPException(status_code=404, detail="Alert not found")
+    
+    new_status = not alert.is_active
+    await db.execute(
+        update(PriceAlert).where(PriceAlert.id == alert_id).values(is_active=new_status)
+    )
+    await db.commit()
+    
+    return {"message": f"Alert {'activated' if new_status else 'deactivated'}", "is_active": new_status}
+
+@app.post("/api/price-alerts/check")
+async def check_price_alerts(db: AsyncSession = Depends(get_db)):
+    """Check all active alerts and notify users of matching storage deals"""
+    
+    # Get all active alerts
+    alerts_result = await db.execute(
+        select(PriceAlert).where(PriceAlert.is_active == True)
+    )
+    alerts = alerts_result.scalars().all()
+    
+    triggered_count = 0
+    
+    for alert in alerts:
+        # Find matching storage assets below the price threshold
+        query = select(Asset).where(
+            and_(
+                Asset.asset_type.in_(["warehouse", "dark_store", "cold_storage"]),
+                Asset.status == "available",
+                Asset.storage_category == alert.storage_category,
+                Asset.perishable_type == alert.perishable_type,
+                Asset.price_per_slot <= alert.max_price_per_slot,
+                Asset.available_slots > 0
+            )
+        )
+        
+        if alert.city:
+            query = query.where(Asset.city == alert.city)
+        if alert.state:
+            query = query.where(Asset.state == alert.state)
+        
+        result = await db.execute(query.limit(3))
+        matching_assets = result.scalars().all()
+        
+        if matching_assets:
+            # Notify the user
+            best_deal = matching_assets[0]
+            await notify_user(
+                alert.user_id,
+                "Price Alert: Storage Deal Found!",
+                f"{best_deal.name} in {best_deal.city} is now ₦{best_deal.price_per_slot}/slot (your target: ₦{alert.max_price_per_slot})",
+                "/orders/new",
+                db
+            )
+            
+            # Update alert stats
+            await db.execute(
+                update(PriceAlert).where(PriceAlert.id == alert.id)
+                .values(
+                    last_triggered=datetime.now(timezone.utc),
+                    trigger_count=alert.trigger_count + 1
+                )
+            )
+            triggered_count += 1
+    
+    await db.commit()
+    
+    return {"checked": len(alerts), "triggered": triggered_count}
 
 
 # ==================== HEALTH CHECK ====================

@@ -64,6 +64,16 @@ export default function NewOrderPage() {
     const [slotReference, setSlotReference] = useState(null);
     const [recommendations, setRecommendations] = useState([]);
     const [recommendationsLoading, setRecommendationsLoading] = useState(false);
+    const [matrixItems, setMatrixItems] = useState([]);
+    const [selectedItem, setSelectedItem] = useState(null);
+    const [visualProxy, setVisualProxy] = useState(null);
+    
+    const VISUAL_PROXY_OPTIONS = [
+        { label: "Half the size of a rice bag", slot_value: 0.25, items_per_slot: 4 },
+        { label: "Exactly the same size as a rice bag", slot_value: 0.5, items_per_slot: 2 },
+        { label: "Twice as big as a rice bag", slot_value: 1.0, items_per_slot: 1 },
+        { label: "Five times as big as a rice bag", slot_value: 2.5, items_per_slot: 0.4 },
+    ];
 
     const addItem = () => {
         setFormData({
@@ -91,19 +101,57 @@ export default function NewOrderPage() {
         if (!storageCategory || !perishableType) {
             setSlotReference(null);
             setRecommendations([]);
+            setMatrixItems([]);
+            setSelectedItem(null);
             return;
         }
         try {
-            const response = await axios.get(`${API}/slots/reference`, {
+            // Fetch full matrix with items
+            const matrixResponse = await axios.get(`${API}/slots/matrix`, {
                 params: { storage_category: storageCategory, perishable_type: perishableType }
             });
-            setSlotReference(response.data);
+            setMatrixItems(matrixResponse.data.items || []);
+            
+            // Set default slot reference
+            const refResponse = await axios.get(`${API}/slots/reference`, {
+                params: { storage_category: storageCategory, perishable_type: perishableType }
+            });
+            setSlotReference(refResponse.data);
             
             // Fetch smart recommendations
             fetchRecommendations(storageCategory, perishableType);
         } catch (error) {
             console.error('Failed to fetch slot reference:', error);
         }
+    };
+
+    // Handle item selection from matrix
+    const handleItemSelect = (item) => {
+        setSelectedItem(item);
+        setVisualProxy(null);
+    };
+
+    // Handle visual proxy selection for unlisted items
+    const handleVisualProxySelect = (proxy) => {
+        setVisualProxy(proxy);
+        setSelectedItem(null);
+    };
+
+    // Calculate slots based on selected item and quantity
+    const calculateSlotsFromItem = () => {
+        const itemQuantity = formData.items[0]?.quantity || 1;
+        
+        if (selectedItem) {
+            const slotsNeeded = Math.ceil(itemQuantity * selectedItem.slot_value);
+            return { slotsNeeded, reference: selectedItem.reference, itemsPerSlot: Math.round(1 / selectedItem.slot_value) };
+        }
+        
+        if (visualProxy) {
+            const slotsNeeded = Math.ceil(itemQuantity * visualProxy.slot_value);
+            return { slotsNeeded, reference: `1 Slot holds ${visualProxy.items_per_slot} items of this size`, itemsPerSlot: visualProxy.items_per_slot };
+        }
+        
+        return { slotsNeeded: formData.slots_needed, reference: null, itemsPerSlot: 2 };
     };
 
     // Fetch smart recommendations
@@ -552,39 +600,83 @@ export default function NewOrderPage() {
                                         </div>
                                         
                                         {/* Slot Booking */}
-                                        <div className="space-y-3">
-                                            <Label className="text-base font-medium">How many slots do you need?</Label>
+                                        <div className="space-y-4">
+                                            <Label className="text-base font-medium">Select What You&apos;re Storing</Label>
                                             
-                                            {/* Slot Reference Hint */}
-                                            {slotReference && (
-                                                <div className="p-4 bg-[#0952b5]/5 rounded-sm border border-[#0952b5]/20">
-                                                    <div className="flex items-center gap-2 mb-2">
-                                                        <Badge variant="outline" className="bg-[#0952b5]/10 text-[#0952b5] border-[#0952b5]/30">
-                                                            {slotReference.quadrant}
-                                                        </Badge>
-                                                        <span className="text-sm font-medium text-[#0952b5]">Reference Guide</span>
+                                            {/* Item Matrix */}
+                                            {matrixItems.length > 0 && (
+                                                <div className="space-y-3">
+                                                    <Label className="text-sm text-muted-foreground">Common Items ({slotReference?.quadrant})</Label>
+                                                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                                                        {matrixItems.map((item, index) => (
+                                                            <button
+                                                                key={index}
+                                                                type="button"
+                                                                onClick={() => handleItemSelect(item)}
+                                                                className={`p-3 border rounded-sm text-left transition-all ${
+                                                                    selectedItem?.name === item.name 
+                                                                        ? 'border-[#0952b5] bg-[#0952b5]/5 ring-1 ring-[#0952b5]/20' 
+                                                                        : 'hover:border-[#0952b5]/50'
+                                                                }`}
+                                                                data-testid={`item-${index}`}
+                                                            >
+                                                                <div className="flex justify-between items-start">
+                                                                    <span className="font-medium text-sm">{item.name}</span>
+                                                                    <Badge variant="outline" className="text-xs">
+                                                                        {item.slot_value} slots
+                                                                    </Badge>
+                                                                </div>
+                                                                <p className="text-xs text-muted-foreground mt-1">{item.reference}</p>
+                                                            </button>
+                                                        ))}
                                                     </div>
-                                                    <p className="text-sm text-foreground font-medium">{slotReference.reference_text}</p>
-                                                    <p className="text-xs text-muted-foreground mt-1">
-                                                        Examples: {slotReference.examples.join(', ')}
-                                                    </p>
                                                 </div>
                                             )}
                                             
-                                            {/* Slot Input */}
-                                            <div className="flex items-end gap-4">
+                                            {/* Visual Proxy Fallback for unlisted items */}
+                                            {slotReference && (
+                                                <div className="space-y-3 pt-4 border-t">
+                                                    <Label className="text-sm text-muted-foreground">
+                                                        Not on the list? Compare to a 50kg rice bag:
+                                                    </Label>
+                                                    <div className="grid grid-cols-2 gap-2">
+                                                        {VISUAL_PROXY_OPTIONS.map((proxy, index) => (
+                                                            <button
+                                                                key={index}
+                                                                type="button"
+                                                                onClick={() => handleVisualProxySelect(proxy)}
+                                                                className={`p-3 border rounded-sm text-left transition-all ${
+                                                                    visualProxy?.label === proxy.label 
+                                                                        ? 'border-emerald-600 bg-emerald-50' 
+                                                                        : 'hover:border-emerald-600/50'
+                                                                }`}
+                                                                data-testid={`proxy-${index}`}
+                                                            >
+                                                                <div className="text-sm font-medium">{proxy.label}</div>
+                                                                <div className="text-xs text-muted-foreground mt-1">
+                                                                    1 Slot holds {proxy.items_per_slot} items
+                                                                </div>
+                                                            </button>
+                                                        ))}
+                                                    </div>
+                                                </div>
+                                            )}
+                                            
+                                            {/* Quantity and Duration */}
+                                            <div className="flex items-end gap-4 pt-4">
                                                 <div className="space-y-1">
-                                                    <Label>Number of Slots</Label>
+                                                    <Label>Quantity (units)</Label>
                                                     <Input
                                                         type="number"
                                                         min="1"
-                                                        value={formData.slots_needed}
-                                                        onChange={(e) => setFormData({
-                                                            ...formData,
-                                                            slots_needed: parseInt(e.target.value) || 1
-                                                        })}
+                                                        value={formData.items[0]?.quantity || 1}
+                                                        onChange={(e) => {
+                                                            const newItems = [...formData.items];
+                                                            newItems[0] = { ...newItems[0], quantity: parseInt(e.target.value) || 1 };
+                                                            setFormData({ ...formData, items: newItems });
+                                                        }}
                                                         className="rounded-sm w-32"
-                                                        data-testid="slots-input"
+                                                        data-testid="quantity-input"
                                                     />
                                                 </div>
                                                 <div className="space-y-1">
@@ -602,12 +694,22 @@ export default function NewOrderPage() {
                                                 </div>
                                             </div>
                                             
-                                            {/* Dynamic Output */}
-                                            {slotReference && formData.slots_needed > 0 && (
-                                                <div className="p-3 bg-emerald-50 rounded-sm border border-emerald-200">
-                                                    <p className="text-sm text-emerald-800">
-                                                        <span className="font-bold">You are booking {formData.slots_needed} Slots.</span>
-                                                        {' '}This space fits roughly {getSlotOutputText().split('=')[1]?.trim() || 'N/A'}
+                                            {/* Calculated Slots Output */}
+                                            {(selectedItem || visualProxy) && (
+                                                <div className="p-4 bg-emerald-50 rounded-sm border border-emerald-200">
+                                                    <div className="flex justify-between items-center mb-2">
+                                                        <span className="font-medium text-emerald-800">Slots Calculation</span>
+                                                        <Badge className="bg-emerald-600">
+                                                            {calculateSlotsFromItem().slotsNeeded} Slots Needed
+                                                        </Badge>
+                                                    </div>
+                                                    <p className="text-sm text-emerald-700">
+                                                        {formData.items[0]?.quantity || 1} × {selectedItem?.name || 'items'} 
+                                                        {selectedItem ? ` (${selectedItem.slot_value} slots each)` : visualProxy ? ` (${visualProxy.slot_value} slots each)` : ''} 
+                                                        = <span className="font-bold">{calculateSlotsFromItem().slotsNeeded} slots</span>
+                                                    </p>
+                                                    <p className="text-xs text-emerald-600 mt-1">
+                                                        {calculateSlotsFromItem().reference}
                                                     </p>
                                                 </div>
                                             )}
