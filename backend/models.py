@@ -227,6 +227,12 @@ class Order(Base):
     driver_review = Column(Text, nullable=True)
     rated_at = Column(DateTime(timezone=True), nullable=True)
     
+    # QR Verification
+    pickup_verified = Column(Boolean, default=False)
+    pickup_verified_at = Column(DateTime(timezone=True), nullable=True)
+    delivery_verified = Column(Boolean, default=False)
+    delivery_verified_at = Column(DateTime(timezone=True), nullable=True)
+    
     # Notes and dates
     notes = Column(Text, nullable=True)
     preferred_date = Column(String(50), nullable=True)

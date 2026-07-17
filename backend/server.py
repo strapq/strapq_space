@@ -2166,6 +2166,334 @@ async def update_api_key_settings(
     }
 
 
+# ==================== ANALYTICS ENDPOINTS ====================
+
+@app.get("/api/analytics/overview")
+async def get_analytics_overview(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Get analytics overview for dashboard"""
+    
+    # Get date ranges
+    now = datetime.now(timezone.utc)
+    thirty_days_ago = now - timedelta(days=30)
+    seven_days_ago = now - timedelta(days=7)
+    
+    # Base query for user's orders
+    if "merchant" in (user.roles or []):
+        base_filter = Order.merchant_id == user.id
+    else:
+        # For providers, get orders assigned to their assets
+        assets_result = await db.execute(select(Asset.id).where(Asset.owner_id == user.id))
+        asset_ids = [a[0] for a in assets_result.fetchall()]
+        if asset_ids:
+            base_filter = or_(*[Order.assigned_assets.contains([aid]) for aid in asset_ids])
+        else:
+            base_filter = Order.assigned_driver_id == user.id
+    
+    # Total orders
+    total_result = await db.execute(select(func.count()).select_from(Order).where(base_filter))
+    total_orders = total_result.scalar() or 0
+    
+    # Orders this month
+    month_result = await db.execute(
+        select(func.count()).select_from(Order).where(and_(
+            base_filter,
+            Order.created_at >= thirty_days_ago
+        ))
+    )
+    orders_this_month = month_result.scalar() or 0
+    
+    # Completed orders
+    completed_result = await db.execute(
+        select(func.count()).select_from(Order).where(and_(
+            base_filter,
+            Order.status == "delivered"
+        ))
+    )
+    completed_orders = completed_result.scalar() or 0
+    
+    # Total revenue/spending
+    revenue_result = await db.execute(
+        select(func.sum(Order.total_price)).where(and_(
+            base_filter,
+            Order.status == "delivered"
+        ))
+    )
+    total_revenue = revenue_result.scalar() or 0
+    
+    # Revenue this month
+    month_revenue_result = await db.execute(
+        select(func.sum(Order.total_price)).where(and_(
+            base_filter,
+            Order.status == "delivered",
+            Order.created_at >= thirty_days_ago
+        ))
+    )
+    revenue_this_month = month_revenue_result.scalar() or 0
+    
+    # Average rating
+    rating_result = await db.execute(
+        select(func.avg(Order.driver_rating)).where(and_(
+            base_filter,
+            Order.driver_rating != None
+        ))
+    )
+    avg_rating = rating_result.scalar()
+    
+    # Orders by status
+    status_counts = {}
+    for status in ["pending", "matched", "in_transit", "delivered", "cancelled"]:
+        count_result = await db.execute(
+            select(func.count()).select_from(Order).where(and_(
+                base_filter,
+                Order.status == status
+            ))
+        )
+        status_counts[status] = count_result.scalar() or 0
+    
+    # Success rate
+    success_rate = (completed_orders / total_orders * 100) if total_orders > 0 else 0
+    
+    return {
+        "total_orders": total_orders,
+        "orders_this_month": orders_this_month,
+        "completed_orders": completed_orders,
+        "total_revenue": float(total_revenue),
+        "revenue_this_month": float(revenue_this_month),
+        "average_rating": round(avg_rating, 2) if avg_rating else None,
+        "success_rate": round(success_rate, 1),
+        "status_breakdown": status_counts
+    }
+
+
+@app.get("/api/analytics/trends")
+async def get_analytics_trends(
+    days: int = Query(default=30, le=90),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Get order and revenue trends over time"""
+    
+    now = datetime.now(timezone.utc)
+    start_date = now - timedelta(days=days)
+    
+    # Base filter
+    if "merchant" in (user.roles or []):
+        base_filter = Order.merchant_id == user.id
+    else:
+        assets_result = await db.execute(select(Asset.id).where(Asset.owner_id == user.id))
+        asset_ids = [a[0] for a in assets_result.fetchall()]
+        if asset_ids:
+            base_filter = or_(*[Order.assigned_assets.contains([aid]) for aid in asset_ids])
+        else:
+            base_filter = Order.assigned_driver_id == user.id
+    
+    # Get orders in date range
+    orders_result = await db.execute(
+        select(Order).where(and_(
+            base_filter,
+            Order.created_at >= start_date
+        )).order_by(Order.created_at)
+    )
+    orders = orders_result.scalars().all()
+    
+    # Group by date
+    trends = {}
+    for order in orders:
+        date_key = order.created_at.strftime("%Y-%m-%d") if order.created_at else "unknown"
+        if date_key not in trends:
+            trends[date_key] = {"date": date_key, "orders": 0, "revenue": 0, "completed": 0}
+        trends[date_key]["orders"] += 1
+        if order.status == "delivered":
+            trends[date_key]["revenue"] += float(order.total_price or 0)
+            trends[date_key]["completed"] += 1
+    
+    # Fill in missing dates
+    result = []
+    current = start_date
+    while current <= now:
+        date_key = current.strftime("%Y-%m-%d")
+        if date_key in trends:
+            result.append(trends[date_key])
+        else:
+            result.append({"date": date_key, "orders": 0, "revenue": 0, "completed": 0})
+        current += timedelta(days=1)
+    
+    return {"trends": result}
+
+
+@app.get("/api/analytics/top-routes")
+async def get_top_routes(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Get top performing routes"""
+    
+    if "merchant" in (user.roles or []):
+        base_filter = Order.merchant_id == user.id
+    else:
+        assets_result = await db.execute(select(Asset.id).where(Asset.owner_id == user.id))
+        asset_ids = [a[0] for a in assets_result.fetchall()]
+        if asset_ids:
+            base_filter = or_(*[Order.assigned_assets.contains([aid]) for aid in asset_ids])
+        else:
+            base_filter = Order.assigned_driver_id == user.id
+    
+    # Get completed orders
+    orders_result = await db.execute(
+        select(Order).where(and_(
+            base_filter,
+            Order.status == "delivered",
+            Order.pickup_city != None,
+            Order.delivery_city != None
+        ))
+    )
+    orders = orders_result.scalars().all()
+    
+    # Count routes
+    routes = {}
+    for order in orders:
+        route_key = f"{order.pickup_city} → {order.delivery_city}"
+        if route_key not in routes:
+            routes[route_key] = {"route": route_key, "count": 0, "revenue": 0}
+        routes[route_key]["count"] += 1
+        routes[route_key]["revenue"] += float(order.total_price or 0)
+    
+    # Sort by count
+    sorted_routes = sorted(routes.values(), key=lambda x: x["count"], reverse=True)[:10]
+    
+    return {"top_routes": sorted_routes}
+
+
+# ==================== QR HANDSHAKE ENDPOINTS ====================
+
+import hashlib
+
+def generate_qr_code(order_id: str, code_type: str) -> str:
+    """Generate a unique QR verification code"""
+    # Create a unique hash based on order_id, type, and a secret
+    secret = "strapq_qr_secret_2024"
+    raw = f"{order_id}:{code_type}:{secret}"
+    hash_obj = hashlib.sha256(raw.encode())
+    return hash_obj.hexdigest()[:8].upper()  # 8 character code
+
+
+@app.get("/api/orders/{order_id}/qr-codes")
+async def get_qr_codes(
+    order_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Get QR codes for pickup and delivery verification"""
+    
+    result = await db.execute(select(Order).where(Order.id == order_id))
+    order = result.scalar_one_or_none()
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    
+    # Verify user has access
+    is_merchant = order.merchant_id == user.id
+    is_driver = order.assigned_driver_id == user.id
+    
+    # Check if user's assets are assigned
+    assets_result = await db.execute(select(Asset.id).where(Asset.owner_id == user.id))
+    user_asset_ids = [a[0] for a in assets_result.fetchall()]
+    is_asset_owner = any(aid in (order.assigned_assets or []) for aid in user_asset_ids)
+    
+    if not (is_merchant or is_driver or is_asset_owner):
+        raise HTTPException(status_code=403, detail="Not authorized")
+    
+    pickup_code = generate_qr_code(order_id, "pickup")
+    delivery_code = generate_qr_code(order_id, "delivery")
+    
+    return {
+        "order_id": order_id,
+        "tracking_code": order.tracking_code,
+        "pickup": {
+            "code": pickup_code,
+            "verified": order.pickup_verified if hasattr(order, 'pickup_verified') else False,
+            "verified_at": order.pickup_verified_at.isoformat() if hasattr(order, 'pickup_verified_at') and order.pickup_verified_at else None
+        },
+        "delivery": {
+            "code": delivery_code,
+            "verified": order.delivery_verified if hasattr(order, 'delivery_verified') else False,
+            "verified_at": order.delivery_verified_at.isoformat() if hasattr(order, 'delivery_verified_at') and order.delivery_verified_at else None
+        }
+    }
+
+
+class QRVerifyRequest(BaseModel):
+    code: str
+    code_type: str  # "pickup" or "delivery"
+
+@app.post("/api/orders/{order_id}/verify-qr")
+async def verify_qr_code(
+    order_id: str,
+    verify_data: QRVerifyRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Verify QR code for pickup or delivery"""
+    
+    result = await db.execute(select(Order).where(Order.id == order_id))
+    order = result.scalar_one_or_none()
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    
+    # Generate expected code
+    expected_code = generate_qr_code(order_id, verify_data.code_type)
+    
+    if verify_data.code.upper() != expected_code:
+        raise HTTPException(status_code=400, detail="Invalid verification code")
+    
+    now = datetime.now(timezone.utc)
+    
+    if verify_data.code_type == "pickup":
+        # Update pickup verification
+        await db.execute(
+            update(Order).where(Order.id == order_id).values(
+                pickup_verified=True,
+                pickup_verified_at=now,
+                status="in_transit" if order.status == "matched" else order.status
+            )
+        )
+        message = "Pickup verified successfully"
+        
+        # Notify merchant
+        await notify_user(order.merchant_id, "Pickup Confirmed!",
+            f"Your package {order.tracking_code} has been picked up.",
+            f"/track/{order.tracking_code}", db)
+        
+    elif verify_data.code_type == "delivery":
+        # Update delivery verification
+        await db.execute(
+            update(Order).where(Order.id == order_id).values(
+                delivery_verified=True,
+                delivery_verified_at=now,
+                status="delivered"
+            )
+        )
+        message = "Delivery verified successfully"
+        
+        # Notify merchant
+        await notify_user(order.merchant_id, "Delivery Confirmed!",
+            f"Your package {order.tracking_code} has been delivered.",
+            f"/track/{order.tracking_code}", db)
+    else:
+        raise HTTPException(status_code=400, detail="Invalid code type")
+    
+    await db.commit()
+    
+    return {
+        "success": True,
+        "message": message,
+        "code_type": verify_data.code_type,
+        "verified_at": now.isoformat()
+    }
+
+
 # ==================== WALLET ENDPOINTS ====================
 
 @app.get("/api/wallet")
