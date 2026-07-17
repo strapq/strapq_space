@@ -7,6 +7,7 @@ import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Input } from '@/components/ui/input';
+import { RatingDialog } from '@/components/RatingDialog';
 import { 
     Plus, 
     Package, 
@@ -16,7 +17,8 @@ import {
     Clock,
     CheckCircle2,
     AlertCircle,
-    MapPin
+    MapPin,
+    Star
 } from 'lucide-react';
 import { toast } from 'sonner';
 
@@ -44,6 +46,8 @@ export default function OrdersPage() {
     const [loading, setLoading] = useState(true);
     const [searchTerm, setSearchTerm] = useState('');
     const [statusFilter, setStatusFilter] = useState('');
+    const [ratingDialogOpen, setRatingDialogOpen] = useState(false);
+    const [orderToRate, setOrderToRate] = useState(null);
 
     useEffect(() => {
         fetchOrders();
@@ -62,6 +66,11 @@ export default function OrdersPage() {
         } finally {
             setLoading(false);
         }
+    };
+
+    const handleRateOrder = (order) => {
+        setOrderToRate(order);
+        setRatingDialogOpen(true);
     };
 
     const filteredOrders = orders.filter(order => 
@@ -200,11 +209,33 @@ export default function OrdersPage() {
                                                         {formatNaira(order.total_price)}
                                                     </div>
                                                 </div>
-                                                <Link to={`/track/${order.tracking_code}`}>
-                                                    <Button variant="outline" size="sm" className="rounded-sm">
-                                                        Track Order
-                                                    </Button>
-                                                </Link>
+                                                <div className="flex gap-2">
+                                                    {/* Rating for delivered orders */}
+                                                    {order.status === 'delivered' && isMerchant && !order.driver_rating && (
+                                                        <Button 
+                                                            variant="outline" 
+                                                            size="sm" 
+                                                            className="rounded-sm border-yellow-300 text-yellow-600 hover:bg-yellow-50"
+                                                            onClick={() => handleRateOrder(order)}
+                                                            data-testid="rate-order-btn"
+                                                        >
+                                                            <Star className="w-4 h-4 mr-1" />
+                                                            Rate
+                                                        </Button>
+                                                    )}
+                                                    {/* Show rating if already rated */}
+                                                    {order.driver_rating && (
+                                                        <div className="flex items-center gap-1 text-sm">
+                                                            <Star className="w-4 h-4 fill-yellow-400 text-yellow-400" />
+                                                            <span>{order.driver_rating}/5</span>
+                                                        </div>
+                                                    )}
+                                                    <Link to={`/track/${order.tracking_code}`}>
+                                                        <Button variant="outline" size="sm" className="rounded-sm">
+                                                            Track Order
+                                                        </Button>
+                                                    </Link>
+                                                </div>
                                             </div>
                                         </div>
                                     </CardContent>
@@ -213,6 +244,14 @@ export default function OrdersPage() {
                         })}
                     </div>
                 )}
+
+                {/* Rating Dialog */}
+                <RatingDialog
+                    open={ratingDialogOpen}
+                    onOpenChange={setRatingDialogOpen}
+                    orderId={orderToRate?.id}
+                    onRated={fetchOrders}
+                />
             </div>
         </DashboardLayout>
     );

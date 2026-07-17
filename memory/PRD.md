@@ -178,8 +178,8 @@ Example: 10m × 8m = 80m² → 80 raw slots → 68 available slots
 
 ### P1 (Next Sprint)
 - [ ] QR code handshake verification
-- [ ] Driver rating system
-- [ ] Job acceptance/rejection flow
+- [x] **Driver rating system** - COMPLETE
+- [x] **Job acceptance/rejection flow** - COMPLETE
 - [ ] Business Wallet dedicated page with top-up history
 
 ### P2 (Future)
@@ -205,5 +205,6 @@ Example: 10m × 8m = 80m² → 80 raw slots → 68 available slots
   - Resolution: User needs to unpause project in Supabase Dashboard
 
 ## Last Updated
+- March 2026 - Implemented Driver Rating System and Job Acceptance Flow
 - March 2026 - Added Partner Onboarding Wizard (4-step) and Price Alerts UI
 - March 2026 - Added Carrier Roster feature with full UI for managing logistics partners

@@ -980,6 +980,8 @@ async def get_orders(
         "total_price": o.total_price,
         "delivery_fee": o.delivery_fee,
         "assigned_assets": o.assigned_assets or [],
+        "driver_rating": o.driver_rating,
+        "driver_review": o.driver_review,
         "notes": o.notes,
         "preferred_date": o.preferred_date,
         "paid": o.paid,
@@ -1226,11 +1228,12 @@ async def get_driver_jobs(
     if not asset_ids:
         return {"jobs": [], "stats": {"total": 0}}
     
-    # Get orders assigned to user's assets
+    # Get orders assigned to user's assets (accepted jobs)
     orders_result = await db.execute(
-        select(Order).where(
-            or_(*[Order.assigned_assets.contains([aid]) for aid in asset_ids])
-        ).order_by(Order.created_at.desc())
+        select(Order).where(and_(
+            or_(*[Order.assigned_assets.contains([aid]) for aid in asset_ids]),
+            Order.job_accepted_at != None
+        )).order_by(Order.created_at.desc())
     )
     orders = orders_result.scalars().all()
     
@@ -1243,7 +1246,10 @@ async def get_driver_jobs(
         "delivery_location": {"city": o.delivery_city, "state": o.delivery_state, "address": o.delivery_address},
         "items": o.items or [],
         "total_price": o.total_price,
+        "delivery_fee": o.delivery_fee,
         "notes": o.notes,
+        "accepted_at": o.job_accepted_at.isoformat() if o.job_accepted_at else None,
+        "driver_rating": o.driver_rating,
         "created_at": o.created_at.isoformat() if o.created_at else None
     } for o in orders]
     
@@ -1280,6 +1286,254 @@ async def get_driver_stats(
         "total_earnings": 0,
         "rating": user.rating,
         "trust_tier": user.trust_tier
+    }
+
+
+# ==================== JOB ACCEPTANCE FLOW ====================
+
+class JobActionRequest(BaseModel):
+    reason: Optional[str] = None
+
+@app.get("/api/driver/pending-jobs")
+async def get_pending_jobs(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Get jobs offered to driver that need acceptance"""
+    
+    # Get user's assets
+    assets_result = await db.execute(select(Asset).where(Asset.owner_id == user.id))
+    assets = assets_result.scalars().all()
+    asset_ids = [a.id for a in assets]
+    
+    if not asset_ids:
+        return {"pending_jobs": []}
+    
+    # Get pending orders assigned to user's assets (matched but not accepted)
+    orders_result = await db.execute(
+        select(Order).where(and_(
+            or_(*[Order.assigned_assets.contains([aid]) for aid in asset_ids]),
+            Order.status == "matched",
+            Order.job_accepted_at == None,
+            Order.job_rejected_at == None
+        )).order_by(Order.created_at.desc())
+    )
+    orders = orders_result.scalars().all()
+    
+    return {"pending_jobs": [{
+        "id": o.id,
+        "tracking_code": o.tracking_code,
+        "order_type": o.order_type,
+        "pickup_location": {"city": o.pickup_city, "state": o.pickup_state, "address": o.pickup_address},
+        "delivery_location": {"city": o.delivery_city, "state": o.delivery_state, "address": o.delivery_address},
+        "items": o.items or [],
+        "total_price": o.total_price,
+        "delivery_fee": o.delivery_fee,
+        "notes": o.notes,
+        "offered_at": o.job_offered_at.isoformat() if o.job_offered_at else o.created_at.isoformat() if o.created_at else None
+    } for o in orders]}
+
+
+@app.post("/api/driver/jobs/{order_id}/accept")
+async def accept_job(
+    order_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Driver accepts a job"""
+    
+    result = await db.execute(select(Order).where(Order.id == order_id))
+    order = result.scalar_one_or_none()
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    
+    # Verify driver has access to this order
+    assets_result = await db.execute(select(Asset).where(Asset.owner_id == user.id))
+    assets = assets_result.scalars().all()
+    asset_ids = [a.id for a in assets]
+    
+    has_access = any(aid in (order.assigned_assets or []) for aid in asset_ids)
+    if not has_access:
+        raise HTTPException(status_code=403, detail="Not authorized for this order")
+    
+    if order.job_accepted_at:
+        raise HTTPException(status_code=400, detail="Job already accepted")
+    
+    if order.job_rejected_at:
+        raise HTTPException(status_code=400, detail="Job was already rejected")
+    
+    # Accept the job
+    await db.execute(
+        update(Order).where(Order.id == order_id).values(
+            job_accepted_at=datetime.now(timezone.utc),
+            assigned_driver_id=user.id,
+            status="in_transit"
+        )
+    )
+    await db.commit()
+    
+    # Notify merchant
+    await notify_user(order.merchant_id, "Job Accepted!",
+        f"Your delivery {order.tracking_code} has been accepted by a driver.",
+        f"/track/{order.tracking_code}", db)
+    
+    return {"message": "Job accepted", "tracking_code": order.tracking_code}
+
+
+@app.post("/api/driver/jobs/{order_id}/reject")
+async def reject_job(
+    order_id: str,
+    action: JobActionRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Driver rejects a job"""
+    
+    result = await db.execute(select(Order).where(Order.id == order_id))
+    order = result.scalar_one_or_none()
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    
+    # Verify driver has access
+    assets_result = await db.execute(select(Asset).where(Asset.owner_id == user.id))
+    assets = assets_result.scalars().all()
+    asset_ids = [a.id for a in assets]
+    
+    has_access = any(aid in (order.assigned_assets or []) for aid in asset_ids)
+    if not has_access:
+        raise HTTPException(status_code=403, detail="Not authorized for this order")
+    
+    if order.job_accepted_at:
+        raise HTTPException(status_code=400, detail="Job already accepted")
+    
+    # Reject the job
+    await db.execute(
+        update(Order).where(Order.id == order_id).values(
+            job_rejected_at=datetime.now(timezone.utc),
+            rejection_reason=action.reason,
+            status="pending"  # Back to pending for reassignment
+        )
+    )
+    await db.commit()
+    
+    # TODO: Auto-reassign to next available driver/partner
+    
+    return {"message": "Job rejected"}
+
+
+# ==================== DRIVER RATING SYSTEM ====================
+
+class RatingRequest(BaseModel):
+    rating: int = Field(..., ge=1, le=5)
+    review: Optional[str] = None
+
+@app.post("/api/orders/{order_id}/rate")
+async def rate_driver(
+    order_id: str,
+    rating_data: RatingRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Customer rates driver after delivery completion"""
+    
+    result = await db.execute(select(Order).where(Order.id == order_id))
+    order = result.scalar_one_or_none()
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    
+    # Verify the user is the merchant who placed this order
+    if order.merchant_id != user.id:
+        raise HTTPException(status_code=403, detail="Not authorized to rate this order")
+    
+    # Check if order is delivered
+    if order.status != "delivered":
+        raise HTTPException(status_code=400, detail="Can only rate completed deliveries")
+    
+    # Check if already rated
+    if order.driver_rating:
+        raise HTTPException(status_code=400, detail="Order already rated")
+    
+    # Save rating on order
+    await db.execute(
+        update(Order).where(Order.id == order_id).values(
+            driver_rating=rating_data.rating,
+            driver_review=rating_data.review,
+            rated_at=datetime.now(timezone.utc)
+        )
+    )
+    
+    # Update driver's overall rating
+    driver_id = order.assigned_driver_id
+    if driver_id:
+        # Get all ratings for this driver
+        ratings_result = await db.execute(
+            select(Order.driver_rating).where(and_(
+                Order.assigned_driver_id == driver_id,
+                Order.driver_rating != None
+            ))
+        )
+        all_ratings = [r[0] for r in ratings_result.fetchall()]
+        all_ratings.append(rating_data.rating)
+        
+        avg_rating = sum(all_ratings) / len(all_ratings)
+        
+        await db.execute(
+            update(User).where(User.id == driver_id).values(
+                rating=round(avg_rating, 2),
+                total_ratings=len(all_ratings)
+            )
+        )
+    
+    # Also update logistics partner rating if applicable
+    if order.assigned_partner_id:
+        partner_ratings_result = await db.execute(
+            select(Order.driver_rating).where(and_(
+                Order.assigned_partner_id == order.assigned_partner_id,
+                Order.driver_rating != None
+            ))
+        )
+        partner_ratings = [r[0] for r in partner_ratings_result.fetchall()]
+        partner_ratings.append(rating_data.rating)
+        
+        partner_avg = sum(partner_ratings) / len(partner_ratings)
+        
+        await db.execute(
+            update(LogisticsPartner).where(LogisticsPartner.id == order.assigned_partner_id).values(
+                rating=round(partner_avg, 2),
+                completed_jobs=LogisticsPartner.completed_jobs + 1
+            )
+        )
+    
+    await db.commit()
+    
+    # Notify driver of rating
+    if driver_id:
+        await notify_user(driver_id, "New Rating Received!",
+            f"You received a {rating_data.rating}-star rating for order {order.tracking_code}",
+            "/driver", db)
+    
+    return {"message": "Rating submitted", "rating": rating_data.rating}
+
+
+@app.get("/api/orders/{order_id}/rating")
+async def get_order_rating(
+    order_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Get rating for an order"""
+    
+    result = await db.execute(select(Order).where(Order.id == order_id))
+    order = result.scalar_one_or_none()
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    
+    return {
+        "order_id": order_id,
+        "rating": order.driver_rating,
+        "review": order.driver_review,
+        "rated_at": order.rated_at.isoformat() if order.rated_at else None,
+        "can_rate": order.status == "delivered" and order.driver_rating is None and order.merchant_id == user.id
     }
 
 

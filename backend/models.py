@@ -214,6 +214,18 @@ class Order(Base):
     # Assignment
     assigned_assets = Column(JSON, default=[])  # Array of asset IDs
     assigned_partner_id = Column(String(36), nullable=True)  # Logistics partner
+    assigned_driver_id = Column(String(36), ForeignKey('users.id'), nullable=True)  # Specific driver
+    
+    # Job acceptance
+    job_offered_at = Column(DateTime(timezone=True), nullable=True)
+    job_accepted_at = Column(DateTime(timezone=True), nullable=True)
+    job_rejected_at = Column(DateTime(timezone=True), nullable=True)
+    rejection_reason = Column(String(255), nullable=True)
+    
+    # Rating
+    driver_rating = Column(Integer, nullable=True)  # 1-5 stars
+    driver_review = Column(Text, nullable=True)
+    rated_at = Column(DateTime(timezone=True), nullable=True)
     
     # Notes and dates
     notes = Column(Text, nullable=True)
