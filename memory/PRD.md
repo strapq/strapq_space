@@ -117,6 +117,8 @@ Example: 10m × 8m = 80m² → 80 raw slots → 68 available slots
 - [x] Payment flow with Paystack
 - [x] Push notification UI
 - [x] **Carrier Roster Page** - Full UI for managing logistics partners
+- [x] **Partner Onboarding Wizard** - 4-step wizard for logistics business registration
+- [x] **Price Alerts Page** - Create, view, toggle, and delete price alerts
 
 ### E-Commerce Routing Logic - COMPLETE
 - [x] Logistics partner coverage zones (city-based)
@@ -178,12 +180,13 @@ Example: 10m × 8m = 80m² → 80 raw slots → 68 available slots
 - [ ] QR code handshake verification
 - [ ] Driver rating system
 - [ ] Job acceptance/rejection flow
-- [ ] Price Alerts frontend UI page
+- [ ] Business Wallet dedicated page with top-up history
 
 ### P2 (Future)
 - [ ] PostGIS for spatial queries
 - [ ] Route optimization
 - [ ] Analytics dashboard
+- [ ] E-commerce webhooks (Shopify/WooCommerce)
 
 ## Test Accounts
 - Email: test_blue_1778567266@example.com
@@ -202,4 +205,5 @@ Example: 10m × 8m = 80m² → 80 raw slots → 68 available slots
   - Resolution: User needs to unpause project in Supabase Dashboard
 
 ## Last Updated
+- March 2026 - Added Partner Onboarding Wizard (4-step) and Price Alerts UI
 - March 2026 - Added Carrier Roster feature with full UI for managing logistics partners

@@ -20,7 +20,9 @@ import {
     Map,
     Bell,
     BellOff,
-    BellRing
+    BellRing,
+    Building2,
+    TrendingDown
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { toast } from 'sonner';
@@ -30,6 +32,7 @@ const merchantNavItems = [
     { path: '/map', label: 'Asset Map', icon: Map },
     { path: '/orders', label: 'Orders', icon: ShoppingCart },
     { path: '/orders/new', label: 'New Order', icon: Package },
+    { path: '/price-alerts', label: 'Price Alerts', icon: TrendingDown },
     { path: '/carrier-roster', label: 'Carrier Roster', icon: Truck },
     { path: '/api-keys', label: 'API Keys', icon: Key },
 ];
@@ -40,6 +43,7 @@ const providerNavItems = [
     { path: '/map', label: 'Asset Map', icon: Map },
     { path: '/assets', label: 'My Assets', icon: Truck },
     { path: '/orders', label: 'Jobs', icon: ShoppingCart },
+    { path: '/partner-onboarding', label: 'Become Partner', icon: Building2 },
 ];
 
 export const DashboardLayout = ({ children }) => {
