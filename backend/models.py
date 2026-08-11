@@ -465,3 +465,115 @@ class PriceAlert(Base):
     trigger_count = Column(Integer, default=0)
     
     created_at = Column(DateTime(timezone=True), default=utc_now)
+
+
+
+# ==================== WALLET TRANSACTIONS ====================
+
+class WalletTransaction(Base):
+    __tablename__ = 'wallet_transactions'
+    
+    id = Column(String(36), primary_key=True, default=generate_uuid)
+    user_id = Column(String(36), ForeignKey('users.id'), nullable=False, index=True)
+    
+    transaction_type = Column(String(30), nullable=False)  # topup, delivery_fee, refund, withdrawal
+    amount = Column(Float, nullable=False)
+    balance_before = Column(Float, nullable=False)
+    balance_after = Column(Float, nullable=False)
+    
+    # Reference info
+    reference = Column(String(100), nullable=True)  # Payment reference
+    order_id = Column(String(36), nullable=True)    # Related order if applicable
+    description = Column(String(255), nullable=True)
+    
+    # Status
+    status = Column(String(20), default="completed")  # pending, completed, failed
+    
+    created_at = Column(DateTime(timezone=True), default=utc_now)
+
+
+# ==================== E-COMMERCE INTEGRATIONS ====================
+
+class EcommerceIntegration(Base):
+    __tablename__ = 'ecommerce_integrations'
+    
+    id = Column(String(36), primary_key=True, default=generate_uuid)
+    user_id = Column(String(36), ForeignKey('users.id'), nullable=False, index=True)
+    
+    name = Column(String(100), nullable=False)  # Store/Platform name
+    platform_type = Column(String(30), nullable=False)  # single_vendor, multi_vendor, shopify, woocommerce, jumia
+    
+    # API Keys
+    api_key = Column(String(64), unique=True, nullable=False, index=True)
+    api_secret = Column(String(128), nullable=True)  # For HMAC webhook validation
+    
+    # Webhook settings
+    webhook_url = Column(String(500), nullable=True)  # Callback URL for status updates
+    webhook_secret = Column(String(128), nullable=True)  # For signing callbacks
+    
+    # Settings
+    auto_assign = Column(Boolean, default=True)  # Auto-assign to carrier roster
+    default_routing_priority = Column(String(30), default="cheapest_first")
+    delivery_cost_bearer = Column(String(20), default="customer")
+    
+    # Multi-vendor settings
+    allow_split_shipments = Column(Boolean, default=True)
+    
+    # Stats
+    total_orders = Column(Integer, default=0)
+    is_active = Column(Boolean, default=True)
+    
+    created_at = Column(DateTime(timezone=True), default=utc_now)
+    updated_at = Column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+
+
+class EcommerceVendor(Base):
+    """Vendors within a multi-vendor marketplace"""
+    __tablename__ = 'ecommerce_vendors'
+    
+    id = Column(String(36), primary_key=True, default=generate_uuid)
+    integration_id = Column(String(36), ForeignKey('ecommerce_integrations.id'), nullable=False, index=True)
+    
+    vendor_id = Column(String(100), nullable=False)  # External vendor ID from marketplace
+    vendor_name = Column(String(200), nullable=False)
+    
+    # Pickup location
+    pickup_address = Column(String(500), nullable=True)
+    pickup_city = Column(String(100), nullable=True)
+    pickup_state = Column(String(100), nullable=True)
+    pickup_lat = Column(Float, nullable=True)
+    pickup_lng = Column(Float, nullable=True)
+    pickup_phone = Column(String(20), nullable=True)
+    
+    # Preferred logistics partner
+    preferred_partner_id = Column(String(36), nullable=True)
+    
+    is_active = Column(Boolean, default=True)
+    created_at = Column(DateTime(timezone=True), default=utc_now)
+
+
+class EcommerceOrder(Base):
+    """Track e-commerce platform orders"""
+    __tablename__ = 'ecommerce_orders'
+    
+    id = Column(String(36), primary_key=True, default=generate_uuid)
+    integration_id = Column(String(36), ForeignKey('ecommerce_integrations.id'), nullable=False, index=True)
+    
+    external_order_id = Column(String(100), nullable=False, index=True)  # Order ID from e-commerce platform
+    strapq_order_id = Column(String(36), ForeignKey('orders.id'), nullable=True)  # Our internal order
+    
+    # For split shipments
+    parent_order_id = Column(String(36), nullable=True)  # Parent order if this is a split
+    vendor_id = Column(String(100), nullable=True)  # Vendor in multi-vendor setup
+    
+    # Customer info from e-commerce
+    customer_name = Column(String(200), nullable=True)
+    customer_phone = Column(String(20), nullable=True)
+    customer_email = Column(String(200), nullable=True)
+    
+    # Status sync
+    external_status = Column(String(50), nullable=True)
+    last_webhook_sent = Column(DateTime(timezone=True), nullable=True)
+    webhook_attempts = Column(Integer, default=0)
+    
+    created_at = Column(DateTime(timezone=True), default=utc_now)
