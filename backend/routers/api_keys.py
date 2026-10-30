@@ -77,7 +77,7 @@ async def create_api_key(
         user_id=user.id,
         name=key_data.name,
         platform=key_data.platform,
-        key=generate_api_key(),
+        key=generate_api_key_value(),
         trusted_partners_only=key_data.trusted_partners_only,
         routing_priority=key_data.routing_priority,
         delivery_cost_bearer=key_data.delivery_cost_bearer

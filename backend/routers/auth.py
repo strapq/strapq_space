@@ -159,21 +159,35 @@ async def login(credentials: UserLogin, db: AsyncSession = Depends(get_db)):
 async def get_me(user: User = Depends(get_current_user)):
     return build_user_response(user)
 
+# Roles a user may grant themselves. "admin" (and anything else) can only be
+# assigned out-of-band by an operator — never through the API.
+SELF_SERVICE_ROLES = ("merchant", "provider", "driver", "basic")
+
+
 @router.post("/api/auth/switch-role", response_model=UserResponse)
 async def switch_role(
     request: RoleSwitchRequest,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    if request.role not in user.roles:
-        # Add new role
-        new_roles = user.roles + [request.role]
+    role = (request.role or "").strip().lower()
+    if role == "logistics":  # backward compat: logistics merged into provider
+        role = "provider"
+    current_roles = list(user.roles or [])
+
+    if role in current_roles:
+        # Switching the active view to a role the user already holds (incl. admin)
         await db.execute(
-            update(User).where(User.id == user.id).values(roles=new_roles, active_role=request.role)
+            update(User).where(User.id == user.id).values(active_role=role)
+        )
+    elif role in SELF_SERVICE_ROLES:
+        await db.execute(
+            update(User).where(User.id == user.id).values(roles=current_roles + [role], active_role=role)
         )
     else:
-        await db.execute(
-            update(User).where(User.id == user.id).values(active_role=request.role)
+        raise HTTPException(
+            status_code=403,
+            detail=f"Role '{request.role}' cannot be self-assigned. Allowed: {list(SELF_SERVICE_ROLES)}",
         )
     
     await db.commit()

@@ -42,6 +42,7 @@ from services.commission import (
     create_dva_for_user, check_wallet_for_job, deduct_commission
 )
 
+import math
 
 router = APIRouter(tags=['Slots'])
 

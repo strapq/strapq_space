@@ -44,6 +44,7 @@ from services.commission import (
 
 import uuid
 import secrets
+import hashlib
 
 router = APIRouter(tags=['QR Handshake'])
 
