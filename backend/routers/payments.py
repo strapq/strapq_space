@@ -118,28 +118,20 @@ async def verify_payment(
     if payment.status == "success":
         return {"status": "success", "message": "Already verified"}
     
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(timeout=15.0) as client:
         response = await client.get(
             f"https://api.paystack.co/transaction/verify/{reference}",
             headers={"Authorization": f"Bearer {PAYSTACK_SECRET_KEY}"}
         )
         data = response.json()
     
-    if data.get("data", {}).get("status") == "success":
-        await db.execute(
-            update(Payment).where(Payment.id == payment.id)
-            .values(status="success", verified_at=datetime.now(timezone.utc))
-        )
-        
-        if payment.order_id:
-            await db.execute(
-                update(Order).where(Order.id == payment.order_id)
-                .values(paid=True, payment_reference=reference)
-            )
-        
-        await db.commit()
-        
+    # P0-3: same idempotent, amount-checked path as the Paystack webhook
+    from services.ledger import complete_payment
+    outcome = await complete_payment(db, reference, data.get("data") or {}, source="verify")
+    if outcome["status"] in ("success", "already_processed"):
         return {"status": "success", "message": "Payment verified"}
+    if outcome["status"] == "amount_mismatch":
+        raise HTTPException(status_code=400, detail="Amount paid does not match the order amount. Please contact support.")
     
     return {"status": "pending", "message": "Payment not yet confirmed"}
 

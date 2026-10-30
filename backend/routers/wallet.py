@@ -47,6 +47,11 @@ import uuid
 import httpx
 import hashlib
 import hmac
+import json
+
+from services.ledger import (
+    complete_payment, credit_dva_deposit, settle_withdrawal, lock_user
+)
 
 router = APIRouter(tags=['Wallet'])
 
@@ -73,6 +78,8 @@ async def get_wallet(
             "amount": t.amount,
             "balance_after": t.balance_after,
             "description": t.description,
+            "status": t.status,
+            "reference": t.reference,
             "created_at": t.created_at.isoformat() if t.created_at else None
         } for t in transactions]
     }
@@ -142,42 +149,29 @@ async def verify_wallet_topup(
         raise HTTPException(status_code=404, detail="Payment not found")
     
     if payment.status == "success":
-        return {"status": "success", "message": "Already verified"}
+        return {"status": "success", "message": "Already verified", "balance": user.wallet_balance}
     
     # Verify with Paystack
-    async with httpx.AsyncClient() as client:
+    async with httpx.AsyncClient(timeout=15.0) as client:
         response = await client.get(
             f"https://api.paystack.co/transaction/verify/{reference}",
             headers={"Authorization": f"Bearer {PAYSTACK_SECRET_KEY}"}
         )
         data = response.json()
     
-    if data.get("data", {}).get("status") == "success":
-        # Update payment status
-        await db.execute(
-            update(Payment).where(Payment.id == payment.id)
-            .values(status="success", verified_at=datetime.now(timezone.utc))
+    # P0-3: credit through the idempotent ledger — Paystack's amount is authoritative,
+    # and a concurrent webhook for the same reference cannot double-credit.
+    outcome = await complete_payment(db, reference, data.get("data") or {}, source="verify")
+    if outcome["status"] in ("success", "already_processed"):
+        balance = (await db.execute(
+            select(User.wallet_balance).where(User.id == user.id)
+        )).scalar_one()
+        return {"status": "success", "balance": balance}
+    if outcome["status"] == "amount_mismatch":
+        raise HTTPException(
+            status_code=400,
+            detail="Amount paid does not match the top-up amount. Please contact support."
         )
-        
-        # Credit wallet
-        new_balance = user.wallet_balance + payment.amount
-        await db.execute(
-            update(User).where(User.id == user.id).values(wallet_balance=new_balance)
-        )
-        
-        # Log transaction
-        transaction = WalletTransaction(
-            user_id=user.id,
-            transaction_type="topup",
-            amount=payment.amount,
-            balance_after=new_balance,
-            description=f"Wallet top-up via Paystack",
-            reference=reference
-        )
-        db.add(transaction)
-        await db.commit()
-        
-        return {"status": "success", "balance": new_balance}
     
     return {"status": "pending", "message": "Payment not yet confirmed"}
 
@@ -190,9 +184,17 @@ async def paystack_webhook(request: Request, db: AsyncSession = Depends(get_db))
     Handle Paystack webhook events.
     
     Key events:
-    - charge.success: DVA deposit received → credit wallet, recover debt
-    - transfer.success / transfer.failed: Withdrawal status update
+    - charge.success: DVA deposit received → credit wallet, recover debt;
+                      or a top-up / order payment we initialised → complete it
+    - transfer.success / transfer.failed / transfer.reversed: Withdrawal status update
+    
+    Every handler is idempotent (P0-3): Paystack retries webhooks, so the same
+    event may arrive many times and must change balances at most once.
     """
+    if not PAYSTACK_SECRET_KEY:
+        # Never accept unsigned money events — an empty key makes every HMAC "valid".
+        raise HTTPException(status_code=503, detail="Payments not configured")
+    
     # Verify webhook signature
     body = await request.body()
     signature = request.headers.get("x-paystack-signature", "")
@@ -202,114 +204,61 @@ async def paystack_webhook(request: Request, db: AsyncSession = Depends(get_db))
         hashlib.sha512
     ).hexdigest()
     
-    if signature != expected:
+    if not hmac.compare_digest(signature, expected):
         raise HTTPException(status_code=401, detail="Invalid signature")
     
-    payload = await request.json()
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid payload")
     event = payload.get("event", "")
-    data = payload.get("data", {})
+    data = payload.get("data") or {}
     
     if event == "charge.success":
-        # DVA deposit — credit wallet
-        customer_code = data.get("customer", {}).get("customer_code")
-        amount_kobo = data.get("amount", 0)
-        amount = amount_kobo / 100  # Convert kobo to naira
+        channel = data.get("channel") or (data.get("authorization") or {}).get("channel")
         reference = data.get("reference", "")
         
-        if not customer_code:
-            return {"status": "ok"}  # Not a DVA charge
-        
-        # Find user by paystack_customer_code
-        result = await db.execute(
-            select(User).where(User.paystack_customer_code == customer_code)
-        )
-        user = result.scalar_one_or_none()
-        if not user:
-            logger.warning(f"Webhook: No user found for customer_code {customer_code}")
-            return {"status": "ok"}
-        
-        # Debt recovery: if user has outstanding debt, recover it first
-        credit_amount = amount
-        debt_recovered = 0
-        
-        if user.current_debt > 0:
-            debt_recovered = min(user.current_debt, credit_amount)
-            user.current_debt -= debt_recovered
-            credit_amount -= debt_recovered
-            
-            if user.current_debt <= 0:
-                user.current_debt = 0
-                user.debt_blocked = False  # Unblock if debt cleared
-            
-            # Log debt recovery transaction
-            debt_tx = WalletTransaction(
-                user_id=user.id,
-                transaction_type="debt_recovery",
-                amount=-debt_recovered,
-                balance_after=user.wallet_balance,
-                description=f"Debt recovery from DVA deposit (ref: {reference})",
-                reference=f"debt_{reference}"
-            )
-            db.add(debt_tx)
-        
-        # Credit remaining to wallet
-        if credit_amount > 0:
-            user.wallet_balance += credit_amount
-        
-        # Log deposit transaction
-        deposit_tx = WalletTransaction(
-            user_id=user.id,
-            transaction_type="dva_deposit",
-            amount=amount,
-            balance_after=user.wallet_balance,
-            description=f"DVA deposit via {user.dva_bank_name} (ref: {reference})"
-                + (f" [debt recovered: ₦{debt_recovered:.2f}]" if debt_recovered > 0 else ""),
-            reference=reference
-        )
-        db.add(deposit_tx)
-        await db.commit()
-        
-        # Notify user
-        await notify_user(
-            user.id,
-            "Wallet Credited!",
-            f"₦{amount:,.2f} received via DVA."
-            + (f" ₦{debt_recovered:,.2f} used for debt recovery." if debt_recovered > 0 else "")
-            + f" Balance: ₦{user.wallet_balance:,.2f}",
-            "/wallet", db
-        )
-        
-        logger.info(f"DVA deposit: {amount} for user {user.id}, debt_recovered={debt_recovered}")
+        if channel == "dedicated_nuban":
+            # DVA deposit — credit wallet (debt recovered first)
+            result = await credit_dva_deposit(db, data)
+            if result["status"] == "success":
+                amount = result["amount"]
+                debt_recovered = result["debt_recovered"]
+                await notify_user(
+                    result["user_id"],
+                    "Wallet Credited!",
+                    f"₦{amount:,.2f} received via DVA."
+                    + (f" ₦{debt_recovered:,.2f} used for debt recovery." if debt_recovered > 0 else "")
+                    + f" Balance: ₦{result['balance']:,.2f}",
+                    "/wallet", db
+                )
+                logger.info(f"DVA deposit: {amount} for user {result['user_id']}, debt_recovered={debt_recovered}")
+        elif reference:
+            # A top-up or order payment we initialised (completes even if the user never hits /verify)
+            result = await complete_payment(db, reference, data, source="webhook")
+            if result["status"] == "unknown_reference":
+                logger.warning(f"Paystack charge.success for unknown reference {reference} (channel={channel})")
+            elif result["status"] == "success" and result.get("payment_type") == "wallet_topup":
+                await notify_user(
+                    result["user_id"],
+                    "Wallet Credited!",
+                    f"₦{result['amount']:,.2f} top-up received. Balance: ₦{result['balance']:,.2f}",
+                    "/wallet", db
+                )
     
-    elif event in ("transfer.success", "transfer.failed"):
+    elif event in ("transfer.success", "transfer.failed", "transfer.reversed"):
         # Withdrawal status update
         transfer_ref = data.get("reference", "")
-        status = "success" if event == "transfer.success" else "failed"
-        
-        tx_result = await db.execute(
-            select(WalletTransaction).where(WalletTransaction.reference == transfer_ref)
-        )
-        tx = tx_result.scalar_one_or_none()
-        if tx:
-            # Update transaction status
-            tx.description = tx.description + f" [{status}]"
-            
-            if status == "failed":
-                # Refund wallet on failed transfer
-                user = await db.get(User, tx.user_id)
-                if user:
-                    user.wallet_balance += abs(tx.amount)
-                    refund_tx = WalletTransaction(
-                        user_id=user.id,
-                        transaction_type="withdrawal_refund",
-                        amount=abs(tx.amount),
-                        balance_after=user.wallet_balance,
-                        description=f"Withdrawal refund - transfer failed (ref: {transfer_ref})",
-                        reference=f"refund_{transfer_ref}"
-                    )
-                    db.add(refund_tx)
-            
-            await db.commit()
+        outcome = event.split(".", 1)[1]  # success | failed | reversed
+        result = await settle_withdrawal(db, transfer_ref, outcome)
+        if result["status"] == "refunded":
+            await notify_user(
+                result["user_id"],
+                "Withdrawal Reversed",
+                f"Your withdrawal of ₦{result['amount']:,.2f} did not go through and has been "
+                f"returned to your wallet. Balance: ₦{result['balance']:,.2f}",
+                "/wallet", db
+            )
     
     return {"status": "ok"}
 
@@ -323,14 +272,24 @@ async def withdraw_to_bank(
     """
     Withdraw funds from StrapQ wallet to personal bank account.
     Uses Paystack Transfer API. Min withdrawal: ₦500.
+    
+    P0-3: the wallet is debited (under a row lock) and a pending withdrawal is
+    recorded BEFORE money leaves via Paystack, so concurrent requests cannot
+    overdraw. A failed transfer is refunded exactly once via settle_withdrawal.
     """
     amount = body.amount
     
     if amount < 500:
         raise HTTPException(status_code=400, detail="Minimum withdrawal is ₦500")
     
+    if (user.current_debt or 0) > 0 or user.debt_blocked:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Clear your outstanding balance of ₦{(user.current_debt or 0):,.2f} before withdrawing"
+        )
+    
     # Available balance = wallet_balance - min_wallet_balance
-    available = user.wallet_balance - user.min_wallet_balance
+    available = (user.wallet_balance or 0) - (user.min_wallet_balance or 0)
     if amount > available:
         raise HTTPException(
             status_code=400,
@@ -350,12 +309,14 @@ async def withdraw_to_bank(
             detail="Please add your bank details first (bank code and account number)"
         )
     
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        # Create transfer recipient (if not already created)
-        if not user.paystack_recipient_code:
+    headers = {"Authorization": f"Bearer {PAYSTACK_SECRET_KEY}"}
+    
+    # Create transfer recipient (if not already created) — no lock held during this call
+    if not user.paystack_recipient_code:
+        async with httpx.AsyncClient(timeout=15.0) as client:
             recipient_resp = await client.post(
                 "https://api.paystack.co/transferrecipient",
-                headers={"Authorization": f"Bearer {PAYSTACK_SECRET_KEY}"},
+                headers=headers,
                 json={
                     "type": "nuban",
                     "name": user.bank_account_name or user.full_name,
@@ -365,53 +326,96 @@ async def withdraw_to_bank(
                 }
             )
             recipient_data = recipient_resp.json()
-            if not recipient_data.get("status"):
-                raise HTTPException(status_code=400, detail=f"Bank verification failed: {recipient_data.get('message')}")
-            
-            user.paystack_recipient_code = recipient_data["data"]["recipient_code"]
-            user.bank_code = bank_code
-            user.bank_account_number = account_number
-            user.bank_account_name = recipient_data["data"].get("details", {}).get("account_name", user.full_name)
-            user.bank_name = recipient_data["data"].get("details", {}).get("bank_name", "")
+        if not recipient_data.get("status"):
+            raise HTTPException(status_code=400, detail=f"Bank verification failed: {recipient_data.get('message')}")
         
-        # Initiate transfer
-        transfer_ref = f"wdl_{user.id[:8]}_{int(datetime.now(timezone.utc).timestamp())}"
-        transfer_resp = await client.post(
-            "https://api.paystack.co/transfer",
-            headers={"Authorization": f"Bearer {PAYSTACK_SECRET_KEY}"},
-            json={
-                "source": "balance",
-                "reason": f"StrapQ wallet withdrawal for {user.full_name}",
-                "amount": int(amount * 100),  # kobo
-                "recipient": user.paystack_recipient_code,
-                "reference": transfer_ref
-            }
-        )
-        transfer_data = transfer_resp.json()
-        if not transfer_data.get("status"):
-            raise HTTPException(status_code=400, detail=f"Transfer failed: {transfer_data.get('message')}")
+        user.paystack_recipient_code = recipient_data["data"]["recipient_code"]
+        user.bank_code = bank_code
+        user.bank_account_number = account_number
+        user.bank_account_name = recipient_data["data"].get("details", {}).get("account_name", user.full_name)
+        user.bank_name = recipient_data["data"].get("details", {}).get("bank_name", "")
+        await db.commit()
     
-    # Debit wallet immediately
-    user.wallet_balance -= amount
+    user_id = user.id
     
-    # Log transaction
-    tx = WalletTransaction(
-        user_id=user.id,
+    # Lock, re-check, debit and record a pending withdrawal — committed before any money moves
+    locked = await lock_user(db, user_id)
+    available = (locked.wallet_balance or 0) - (locked.min_wallet_balance or 0)
+    if amount > available or (locked.current_debt or 0) > 0 or locked.debt_blocked:
+        await db.rollback()
+        raise HTTPException(status_code=400, detail="Insufficient available balance")
+    
+    transfer_ref = f"wdl_{uuid.uuid4().hex}"
+    before = locked.wallet_balance or 0
+    locked.wallet_balance = round(before - amount, 2)
+    recipient_code = locked.paystack_recipient_code
+    full_name = locked.full_name
+    bank_name = locked.bank_name
+    account_tail = (locked.bank_account_number or "")[-4:]
+    db.add(WalletTransaction(
+        user_id=user_id,
         transaction_type="withdrawal",
         amount=-amount,
-        balance_after=user.wallet_balance,
-        description=f"Withdrawal to {user.bank_name} {user.bank_account_number[-4:]}",
-        reference=transfer_ref
-    )
-    db.add(tx)
+        balance_before=before,
+        balance_after=locked.wallet_balance,
+        description=f"Withdrawal to {bank_name} {account_tail}",
+        reference=transfer_ref,
+        status="pending",
+    ))
     await db.commit()
+    new_balance = round(before - amount, 2)
+    
+    # Initiate transfer
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            transfer_resp = await client.post(
+                "https://api.paystack.co/transfer",
+                headers=headers,
+                json={
+                    "source": "balance",
+                    "reason": f"StrapQ wallet withdrawal for {full_name}",
+                    "amount": int(round(amount * 100)),  # kobo
+                    "recipient": recipient_code,
+                    "reference": transfer_ref
+                }
+            )
+            transfer_data = transfer_resp.json()
+    except Exception as e:
+        # Outcome unknown — the transfer may or may not exist at Paystack. Only refund
+        # if Paystack confirms it has no such transfer; otherwise the webhook settles it.
+        logger.error(f"Withdrawal {transfer_ref}: transfer request error: {e}")
+        if await _paystack_transfer_missing(transfer_ref, headers):
+            await settle_withdrawal(db, transfer_ref, "failed")
+            raise HTTPException(status_code=502, detail="Transfer could not be initiated. Your wallet was not charged.")
+        return {
+            "status": "processing",
+            "message": f"₦{amount:,.2f} withdrawal is being processed",
+            "reference": transfer_ref,
+            "balance": new_balance
+        }
+    
+    if not transfer_data.get("status"):
+        await settle_withdrawal(db, transfer_ref, "failed")
+        raise HTTPException(status_code=400, detail=f"Transfer failed: {transfer_data.get('message')}")
     
     return {
         "status": "processing",
-        "message": f"₦{amount:,.2f} withdrawal initiated to {user.bank_name}",
+        "message": f"₦{amount:,.2f} withdrawal initiated to {bank_name}",
         "reference": transfer_ref,
-        "balance": user.wallet_balance
+        "balance": new_balance
     }
+
+
+async def _paystack_transfer_missing(transfer_ref: str, headers: dict) -> bool:
+    """True only if Paystack positively reports it has no transfer with this reference."""
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(
+                f"https://api.paystack.co/transfer/verify/{transfer_ref}", headers=headers
+            )
+        return resp.status_code == 404
+    except Exception:
+        return False
 
 
 # ── Bank details endpoint ──

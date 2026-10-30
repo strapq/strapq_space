@@ -626,6 +626,11 @@ class WalletTransaction(Base):
     # Relationships
     user = relationship('User', back_populates='wallet_transactions')
 
+    # P0-3: one ledger row per (Paystack reference, type) — see migration b8c9d0e1f2a3
+    __table_args__ = (
+        Index('uq_wallet_tx_reference_type', 'reference', 'transaction_type', unique=True),
+    )
+
 
 class Payment(Base):
     __tablename__ = 'payments'
