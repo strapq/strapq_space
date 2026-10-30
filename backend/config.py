@@ -13,9 +13,16 @@ load_dotenv(Path(__file__).parent / '.env')
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("strapq")
 
+# ====== Environment ======
+# "development" enables conveniences (create_all on startup, local file storage fallback).
+ENVIRONMENT = os.environ.get('ENVIRONMENT', 'development').lower()
+IS_PRODUCTION = ENVIRONMENT == 'production'
+
 # ====== JWT ======
 SECRET_KEY = os.environ.get('SECRET_KEY')
 if not SECRET_KEY:
+    if IS_PRODUCTION:
+        raise RuntimeError("SECRET_KEY must be set when ENVIRONMENT=production")
     # Allow fallback ONLY in dev; print a loud warning
     SECRET_KEY = 'strapq-dev-secret-key-CHANGE-ME'
     logger.warning("=" * 60)
@@ -29,6 +36,9 @@ ACCESS_TOKEN_EXPIRE_HOURS = 24
 # ====== Paystack ======
 PAYSTACK_SECRET_KEY = os.environ.get('PAYSTACK_SECRET_KEY', '')
 PAYSTACK_PUBLIC_KEY = os.environ.get('PAYSTACK_PUBLIC_KEY', '')
+if IS_PRODUCTION and not PAYSTACK_SECRET_KEY:
+    # Without it every webhook signature check is meaningless and payouts fail
+    raise RuntimeError("PAYSTACK_SECRET_KEY must be set when ENVIRONMENT=production")
 
 # ====== VAPID (Push Notifications) ======
 VAPID_PUBLIC_KEY = os.environ.get('VAPID_PUBLIC_KEY', '')
@@ -66,9 +76,7 @@ def get_cors_origins() -> list[str]:
     return origins
 
 # ====== Environment ======
-# "development" enables conveniences (create_all on startup, local file storage fallback).
-ENVIRONMENT = os.environ.get('ENVIRONMENT', 'development').lower()
-IS_PRODUCTION = ENVIRONMENT == 'production'
+# (ENVIRONMENT / IS_PRODUCTION are defined at the top of this file.)
 
 # Public base URL of this API (used to build links to locally-stored files in dev)
 API_PUBLIC_URL = os.environ.get('API_PUBLIC_URL', 'http://localhost:8001').rstrip('/')
@@ -98,7 +106,8 @@ LOCAL_STORAGE_DIR = Path(os.environ.get('LOCAL_STORAGE_DIR', str(Path(__file__).
 PRIVATE_URL_TTL_SECONDS = int(os.environ.get('PRIVATE_URL_TTL_SECONDS', '600'))  # 10 minutes
 
 if IS_PRODUCTION and STORAGE_BACKEND != 'r2':
-    logger.warning("⚠️  ENVIRONMENT=production but R2 storage is not configured — uploads will use local disk!")
+    # Local disk is ephemeral on most hosts and would serve identity documents unprotected
+    raise RuntimeError("ENVIRONMENT=production requires R2 storage (set the R2_* variables)")
 
 # ====== AI / LiteLLM (Phase 4 — placeholder) ======
 LITELLM_MODEL = os.environ.get('LITELLM_MODEL', 'gemini/gemini-2.0-flash')

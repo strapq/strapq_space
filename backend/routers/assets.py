@@ -303,8 +303,9 @@ async def get_fleet(
 
     fleet = []
     for v in vehicles:
+        from services.order_scope import orders_for_assets_filter
         orders_result = await db.execute(
-            select(Order).where(Order.assigned_assets.contains([v.id]))
+            select(Order).where(orders_for_assets_filter([v.id]))
         )
         all_orders = orders_result.scalars().all()
         completed = sum(1 for o in all_orders if o.status == "delivered")

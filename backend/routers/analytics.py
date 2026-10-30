@@ -43,6 +43,8 @@ from services.commission import (
 )
 
 
+from services.order_scope import carrier_order_filter
+
 router = APIRouter(tags=['Analytics'])
 
 # ==================== ANALYTICS ENDPOINTS ====================
@@ -66,10 +68,7 @@ async def get_analytics_overview(
         # For providers, get orders assigned to their assets
         assets_result = await db.execute(select(Asset.id).where(Asset.owner_id == user.id))
         asset_ids = [a[0] for a in assets_result.fetchall()]
-        if asset_ids:
-            base_filter = or_(*[Order.assigned_assets.contains([aid]) for aid in asset_ids])
-        else:
-            base_filter = Order.assigned_driver_id == user.id
+        base_filter = carrier_order_filter(user.id, asset_ids)
     
     # Total orders
     total_result = await db.execute(select(func.count()).select_from(Order).where(base_filter))
@@ -164,10 +163,7 @@ async def get_analytics_trends(
     else:
         assets_result = await db.execute(select(Asset.id).where(Asset.owner_id == user.id))
         asset_ids = [a[0] for a in assets_result.fetchall()]
-        if asset_ids:
-            base_filter = or_(*[Order.assigned_assets.contains([aid]) for aid in asset_ids])
-        else:
-            base_filter = Order.assigned_driver_id == user.id
+        base_filter = carrier_order_filter(user.id, asset_ids)
     
     # Get orders in date range
     orders_result = await db.execute(
@@ -215,10 +211,7 @@ async def get_top_routes(
     else:
         assets_result = await db.execute(select(Asset.id).where(Asset.owner_id == user.id))
         asset_ids = [a[0] for a in assets_result.fetchall()]
-        if asset_ids:
-            base_filter = or_(*[Order.assigned_assets.contains([aid]) for aid in asset_ids])
-        else:
-            base_filter = Order.assigned_driver_id == user.id
+        base_filter = carrier_order_filter(user.id, asset_ids)
     
     # Get completed orders
     orders_result = await db.execute(
