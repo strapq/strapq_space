@@ -58,7 +58,8 @@ TIER_SCORES = {
 }
 
 # Vehicle type mapping: order type → compatible asset types
-DELIVERY_ASSET_TYPES = {"truck", "minivan", "bike", "drone", "tanker", "car", "van", "bus", "bicycle"}
+DELIVERY_ASSET_TYPES = {"truck", "minivan", "bike", "drone", "tanker", "car", "van", "bus", "bicycle",
+                        "motorcycle", "tricycle", "reefer_truck"}  # = services.vehicle_class.VEHICLE_TYPES
 
 # Max radius for matching (km). Drivers beyond this are excluded.
 DEFAULT_MAX_RADIUS_KM = 50

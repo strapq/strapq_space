@@ -44,6 +44,7 @@ from services.commission import (
 
 
 from services.vehicle_class import VEHICLE_TYPES as ALL_VEHICLE_TYPES, normalize_vehicle_spec, size_label
+from services.driver_asset import sync_driver_asset
 
 
 router = APIRouter(tags=['Driver Vehicle'])
@@ -107,6 +108,7 @@ async def submit_driver_vehicle(
         raise HTTPException(status_code=403, detail="Only drivers can submit vehicle info")
     
     spec = _validated_spec(body)
+    previous_plate = user.vehicle_plate
     
     await db.execute(
         update(User).where(User.id == user.id).values(
@@ -124,11 +126,16 @@ async def submit_driver_vehicle(
             driver_onboarding_complete=True,
         )
     )
-    await db.commit()
     
     # Refresh user
-    result = await db.execute(select(User).where(User.id == user.id))
+    result = await db.execute(
+        select(User).where(User.id == user.id).execution_options(populate_existing=True)
+    )
     updated_user = result.scalar_one()
+    
+    # P0-6: the matcher needs an available delivery Asset — create/update it atomically
+    await sync_driver_asset(db, updated_user, previous_plate=previous_plate)
+    await db.commit()
     
     return {
         "message": "Vehicle details submitted successfully",
@@ -148,6 +155,7 @@ async def update_driver_vehicle(
         raise HTTPException(status_code=403, detail="Only drivers can update vehicle info")
     
     spec = _validated_spec(body)
+    previous_plate = user.vehicle_plate
     
     await db.execute(
         update(User).where(User.id == user.id).values(
@@ -164,6 +172,11 @@ async def update_driver_vehicle(
             driver_licence_url=body.driver_licence_url,
         )
     )
+    # P0-6: keep the driver's delivery Asset in step with the vehicle details
+    refreshed = (await db.execute(
+        select(User).where(User.id == user.id).execution_options(populate_existing=True)
+    )).scalar_one()
+    await sync_driver_asset(db, refreshed, previous_plate=previous_plate)
     await db.commit()
     
     return {"message": "Vehicle details updated", "vehicle": {
