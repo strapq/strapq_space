@@ -48,6 +48,8 @@ import secrets
 
 from routers.chat import post_system_chat
 from services.delivery_completion import complete_delivery, run_delivery_side_effects
+from services.delivery_codes import external_code, issue_codes_for_order, reveal_code
+from config import REQUIRE_DELIVERY_CODE
 
 router = APIRouter(tags=['Off-Platform Confirmation'])
 
@@ -381,6 +383,16 @@ async def get_confirm_page_data(token: str, db: AsyncSession = Depends(get_db)):
     order_result = await db.execute(select(Order).where(Order.id == ct.order_id))
     order = order_result.scalar_one_or_none()
 
+    # The recipient reads this code to the driver at hand-over
+    delivery_code = None
+    if order and order.assigned_driver_id and order.status not in ("delivered", "completed", "cancelled"):
+        dc = await external_code(db, order)
+        if not dc:
+            issued = await issue_codes_for_order(db, order)
+            await db.commit()
+            dc = await external_code(db, order)
+        delivery_code = reveal_code(dc) if dc else None
+
     return {
         "status": "pending",
         "recipient_name": ct.recipient_name,
@@ -388,6 +400,8 @@ async def get_confirm_page_data(token: str, db: AsyncSession = Depends(get_db)):
         "pickup": order.pickup_address if order else None,
         "delivery": order.delivery_address if order else None,
         "expires_at": ct.expires_at.isoformat(),
+        "delivery_code": delivery_code,
+        "instructions": "Give this code to the driver only after you have received your items." if delivery_code else None,
     }
 
 
@@ -396,7 +410,13 @@ async def confirm_delivery(token: str, body: ConfirmDeliveryRequest, db: AsyncSe
     """
     Public endpoint — no auth required.
     Recipient enters PIN to confirm receipt. Marks order as off-platform confirmed.
+    Disabled when REQUIRE_DELIVERY_CODE is on (the driver enters the recipient's code instead).
     """
+    if REQUIRE_DELIVERY_CODE:
+        raise HTTPException(
+            status_code=410,
+            detail="Self-confirmation is no longer used. Give your delivery code to the driver when you receive your items.",
+        )
     result = await db.execute(
         select(DeliveryConfirmToken).where(DeliveryConfirmToken.token == token)
     )

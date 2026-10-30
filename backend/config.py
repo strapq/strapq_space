@@ -104,3 +104,12 @@ if IS_PRODUCTION and STORAGE_BACKEND != 'r2':
 LITELLM_MODEL = os.environ.get('LITELLM_MODEL', 'gemini/gemini-2.0-flash')
 LITELLM_API_KEY = os.environ.get('LITELLM_API_KEY', '')
 AI_CACHE_TTL_SECONDS = int(os.environ.get('AI_CACHE_TTL_SECONDS', '3600'))
+
+# ====== Delivery handover (pickup count + recipient code) ======
+# When true: accepting a job → 'matched'; only the pickup handover moves it to
+# 'in_transit'; and the carrier can only mark 'delivered' by entering the
+# recipient's code (POST /api/orders/{id}/deliver). Keep false until the driver
+# app ships the code-entry screen.
+REQUIRE_DELIVERY_CODE = os.environ.get('REQUIRE_DELIVERY_CODE', 'false').strip().lower() in ('1', 'true', 'yes')
+DELIVERY_CODE_TTL_HOURS = int(os.environ.get('DELIVERY_CODE_TTL_HOURS', '72'))
+DELIVERY_CODE_MAX_ATTEMPTS = 5

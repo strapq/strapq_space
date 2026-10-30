@@ -419,6 +419,15 @@ class Order(Base):
     pickup_verified_at = Column(DateTime(timezone=True), nullable=True)
     delivery_verified = Column(Boolean, default=False)
     delivery_verified_at = Column(DateTime(timezone=True), nullable=True)
+
+    # Pickup handover: driver declares the item count, vendor confirms it
+    pickup_driver_item_count = Column(Integer, nullable=True)
+    pickup_item_count = Column(Integer, nullable=True)            # confirmed (matching) count
+    pickup_confirmed_by = Column(String(36), nullable=True)       # vendor user_id
+
+    # Recipient (who receives the delivery code). Falls back to the merchant if unset.
+    recipient_user_id = Column(String(36), ForeignKey('users.id'), nullable=True)
+    recipient_email = Column(String(255), nullable=True)
     
     # Notes and dates
     notes = Column(Text, nullable=True)
@@ -958,6 +967,38 @@ class DeliveryConfirmToken(Base):
     photo_confirmed = Column(Boolean, default=False)
 
     created_at  = Column(DateTime(timezone=True), default=utc_now)
+
+
+# ==================== DELIVERY HANDOVER CODES ====================
+
+class DeliveryCode(Base):
+    """
+    One-time 6-digit code per (order, recipient), issued when a carrier is
+    assigned. The recipient sees it in-app / by email / on the /confirm link
+    and reads it to the driver, who enters it to complete delivery.
+
+    code_hash      HMAC-SHA256(SECRET_KEY, id:code) — used for verification
+    code_encrypted Fernet ciphertext — lets the *recipient* re-view the code;
+                   never returned to the carrier
+    Locks after DELIVERY_CODE_MAX_ATTEMPTS wrong entries; the merchant can reissue.
+    """
+    __tablename__ = 'delivery_codes'
+
+    id                = Column(String(36), primary_key=True, default=generate_uuid)
+    order_id          = Column(String(36), ForeignKey('orders.id', ondelete='CASCADE'), nullable=False, index=True)
+    recipient_user_id = Column(String(36), ForeignKey('users.id'), nullable=True, index=True)
+    recipient_email   = Column(String(255), nullable=True)
+    recipient_name    = Column(String(255), nullable=True)
+
+    code_hash         = Column(String(64), nullable=False)
+    code_encrypted    = Column(Text, nullable=False)
+
+    attempts          = Column(Integer, default=0, nullable=False)
+    expires_at        = Column(DateTime(timezone=True), nullable=False)
+    locked_at         = Column(DateTime(timezone=True), nullable=True)
+    used_at           = Column(DateTime(timezone=True), nullable=True)
+    revoked_at        = Column(DateTime(timezone=True), nullable=True)   # superseded by a reissue
+    created_at        = Column(DateTime(timezone=True), default=utc_now)
 
 
 # ==================== ASSET VETTING DOCUMENTS ====================

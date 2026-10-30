@@ -85,6 +85,7 @@ from routers.health import router as health_router
 from routers.geocoding import router as geocoding_router
 from routers.chat import router as chat_router
 from routers.confirmation import router as confirmation_router
+from routers.handover import router as handover_router
 from routers.marketplace import router as marketplace_router
 from routers.staff import router as staff_router
 from routers.documents import router as documents_router
@@ -134,6 +135,7 @@ app.include_router(health_router)
 app.include_router(geocoding_router)
 app.include_router(chat_router)
 app.include_router(confirmation_router)
+app.include_router(handover_router)
 app.include_router(marketplace_router)
 app.include_router(staff_router)
 app.include_router(documents_router)

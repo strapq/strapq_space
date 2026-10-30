@@ -196,6 +196,10 @@ class OrderCreate(BaseModel):
     # Optional vehicle requirements: vehicle must be at least this size / have this many seats
     vehicle_size: Optional[str] = Field(None, pattern="^(micro|mini|medium|large|x_large|xx_large)$")
     min_seats: Optional[int] = Field(None, ge=1, le=120)
+    # Who receives the goods (gets the delivery code). Defaults to the merchant.
+    recipient_email: Optional[EmailStr] = None
+    recipient_name: Optional[str] = Field(None, max_length=255)
+    recipient_phone: Optional[str] = Field(None, max_length=30)
 
 class OrderResponse(BaseModel):
     id: str

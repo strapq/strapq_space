@@ -56,6 +56,8 @@ from services.matching import (
     fill_offers, expire_driver_offers, get_driver_trip_stats, DELIVERY_ASSET_TYPES,
 )
 from services.geo_city import reverse_geocode_city
+from services.delivery_codes import issue_codes_for_order, send_code_emails
+from config import REQUIRE_DELIVERY_CODE
 
 
 router = APIRouter(tags=['Drivers'])
@@ -500,7 +502,7 @@ async def accept_job(
             job_accepted_at=now,
             assigned_driver_id=user.id,
             assigned_assets=[offer.asset_id] if offer.asset_id else [],
-            status="in_transit",
+            status="matched" if REQUIRE_DELIVERY_CODE else "in_transit",
         )
         .execution_options(synchronize_session=False)
     )
@@ -536,7 +538,12 @@ async def accept_job(
         dropoff_lng=order.delivery_lng,
     ))
 
+    # Recipient's one-time delivery code (same transaction as the claim)
+    await db.refresh(order)
+    issued = await issue_codes_for_order(db, order)
+
     await db.commit()
+    await send_code_emails(order, issued)
 
     # This driver's other open offers are moot while busy — free those slots
     await expire_driver_offers(user.id, db, reason="driver_busy")

@@ -20,6 +20,7 @@ router = APIRouter(prefix="/v1", tags=["Webhooks"])
 VALID_EVENTS = {
     "shipment.created",
     "shipment.matched",
+    "shipment.picked_up",
     "shipment.in_transit",
     "shipment.delivered",
     "shipment.cancelled",
@@ -60,6 +61,7 @@ async def create_webhook(
     **Available events:**
     - `shipment.created` — New shipment created
     - `shipment.matched` — Carrier/driver assigned
+    - `shipment.picked_up` — Driver and vendor confirmed the handover and item count
     - `shipment.in_transit` — Pickup verified, en route
     - `shipment.delivered` — Delivery confirmed
     - `shipment.cancelled` — Shipment cancelled
@@ -169,6 +171,7 @@ async def list_events(
     event_docs = {
         "shipment.created": "Fired when a new shipment is created",
         "shipment.matched": "Fired when a carrier or driver is assigned",
+        "shipment.picked_up": "Fired when driver and vendor confirm the pickup handover and item count",
         "shipment.in_transit": "Fired when pickup is verified and driver departs",
         "shipment.delivered": "Fired when delivery is confirmed",
         "shipment.cancelled": "Fired when a shipment is cancelled",

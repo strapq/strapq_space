@@ -48,6 +48,7 @@ from services.matching import (
 )
 from services.geo_city import match_city_keys
 from services import order_state
+from config import REQUIRE_DELIVERY_CODE
 from services.delivery_completion import (
     complete_delivery, run_delivery_side_effects, lock_order, append_timeline,
 )
@@ -102,6 +103,21 @@ async def get_orders(
         "created_at": o.created_at.isoformat() if o.created_at else None
     } for o in orders]
 
+
+async def _apply_recipient(order: Order, order_data: OrderCreate, db: AsyncSession) -> None:
+    """Copy recipient details; link a strapQ account when the email matches one."""
+    if order_data.recipient_name:
+        order.off_platform_recipient_name = order_data.recipient_name
+    if order_data.recipient_phone:
+        order.off_platform_recipient_phone = order_data.recipient_phone
+    if order_data.recipient_email:
+        email = str(order_data.recipient_email).strip().lower()
+        order.recipient_email = email
+        account = (await db.execute(select(User.id).where(func.lower(User.email) == email).limit(1))).scalars().first()
+        if account and account != order.merchant_id:
+            order.recipient_user_id = account
+
+
 @router.post("/api/orders")
 async def create_order(
     order_data: OrderCreate,
@@ -137,6 +153,7 @@ async def create_order(
         notes=order_data.notes,
         preferred_date=order_data.preferred_date
     )
+    await _apply_recipient(order, order_data, db)
     
     db.add(order)
     await db.commit()
@@ -297,6 +314,7 @@ async def auto_dispatch(
         preferred_date=order_data.preferred_date,
         is_instant=order_data.is_instant if order_data.is_instant is not None else True,
     )
+    await _apply_recipient(order, order_data, db)
 
     db.add(order)
     await db.commit()
@@ -429,6 +447,13 @@ async def update_order_status(
         allowed_for_role |= {order_state.IN_TRANSIT, order_state.DELIVERED}
     if not is_admin and new_status not in allowed_for_role:
         raise HTTPException(status_code=403, detail=f"You cannot set status '{new_status}' on this order")
+
+    # Strict handover: carriers must use the pickup / delivery-code endpoints
+    if REQUIRE_DELIVERY_CODE and is_carrier and not is_admin:
+        if new_status == order_state.DELIVERED:
+            raise HTTPException(status_code=409, detail="Delivery code required — enter the recipient's code via POST /api/orders/{id}/deliver")
+        if new_status == order_state.IN_TRANSIT:
+            raise HTTPException(status_code=409, detail="Pickup must be confirmed by the vendor — use POST /api/orders/{id}/pickup")
 
     # Repeating "delivered" is a harmless no-op (never re-charges commission)
     if new_status == order_state.DELIVERED:
