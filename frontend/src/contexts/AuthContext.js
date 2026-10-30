@@ -59,14 +59,14 @@ export const AuthProvider = ({ children }) => {
 
     const register = async (userData) => {
         const response = await axios.post(`${API}/auth/register`, userData);
-        const { access_token, user: newUser } = response.data;
+        const { access_token, user: newUser, dva_setup_deferred } = response.data;
         
         localStorage.setItem('strapq_token', access_token);
         setToken(access_token);
         setAuthHeader(access_token);
         setUser(newUser);
         
-        return newUser;
+        return { ...newUser, dva_setup_deferred };
     };
 
     const logout = () => {
@@ -76,8 +76,9 @@ export const AuthProvider = ({ children }) => {
         setAuthHeader(null);
     };
 
-    const switchRole = async () => {
-        const newRole = user?.active_role === 'merchant' ? 'provider' : 'merchant';
+    const switchRole = async (targetRole) => {
+        // If targetRole is provided, switch to it; otherwise toggle merchant↔provider (backward compat)
+        const newRole = targetRole || (user?.active_role === 'merchant' ? 'provider' : 'merchant');
         const response = await axios.post(`${API}/auth/switch-role`, { role: newRole });
         setUser(prev => ({
             ...prev,
@@ -87,6 +88,15 @@ export const AuthProvider = ({ children }) => {
         return response.data.active_role;
     };
 
+    const refreshUser = async () => {
+        try {
+            const response = await axios.get(`${API}/auth/me`);
+            setUser(response.data);
+        } catch {
+            // Silent fail
+        }
+    };
+
     const value = {
         user,
         token,
@@ -94,10 +104,13 @@ export const AuthProvider = ({ children }) => {
         isAuthenticated: !!user,
         isMerchant: user?.active_role === 'merchant',
         isProvider: user?.active_role === 'provider',
+        isDriver: user?.active_role === 'driver',
+        isBasic: user?.active_role === 'basic',
         login,
         register,
         logout,
         switchRole,
+        refreshUser,
     };
 
     return (

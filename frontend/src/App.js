@@ -19,6 +19,24 @@ import TrackingPage from "@/pages/TrackingPage";
 import MapPage from "@/pages/MapPage";
 import PaymentCallbackPage from "@/pages/PaymentCallbackPage";
 import DriverAppPage from "@/pages/DriverAppPage";
+import DriverOnboardingPage from "@/pages/DriverOnboardingPage";
+import FleetPage from "@/pages/FleetPage";
+import WalletPage from "@/pages/WalletPage";
+import VerificationPage from "@/pages/VerificationPage";
+import EcommerceIntegrationsPage from "@/pages/EcommerceIntegrationsPage";
+import ProfilePage from "@/pages/ProfilePage";
+import SchedulesPage from "@/pages/SchedulesPage";
+import ManageSchedulesPage from "@/pages/ManageSchedulesPage";
+import BusinessPage from "@/pages/BusinessPage";
+import DevelopersPage from "@/pages/DevelopersPage";
+
+// Admin Pages
+import AdminOverviewPage from "@/pages/admin/AdminOverviewPage";
+import AdminUsersPage from "@/pages/admin/AdminUsersPage";
+import AdminOrdersPage from "@/pages/admin/AdminOrdersPage";
+import AdminFinancePage from "@/pages/admin/AdminFinancePage";
+import AdminVerificationsPage from "@/pages/admin/AdminVerificationsPage";
+import AdminSettlementsPage from "@/pages/admin/AdminSettlementsPage";
 
 // Protected Route Component
 const ProtectedRoute = ({ children }) => {
@@ -34,6 +52,29 @@ const ProtectedRoute = ({ children }) => {
     
     if (!isAuthenticated) {
         return <Navigate to="/login" replace />;
+    }
+    
+    return children;
+};
+
+// Admin Route - requires admin role
+const AdminRoute = ({ children }) => {
+    const { isAuthenticated, user, loading } = useAuth();
+    
+    if (loading) {
+        return (
+            <div className="min-h-screen flex items-center justify-center bg-background">
+                <div className="animate-pulse text-muted-foreground">Loading...</div>
+            </div>
+        );
+    }
+    
+    if (!isAuthenticated) {
+        return <Navigate to="/login" replace />;
+    }
+    
+    if (!user?.roles?.includes('admin')) {
+        return <Navigate to="/dashboard" replace />;
     }
     
     return children;
@@ -66,6 +107,8 @@ function AppRoutes() {
             <Route path="/login" element={<PublicRoute><LoginPage /></PublicRoute>} />
             <Route path="/register" element={<PublicRoute><RegisterPage /></PublicRoute>} />
             <Route path="/track/:trackingCode" element={<TrackingPage />} />
+            <Route path="/biz/:slug" element={<BusinessPage />} />
+            <Route path="/developers" element={<DevelopersPage />} />
             
             {/* Protected Routes */}
             <Route path="/dashboard" element={<ProtectedRoute><DashboardPage /></ProtectedRoute>} />
@@ -79,6 +122,22 @@ function AppRoutes() {
             <Route path="/map" element={<ProtectedRoute><MapPage /></ProtectedRoute>} />
             <Route path="/payment/callback" element={<ProtectedRoute><PaymentCallbackPage /></ProtectedRoute>} />
             <Route path="/driver" element={<ProtectedRoute><DriverAppPage /></ProtectedRoute>} />
+            <Route path="/driver/onboarding" element={<ProtectedRoute><DriverOnboardingPage /></ProtectedRoute>} />
+            <Route path="/fleet" element={<ProtectedRoute><FleetPage /></ProtectedRoute>} />
+            <Route path="/wallet" element={<ProtectedRoute><WalletPage /></ProtectedRoute>} />
+            <Route path="/verification" element={<ProtectedRoute><VerificationPage /></ProtectedRoute>} />
+            <Route path="/ecommerce" element={<ProtectedRoute><EcommerceIntegrationsPage /></ProtectedRoute>} />
+            <Route path="/profile" element={<ProtectedRoute><ProfilePage /></ProtectedRoute>} />
+            <Route path="/schedules" element={<ProtectedRoute><SchedulesPage /></ProtectedRoute>} />
+            <Route path="/schedules/manage" element={<ProtectedRoute><ManageSchedulesPage /></ProtectedRoute>} />
+            
+            {/* Admin Routes — requires admin role */}
+            <Route path="/admin" element={<AdminRoute><AdminOverviewPage /></AdminRoute>} />
+            <Route path="/admin/users" element={<AdminRoute><AdminUsersPage /></AdminRoute>} />
+            <Route path="/admin/orders" element={<AdminRoute><AdminOrdersPage /></AdminRoute>} />
+            <Route path="/admin/finance" element={<AdminRoute><AdminFinancePage /></AdminRoute>} />
+            <Route path="/admin/verifications" element={<AdminRoute><AdminVerificationsPage /></AdminRoute>} />
+            <Route path="/admin/settlements" element={<AdminRoute><AdminSettlementsPage /></AdminRoute>} />
             
             {/* Catch all */}
             <Route path="*" element={<Navigate to="/" replace />} />
@@ -87,13 +146,20 @@ function AppRoutes() {
 }
 
 function App() {
+    const AppContent = () => {
+        const { user } = useAuth();
+        return (
+            <div className="App" data-role={user?.active_role || 'merchant'}>
+                <AppRoutes />
+                <Toaster position="top-right" richColors />
+            </div>
+        );
+    };
+
     return (
         <AuthProvider>
             <BrowserRouter>
-                <div className="App" data-role="merchant">
-                    <AppRoutes />
-                    <Toaster position="top-right" richColors />
-                </div>
+                <AppContent />
             </BrowserRouter>
         </AuthProvider>
     );

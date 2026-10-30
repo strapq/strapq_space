@@ -59,6 +59,7 @@ export const usePushNotifications = () => {
             setPermission(Notification.permission);
             checkExistingSubscription();
         }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
     // Check for existing subscription

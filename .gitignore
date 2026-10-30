@@ -88,7 +88,14 @@ frontend/node_modules/.cache/default-development/3.pack
 frontend/node_modules/.cache/default-development/5.pack
 .env
 .env.*
+!.env.example
 *.env
 credentials.json
 *.key
 .credentials
+
+# Backend modularization backup (safe to delete after verifying routers work)
+backend/server_original.py
+
+# Local dev file storage (R2 fallback)
+backend/local_uploads/

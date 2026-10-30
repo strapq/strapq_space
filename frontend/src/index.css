@@ -319,3 +319,9 @@
 .animate-scan {
     animation: scan 2s ease-in-out infinite;
 }
+
+/* Developers docs: slim, unobtrusive scrollbars for sidebar + mobile chip bar */
+.docs-sidebar-scroll { scrollbar-width: thin; scrollbar-color: rgba(255,255,255,0.08) transparent; }
+.docs-sidebar-scroll::-webkit-scrollbar { width: 4px; height: 4px; }
+.docs-sidebar-scroll::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.08); border-radius: 4px; }
+.docs-sidebar-scroll::-webkit-scrollbar-track { background: transparent; }

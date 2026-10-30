@@ -27,6 +27,7 @@ export default function PaymentCallbackPage() {
         } else {
             setStatus('failed');
         }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [reference]);
 
     const verifyPayment = async () => {

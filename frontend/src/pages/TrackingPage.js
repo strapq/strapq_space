@@ -26,12 +26,21 @@ import { toast } from 'sonner';
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 
 const statusConfig = {
-    pending: { icon: Clock, color: 'bg-amber-100 text-amber-800', label: 'Pending', progress: 25 },
-    matched: { icon: CheckCircle2, color: 'bg-blue-100 text-blue-800', label: 'Matched', progress: 50 },
-    in_transit: { icon: Truck, color: 'bg-purple-100 text-purple-800', label: 'In Transit', progress: 75 },
-    delivered: { icon: CheckCircle2, color: 'bg-green-100 text-green-800', label: 'Delivered', progress: 100 },
-    cancelled: { icon: AlertCircle, color: 'bg-red-100 text-red-800', label: 'Cancelled', progress: 0 }
+    pending:         { icon: Clock,         color: 'bg-amber-100 text-amber-800',   label: 'Pending',         progress: 15,  step: 0 },
+    matched:         { icon: CheckCircle2,  color: 'bg-blue-100 text-blue-800',     label: 'Matched',         progress: 35,  step: 1 },
+    driver_assigned: { icon: User,          color: 'bg-indigo-100 text-indigo-800', label: 'Driver Assigned', progress: 55,  step: 2 },
+    in_transit:      { icon: Truck,         color: 'bg-purple-100 text-purple-800', label: 'In Transit',      progress: 80,  step: 3 },
+    delivered:       { icon: CheckCircle2,  color: 'bg-green-100 text-green-800',   label: 'Delivered',       progress: 100, step: 4 },
+    cancelled:       { icon: AlertCircle,   color: 'bg-red-100 text-red-800',       label: 'Cancelled',       progress: 0,   step: -1 }
 };
+
+const TIMELINE_STEPS = [
+    { key: 'pending',         label: 'Order Placed',    icon: Package },
+    { key: 'matched',         label: 'Matched',         icon: CheckCircle2 },
+    { key: 'driver_assigned', label: 'Driver Assigned', icon: User },
+    { key: 'in_transit',      label: 'In Transit',      icon: Truck },
+    { key: 'delivered',       label: 'Delivered',       icon: CheckCircle2 },
+];
 
 const phaseConfig = {
     arriving: { 
@@ -96,7 +105,7 @@ export default function TrackingPage() {
         } finally {
             setLoading(false);
         }
-    }, [trackingCode, pollInterval]);
+    }, [trackingCode, pollInterval]); // eslint-disable-line react-hooks/exhaustive-deps
 
     const fetchQRCodes = useCallback(async () => {
         if (!tracking?.id) return;
@@ -108,9 +117,9 @@ export default function TrackingPage() {
         }
     }, [tracking?.id]);
 
-    // Initial fetch
     useEffect(() => {
         fetchTracking();
+        // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
     // Fetch QR codes when tracking data is available
@@ -238,6 +247,59 @@ export default function TrackingPage() {
                                 <span>Delivered</span>
                             </div>
                         </div>
+
+                        {/* Step Timeline */}
+                        <div className="mb-8">
+                            <div className="flex items-center gap-0">
+                                {TIMELINE_STEPS.map((step, idx) => {
+                                    const currentStep = status.step ?? 0;
+                                    const StepIcon = step.icon;
+                                    const isDone = currentStep > idx;
+                                    const isActive = currentStep === idx;
+                                    const isLast = idx === TIMELINE_STEPS.length - 1;
+                                    return (
+                                        <div key={step.key} className="flex items-center" style={{ flex: isLast ? 'none' : 1 }}>
+                                            <div className="flex flex-col items-center gap-1.5">
+                                                <div className={`w-9 h-9 rounded-full flex items-center justify-center border-2 transition-all ${
+                                                    isDone ? 'bg-emerald-500 border-emerald-500' :
+                                                    isActive ? 'bg-primary border-primary' :
+                                                    'bg-muted border-muted-foreground/30'
+                                                }`}>
+                                                    <StepIcon className={`w-4 h-4 ${isDone || isActive ? 'text-white' : 'text-muted-foreground'}`}/>
+                                                </div>
+                                                <span className={`text-xs text-center leading-tight ${isActive ? 'font-semibold text-primary' : isDone ? 'text-emerald-600' : 'text-muted-foreground'}`}>
+                                                    {step.label}
+                                                </span>
+                                            </div>
+                                            {!isLast && (
+                                                <div className={`flex-1 h-0.5 mx-1 mt-[-14px] transition-all ${isDone ? 'bg-emerald-400' : 'bg-muted'}`}/>
+                                            )}
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                        </div>
+
+                        {/* Route Summary (pickup → delivery) */}
+                        {(tracking?.pickup_city || tracking?.delivery_city) && (
+                            <div className="flex items-center gap-3 bg-muted/50 rounded-sm p-4 mb-6">
+                                <div className="flex-1">
+                                    <p className="text-xs text-muted-foreground mb-0.5">From</p>
+                                    <p className="font-medium flex items-center gap-1">
+                                        <MapPin className="w-3.5 h-3.5 text-emerald-600"/>
+                                        {[tracking.pickup_address, tracking.pickup_city, tracking.pickup_state].filter(Boolean).join(', ') || 'Origin'}
+                                    </p>
+                                </div>
+                                <ArrowRight className="w-5 h-5 text-muted-foreground flex-shrink-0"/>
+                                <div className="flex-1 text-right">
+                                    <p className="text-xs text-muted-foreground mb-0.5">To</p>
+                                    <p className="font-medium flex items-center justify-end gap-1">
+                                        <MapPin className="w-3.5 h-3.5 text-red-500"/>
+                                        {[tracking.delivery_address, tracking.delivery_city, tracking.delivery_state].filter(Boolean).join(', ') || 'Destination'}
+                                    </p>
+                                </div>
+                            </div>
+                        )}
 
                         {/* Live Tracking Info */}
                         {tracking?.status === 'in_transit' && tracking?.current_location && (

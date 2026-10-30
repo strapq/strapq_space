@@ -5,10 +5,10 @@ import { useAuth } from '@/contexts/AuthContext';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
-import { Switch } from '@/components/ui/switch';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from '@/components/ui/dialog';
 import { Textarea } from '@/components/ui/textarea';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { AvailabilityCard } from '@/components/driver/AvailabilityCard';
 import { 
     Package, 
     MapPin, 
@@ -50,6 +50,30 @@ const statusConfig = {
     cancelled: { color: 'bg-red-100 text-red-700', label: 'Cancelled' }
 };
 
+const HEARTBEAT_MS = 60000;      // GPS heartbeat while on shift
+const OFFER_POLL_MS = 15000;     // Check for new job offers while available
+
+// One-shot GPS fix as a promise (used for every "go available" action)
+const getCurrentPosition = () => new Promise((resolve, reject) => {
+    if (!navigator.geolocation) {
+        reject(new Error('Location is not supported on this device.'));
+        return;
+    }
+    navigator.geolocation.getCurrentPosition(
+        (p) => resolve({
+            lat: p.coords.latitude,
+            lng: p.coords.longitude,
+            accuracy: p.coords.accuracy,
+            speed: p.coords.speed != null ? p.coords.speed * 3.6 : null,
+            heading: p.coords.heading,
+        }),
+        (err) => reject(new Error(err.code === 1
+            ? 'Location permission denied. Enable location access to go available.'
+            : 'Could not get your location. Move to an open area and try again.')),
+        { enableHighAccuracy: true, timeout: 15000, maximumAge: 10000 }
+    );
+});
+
 export default function DriverAppPage() {
     const { user, logout } = useAuth();
     const [activeTab, setActiveTab] = useState('pending');
@@ -57,7 +81,8 @@ export default function DriverAppPage() {
     const [activeJobs, setActiveJobs] = useState([]);
     const [selectedJob, setSelectedJob] = useState(null);
     const [loading, setLoading] = useState(true);
-    const [isTracking, setIsTracking] = useState(false);
+    const [availability, setAvailability] = useState(null);
+    const [availabilityAction, setAvailabilityAction] = useState(null);
     const [currentLocation, setCurrentLocation] = useState(null);
     const [locationError, setLocationError] = useState(null);
     const [stats, setStats] = useState({ completed: 0, earnings: 0, in_transit: 0 });
@@ -65,10 +90,22 @@ export default function DriverAppPage() {
     const [rejectReason, setRejectReason] = useState('');
     const [jobToReject, setJobToReject] = useState(null);
     const [submitting, setSubmitting] = useState(false);
-    const watchIdRef = useRef(null);
-    const updateIntervalRef = useRef(null);
+    const locationRef = useRef(null);
 
-    // Fetch pending jobs (need acceptance)
+    const driverStatus = availability?.status || 'offline';
+    const onShift = driverStatus !== 'offline';
+    const activeTripId = availability?.active_trip?.order_id || null;
+
+    const fetchAvailability = useCallback(async () => {
+        try {
+            const response = await axios.get(`${API}/driver/availability`);
+            setAvailability(response.data);
+        } catch (error) {
+            console.error('Error fetching availability:', error);
+        }
+    }, []);
+
+    // Fetch pending jobs (live offers that need accept/reject)
     const fetchPendingJobs = useCallback(async () => {
         try {
             const response = await axios.get(`${API}/driver/pending-jobs`);
@@ -97,8 +134,93 @@ export default function DriverAppPage() {
     }, []);
 
     useEffect(() => {
-        Promise.all([fetchPendingJobs(), fetchJobs()]);
-    }, [fetchPendingJobs, fetchJobs]);
+        Promise.all([fetchAvailability(), fetchPendingJobs(), fetchJobs()]);
+    }, [fetchAvailability, fetchPendingJobs, fetchJobs]);
+
+    // Available / New Trip / Offline — every "go available" captures a fresh GPS fix
+    const changeAvailability = async (mode) => {
+        setAvailabilityAction(mode);
+        setLocationError(null);
+        try {
+            let body = { mode };
+            if (mode !== 'offline') {
+                const pos = await getCurrentPosition();
+                locationRef.current = pos;
+                setCurrentLocation(pos);
+                body = { mode, lat: pos.lat, lng: pos.lng };
+            }
+            const response = await axios.post(`${API}/driver/availability`, body);
+            setAvailability(response.data);
+            toast.success(response.data.message);
+            if (mode !== 'offline') {
+                if (response.data.issues?.length) toast.warning(response.data.issues[0]);
+                fetchPendingJobs();
+            } else {
+                setPendingJobs([]);
+            }
+        } catch (error) {
+            const message = error.response?.data?.detail || error.message || 'Could not update availability';
+            setLocationError(typeof message === 'string' ? message : 'Could not update availability');
+            toast.error(typeof message === 'string' ? message : 'Could not update availability');
+        } finally {
+            setAvailabilityAction(null);
+        }
+    };
+
+    // Push the latest GPS point: driver heartbeat (+ order tracking when on a trip)
+    const sendLocationUpdate = useCallback(async (orderId) => {
+        const loc = locationRef.current;
+        if (!loc) return;
+        try {
+            await axios.post(`${API}/driver/location`, null, { params: { lat: loc.lat, lng: loc.lng } });
+            if (orderId) {
+                await axios.post(`${API}/track/${orderId}/location`, null, {
+                    params: {
+                        lat: loc.lat,
+                        lng: loc.lng,
+                        ...(loc.speed != null ? { speed: loc.speed } : {}),
+                        ...(loc.heading != null ? { heading: loc.heading } : {}),
+                    },
+                });
+            }
+        } catch (error) {
+            console.error('Failed to update location:', error);
+        }
+    }, []);
+
+    // While on shift: watch GPS and send a heartbeat every 60s
+    useEffect(() => {
+        if (!onShift || !navigator.geolocation) return undefined;
+
+        const watchId = navigator.geolocation.watchPosition(
+            (p) => {
+                const loc = {
+                    lat: p.coords.latitude,
+                    lng: p.coords.longitude,
+                    accuracy: p.coords.accuracy,
+                    speed: p.coords.speed != null ? p.coords.speed * 3.6 : null,
+                    heading: p.coords.heading,
+                };
+                locationRef.current = loc;
+                setCurrentLocation(loc);
+            },
+            (error) => setLocationError(error.message),
+            { enableHighAccuracy: true, timeout: 15000, maximumAge: 10000 }
+        );
+        const heartbeat = setInterval(() => sendLocationUpdate(activeTripId), HEARTBEAT_MS);
+
+        return () => {
+            navigator.geolocation.clearWatch(watchId);
+            clearInterval(heartbeat);
+        };
+    }, [onShift, activeTripId, sendLocationUpdate]);
+
+    // While available: poll for new offers (refills arrive when others reject)
+    useEffect(() => {
+        if (driverStatus !== 'online') return undefined;
+        const poll = setInterval(fetchPendingJobs, OFFER_POLL_MS);
+        return () => clearInterval(poll);
+    }, [driverStatus, fetchPendingJobs]);
 
     // Accept job
     const acceptJob = async (jobId) => {
@@ -108,9 +230,12 @@ export default function DriverAppPage() {
             toast.success('Job accepted! You can start the delivery now.');
             fetchPendingJobs();
             fetchJobs();
+            fetchAvailability();
             setActiveTab('active');
         } catch (error) {
-            toast.error(error.response?.data?.detail || 'Failed to accept job');
+            const detail = error.response?.data?.detail;
+            toast.error((typeof detail === 'string' ? detail : detail?.message) || 'Failed to accept job');
+            fetchPendingJobs();
         } finally {
             setSubmitting(false);
         }
@@ -136,118 +261,23 @@ export default function DriverAppPage() {
         }
     };
 
-    // Start location tracking
-    const startTracking = useCallback(() => {
-        if (!navigator.geolocation) {
-            setLocationError('Geolocation is not supported by your browser');
-            return;
-        }
-
-        setIsTracking(true);
-        setLocationError(null);
-
-        // Watch position
-        watchIdRef.current = navigator.geolocation.watchPosition(
-            (position) => {
-                const loc = {
-                    lat: position.coords.latitude,
-                    lng: position.coords.longitude,
-                    speed: position.coords.speed ? position.coords.speed * 3.6 : null,
-                    heading: position.coords.heading,
-                    accuracy: position.coords.accuracy
-                };
-                setCurrentLocation(loc);
-                setLocationError(null);
-            },
-            (error) => {
-                console.error('Geolocation error:', error);
-                setLocationError(error.message);
-            },
-            {
-                enableHighAccuracy: true,
-                timeout: 10000,
-                maximumAge: 5000
-            }
-        );
-
-        toast.success('Location tracking started');
-    }, []);
-
-    // Stop location tracking
-    const stopTracking = useCallback(() => {
-        if (watchIdRef.current) {
-            navigator.geolocation.clearWatch(watchIdRef.current);
-            watchIdRef.current = null;
-        }
-        if (updateIntervalRef.current) {
-            clearInterval(updateIntervalRef.current);
-            updateIntervalRef.current = null;
-        }
-        setIsTracking(false);
-        toast.info('Location tracking stopped');
-    }, []);
-
-    // Send location update to server
-    const sendLocationUpdate = useCallback(async (orderId) => {
-        if (!currentLocation || !orderId) return;
-
-        try {
-            const response = await axios.put(`${API}/orders/${orderId}/location`, {
-                lat: currentLocation.lat,
-                lng: currentLocation.lng,
-                speed: currentLocation.speed,
-                heading: currentLocation.heading
-            });
-            console.log('Location updated:', response.data);
-        } catch (error) {
-            console.error('Failed to update location:', error);
-        }
-    }, [currentLocation]);
-
-    // Auto-send location updates when tracking active job
-    useEffect(() => {
-        if (isTracking && selectedJob && currentLocation) {
-            sendLocationUpdate(selectedJob.id);
-            
-            updateIntervalRef.current = setInterval(() => {
-                sendLocationUpdate(selectedJob.id);
-            }, 60000);
-
-            return () => {
-                if (updateIntervalRef.current) {
-                    clearInterval(updateIntervalRef.current);
-                }
-            };
-        }
-    }, [isTracking, selectedJob, currentLocation, sendLocationUpdate]);
-
     // Update order status
     const updateOrderStatus = async (orderId, newStatus) => {
         try {
             await axios.put(`${API}/orders/${orderId}/status?new_status=${newStatus}`);
-            toast.success(`Order marked as ${newStatus}`);
             fetchJobs();
-            
+
             if (newStatus === 'delivered') {
-                stopTracking();
                 setSelectedJob(null);
+                await fetchAvailability();
+                toast.success("Delivered! Tap 'Ready for New Trip' when you're set for the next job.");
+            } else {
+                toast.success(`Order marked as ${newStatus}`);
             }
         } catch (error) {
             toast.error(error.response?.data?.detail || 'Failed to update status');
         }
     };
-
-    // Cleanup on unmount
-    useEffect(() => {
-        return () => {
-            if (watchIdRef.current) {
-                navigator.geolocation.clearWatch(watchIdRef.current);
-            }
-            if (updateIntervalRef.current) {
-                clearInterval(updateIntervalRef.current);
-            }
-        };
-    }, []);
 
     if (loading) {
         return (
@@ -325,42 +355,15 @@ export default function DriverAppPage() {
                 </Card>
             </div>
 
-            {/* Location Tracking Toggle */}
+            {/* Availability: Go Available / Ready for New Trip / Go Offline */}
             <div className="px-4 mb-4">
-                <Card className="rounded-sm">
-                    <CardContent className="p-4">
-                        <div className="flex items-center justify-between">
-                            <div className="flex items-center gap-3">
-                                <div className={`w-10 h-10 rounded-full flex items-center justify-center ${isTracking ? 'bg-green-100' : 'bg-slate-100'}`}>
-                                    <Navigation className={`w-5 h-5 ${isTracking ? 'text-green-600 animate-pulse' : 'text-slate-500'}`} />
-                                </div>
-                                <div>
-                                    <div className="font-medium">Location Sharing</div>
-                                    <div className="text-sm text-muted-foreground">
-                                        {isTracking ? 'Active - Sharing location' : 'Inactive'}
-                                    </div>
-                                </div>
-                            </div>
-                            <Switch 
-                                checked={isTracking}
-                                onCheckedChange={(checked) => checked ? startTracking() : stopTracking()}
-                                data-testid="tracking-toggle"
-                            />
-                        </div>
-                        {locationError && (
-                            <div className="mt-3 text-sm text-red-600 flex items-center gap-2">
-                                <AlertCircle className="w-4 h-4" />
-                                {locationError}
-                            </div>
-                        )}
-                        {currentLocation && isTracking && (
-                            <div className="mt-3 text-xs text-muted-foreground bg-secondary p-2 rounded">
-                                {currentLocation.lat.toFixed(4)}, {currentLocation.lng.toFixed(4)}
-                                {currentLocation.speed && ` • ${currentLocation.speed.toFixed(0)} km/h`}
-                            </div>
-                        )}
-                    </CardContent>
-                </Card>
+                <AvailabilityCard
+                    availability={availability}
+                    action={availabilityAction}
+                    location={currentLocation}
+                    locationError={locationError}
+                    onChange={changeAvailability}
+                />
             </div>
 
             {/* Tabs for Pending / Active Jobs */}
@@ -388,7 +391,9 @@ export default function DriverAppPage() {
                                     <Bell className="w-12 h-12 mx-auto text-muted-foreground mb-4" />
                                     <h3 className="font-medium mb-2">No Pending Jobs</h3>
                                     <p className="text-sm text-muted-foreground">
-                                        New job offers will appear here for you to accept or reject.
+                                        {driverStatus === 'online'
+                                            ? `You're available${availability?.city ? ` in ${availability.city}` : ''}. New offers will appear here automatically.`
+                                            : 'Go available to start receiving job offers in your city.'}
                                     </p>
                                 </CardContent>
                             </Card>
@@ -418,6 +423,9 @@ export default function DriverAppPage() {
                                         {/* Items */}
                                         <div className="text-sm text-muted-foreground mb-3">
                                             {job.items.length} item(s) • {job.order_type}
+                                            {job.distance_km != null && (
+                                                <span className="ml-1">• {job.distance_km} km to pickup • ~{job.eta_minutes} min</span>
+                                            )}
                                         </div>
 
                                         {/* Earnings */}

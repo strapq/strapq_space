@@ -131,27 +131,43 @@ export default function DashboardPage() {
                 </div>
 
                 {/* Smart Prompts */}
-                {prompts.length > 0 && (
-                    <div className="space-y-3">
-                        {prompts.slice(0, 2).map((prompt) => (
-                            <div 
-                                key={prompt.id}
-                                className={`smart-prompt ${isMerchant ? 'merchant' : 'provider'} bg-card border rounded-sm p-4 flex items-center gap-4`}
-                                data-testid="smart-prompt"
-                            >
-                                <div className={`w-10 h-10 rounded-sm flex items-center justify-center ${isMerchant ? 'bg-blue-100' : 'bg-emerald-100'}`}>
-                                    <Zap className={`w-5 h-5 ${isMerchant ? 'text-blue-600' : 'text-emerald-600'}`} />
-                                </div>
-                                <div className="flex-1">
-                                    <p className="font-medium">{prompt.message}</p>
-                                </div>
+                <div className="space-y-3">
+                    {prompts.length > 0 ? prompts.slice(0, 2).map((prompt) => (
+                        <Link 
+                            key={prompt.id}
+                            to={prompt.action || '/dashboard'}
+                            className={`smart-prompt ${isMerchant ? 'merchant' : 'provider'} bg-card border rounded-sm p-4 flex items-center gap-4 no-underline text-foreground hover:border-primary/40 transition-colors`}
+                            data-testid="smart-prompt"
+                        >
+                            <div className={`w-10 h-10 rounded-sm flex items-center justify-center ${isMerchant ? 'bg-blue-100' : 'bg-emerald-100'}`}>
+                                <Zap className={`w-5 h-5 ${isMerchant ? 'text-blue-600' : 'text-emerald-600'}`} />
+                            </div>
+                            <div className="flex-1">
+                                <p className="font-medium">{prompt.text}</p>
+                            </div>
+                            <ArrowRight className="w-4 h-4 text-muted-foreground" />
+                        </Link>
+                    )) : (
+                        <div className={`bg-card border rounded-sm p-4 flex items-center gap-4`}>
+                            <div className={`w-10 h-10 rounded-sm flex items-center justify-center ${isMerchant ? 'bg-blue-100' : 'bg-emerald-100'}`}>
+                                <Zap className={`w-5 h-5 ${isMerchant ? 'text-blue-600' : 'text-emerald-600'}`} />
+                            </div>
+                            <div className="flex-1">
+                                <p className="font-medium">
+                                    {isMerchant 
+                                        ? 'Ready to move goods? Create your first delivery order to get matched with providers.'
+                                        : 'List your assets to start receiving delivery requests from merchants.'
+                                    }
+                                </p>
+                            </div>
+                            <Link to={isMerchant ? '/orders/new' : '/assets'}>
                                 <Button variant="ghost" size="sm" className="rounded-sm">
                                     <ArrowRight className="w-4 h-4" />
                                 </Button>
-                            </div>
-                        ))}
-                    </div>
-                )}
+                            </Link>
+                        </div>
+                    )}
+                </div>
 
                 {/* Dashboard Tabs */}
                 <Tabs value={activeTab} onValueChange={setActiveTab}>
@@ -268,16 +284,16 @@ export default function DashboardPage() {
                                         <CardHeader>
                                             <CardTitle className="flex items-center gap-2">
                                                 <Truck className="w-5 h-5" />
-                                                Find Transport
+                                                Make Delivery
                                             </CardTitle>
                                         </CardHeader>
                                         <CardContent>
                                             <p className="text-muted-foreground mb-4">
-                                                Search for available trucks, bikes, and drones near your location.
+                                                Create a new delivery order and get matched with available logistics partners.
                                             </p>
                                             <Link to="/orders/new">
                                                 <Button variant="outline" className="rounded-sm" data-testid="find-transport-btn">
-                                                    Search Now <ArrowRight className="w-4 h-4 ml-2" />
+                                                    New Delivery <ArrowRight className="w-4 h-4 ml-2" />
                                                 </Button>
                                             </Link>
                                         </CardContent>

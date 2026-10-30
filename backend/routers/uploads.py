@@ -1,0 +1,171 @@
+# /app/backend/routers/uploads.py
+# File upload endpoints — Cloudflare R2 (local-disk fallback in development).
+#
+# Response contract (all upload endpoints):
+#   url          → the value to PERSIST (public URL, or "private:<key>" for private docs)
+#   preview_url  → a URL the browser can display right now (short-lived signed URL for private docs)
+#   key, access, bytes, content_type
+#   public_id    → alias of `url`, kept for backward compatibility with older clients
+#
+# Access control:
+#   PUBLIC categories  (anyone can view URL): photos, logos, vehicles, assets, videos
+#   PRIVATE categories (signed URL, owner/admin only): nin, licences, cac, selfies, certifications,
+#                       documents, vehicle_papers, proof_of_address, insurance, operating_licence
+
+from typing import Optional
+import logging
+
+from fastapi import APIRouter, HTTPException, Depends, UploadFile, File, Form, Query
+from pydantic import BaseModel
+
+from dependencies import get_current_user
+from models import User
+from services import storage_service as storage
+
+logger = logging.getLogger("strapq")
+
+router = APIRouter(tags=["Uploads"])
+
+# ── Size limits ──
+MAX_IMAGE_SIZE = 5 * 1024 * 1024       # 5 MB
+MAX_DOCUMENT_SIZE = 10 * 1024 * 1024    # 10 MB
+MAX_VIDEO_SIZE = 50 * 1024 * 1024       # 50 MB
+
+ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp", "image/gif"}
+ALLOWED_DOCUMENT_TYPES = {"application/pdf", "image/jpeg", "image/png", "image/webp"}
+ALLOWED_VIDEO_TYPES = {"video/mp4", "video/webm", "video/quicktime"}
+
+VALID_IMAGE_CATEGORIES = {"photos", "logos", "vehicles", "selfies", "assets", "nin", "licences",
+                          "vehicle_papers", "proof_of_address", "cac", "insurance", "operating_licence"}
+VALID_DOCUMENT_CATEGORIES = {"documents", "nin", "licences", "cac", "certifications",
+                             "vehicle_papers", "proof_of_address", "insurance", "operating_licence"}
+VALID_VIDEO_CATEGORIES = {"videos", "assets"}
+
+KIND_RULES = {
+    "image": (ALLOWED_IMAGE_TYPES, VALID_IMAGE_CATEGORIES, MAX_IMAGE_SIZE),
+    "document": (ALLOWED_DOCUMENT_TYPES, VALID_DOCUMENT_CATEGORIES, MAX_DOCUMENT_SIZE),
+    "video": (ALLOWED_VIDEO_TYPES, VALID_VIDEO_CATEGORIES, MAX_VIDEO_SIZE),
+}
+
+
+def _validate(kind: str, content_type: str, category: str, size: Optional[int] = None):
+    types, categories, max_size = KIND_RULES[kind]
+    if content_type not in types:
+        raise HTTPException(400, f"Invalid file type: {content_type}. Allowed: {', '.join(sorted(types))}")
+    if category not in categories:
+        raise HTTPException(400, f"Invalid category. Must be one of: {', '.join(sorted(categories))}")
+    if size is not None and size > max_size:
+        raise HTTPException(400, f"File too large. Maximum size: {max_size // (1024 * 1024)} MB")
+
+
+def _response(result: dict) -> dict:
+    return {
+        "status": "success",
+        "url": result["ref"],
+        "public_id": result["ref"],
+        "preview_url": result["url"],
+        "key": result["key"],
+        "access": result["access"],
+        "bytes": result["bytes"],
+        "content_type": result["content_type"],
+    }
+
+
+async def _handle_upload(kind: str, file: UploadFile, category: str, user: User) -> dict:
+    content_type = file.content_type or "application/octet-stream"
+    _validate(kind, content_type, category)
+    contents = await file.read()
+    _validate(kind, content_type, category, len(contents))
+    try:
+        result = await storage.upload_bytes(
+            contents, user_id=user.id, category=category,
+            filename=file.filename or kind, content_type=content_type,
+        )
+        return _response(result)
+    except Exception as e:
+        logger.error("%s upload failed for user %s: %s", kind, user.id, e)
+        raise HTTPException(status_code=500, detail="Upload failed. Please try again.")
+
+
+@router.post("/api/uploads/image")
+async def upload_image_endpoint(
+    file: UploadFile = File(...),
+    category: str = Form(default="photos"),
+    user: User = Depends(get_current_user),
+):
+    """Upload an image (JPEG, PNG, WebP, GIF). Max 5 MB."""
+    return await _handle_upload("image", file, category, user)
+
+
+@router.post("/api/uploads/document")
+async def upload_document_endpoint(
+    file: UploadFile = File(...),
+    category: str = Form(default="documents"),
+    user: User = Depends(get_current_user),
+):
+    """Upload a document (PDF, JPEG, PNG, WebP). Max 10 MB. NIN, licences, CAC, vehicle papers, etc."""
+    return await _handle_upload("document", file, category, user)
+
+
+@router.post("/api/uploads/video")
+async def upload_video_endpoint(
+    file: UploadFile = File(...),
+    category: str = Form(default="videos"),
+    user: User = Depends(get_current_user),
+):
+    """Upload a video (MP4, WebM, MOV). Max 50 MB. Public (asset walkthroughs)."""
+    return await _handle_upload("video", file, category, user)
+
+
+class PresignRequest(BaseModel):
+    category: str = "photos"
+    filename: str = "file"
+    content_type: str
+    size: Optional[int] = None
+
+
+@router.post("/api/uploads/presigned")
+async def get_presigned_upload(body: PresignRequest, user: User = Depends(get_current_user)):
+    """
+    Direct browser → storage upload (best for large files).
+
+    1. Call this with the file's name, content type and size.
+    2. `PUT` the raw file bytes to `upload_url` with the returned `headers`.
+    3. Persist the returned `url` (e.g. send it with your profile/verification update).
+    """
+    kind = ("video" if body.content_type in ALLOWED_VIDEO_TYPES
+            else "image" if body.category in VALID_IMAGE_CATEGORIES and body.content_type in ALLOWED_IMAGE_TYPES
+            else "document")
+    _validate(kind, body.content_type, body.category, body.size)
+    params = storage.presign_upload(user.id, body.category, body.filename, body.content_type)
+    return {"status": "success", **params, "url": params["ref"], "public_id": params["ref"]}
+
+
+# ==================== SIGNED URL ACCESS (FOR PRIVATE FILES) ====================
+
+@router.post("/api/uploads/signed-url")
+async def get_signed_access_url(
+    public_id: str = Query(..., description="The stored file reference (the `url` returned at upload)"),
+    download: bool = Query(default=False),
+    user: User = Depends(get_current_user),
+):
+    """Get a short-lived URL to view a private file. Owners and admins only."""
+    if not storage.can_access(public_id, user):
+        raise HTTPException(status_code=403, detail="You can only access your own private files")
+    url = storage.resolve_url(public_id, download=download)
+    if not url:
+        raise HTTPException(status_code=500, detail="Failed to generate access URL")
+    return {"status": "success", "signed_url": url, "expires_in_seconds": storage.PRIVATE_URL_TTL_SECONDS}
+
+
+@router.delete("/api/uploads")
+async def delete_upload(
+    public_id: str = Query(..., description="The stored file reference"),
+    user: User = Depends(get_current_user),
+):
+    """Delete one of your uploaded files."""
+    if storage.owner_id_from_ref(public_id) != user.id:
+        raise HTTPException(status_code=403, detail="You can only delete your own uploads")
+    if not await storage.delete_ref(public_id):
+        raise HTTPException(status_code=500, detail="Delete failed")
+    return {"status": "success", "result": "ok"}

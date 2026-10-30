@@ -65,6 +65,7 @@ export default function MapPage() {
 
     useEffect(() => {
         fetchAssets();
+        // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [filters.type, filters.status, filters.trustedOnly]);
 
     const fetchAssets = async () => {

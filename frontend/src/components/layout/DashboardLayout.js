@@ -3,6 +3,7 @@ import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '@/contexts/AuthContext';
 import { usePushNotifications } from '@/hooks/usePushNotifications';
 import { Button } from '@/components/ui/button';
+import { Badge } from '@/components/ui/badge';
 import { 
     Package, 
     LayoutDashboard, 
@@ -22,7 +23,15 @@ import {
     BellOff,
     BellRing,
     Building2,
-    TrendingDown
+    TrendingDown,
+    Wallet,
+    ShieldCheck,
+    ShoppingBag,
+    User,
+    Calendar,
+    Bike,
+    DollarSign,
+    AlertCircle
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { toast } from 'sonner';
@@ -32,18 +41,45 @@ const merchantNavItems = [
     { path: '/map', label: 'Asset Map', icon: Map },
     { path: '/orders', label: 'Orders', icon: ShoppingCart },
     { path: '/orders/new', label: 'New Order', icon: Package },
+    { path: '/schedules', label: 'Schedules', icon: Calendar },
+    { path: '/wallet', label: 'Wallet', icon: Wallet },
     { path: '/price-alerts', label: 'Price Alerts', icon: TrendingDown },
-    { path: '/carrier-roster', label: 'Carrier Roster', icon: Truck },
+    { path: '/carrier-roster', label: 'Logistics Partners', icon: Truck },
+    { path: '/ecommerce', label: 'E-Commerce', icon: ShoppingBag },
+    { path: '/verification', label: 'Verification', icon: ShieldCheck },
     { path: '/api-keys', label: 'API Keys', icon: Key },
+    { path: '/profile', label: 'Profile', icon: User },
 ];
 
 const providerNavItems = [
     { path: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { path: '/driver', label: 'Driver App', icon: Truck },
     { path: '/map', label: 'Asset Map', icon: Map },
-    { path: '/assets', label: 'My Assets', icon: Truck },
+    { path: '/assets', label: 'My Assets', icon: Warehouse },
+    { path: '/fleet', label: 'Fleet', icon: Truck },
     { path: '/orders', label: 'Jobs', icon: ShoppingCart },
+    { path: '/schedules/manage', label: 'My Schedules', icon: Calendar },
+    { path: '/wallet', label: 'Wallet', icon: Wallet },
+    { path: '/verification', label: 'Verification', icon: ShieldCheck },
     { path: '/partner-onboarding', label: 'Become Partner', icon: Building2 },
+    { path: '/profile', label: 'Profile', icon: User },
+];
+
+const driverNavItems = [
+    { path: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
+    { path: '/driver', label: 'Available Jobs', icon: Truck },
+    { path: '/orders', label: 'My Jobs', icon: ShoppingCart },
+    { path: '/wallet', label: 'Earnings', icon: Wallet },
+    { path: '/driver/onboarding', label: 'My Vehicle', icon: Bike },
+    { path: '/verification', label: 'Verification', icon: ShieldCheck },
+    { path: '/profile', label: 'Profile', icon: User },
+];
+
+const basicNavItems = [
+    { path: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
+    { path: '/orders', label: 'My Packages', icon: Package },
+    { path: '/schedules', label: 'Schedules', icon: Calendar },
+    { path: '/profile', label: 'Profile', icon: User },
 ];
 
 export const DashboardLayout = ({ children }) => {
@@ -63,7 +99,17 @@ export const DashboardLayout = ({ children }) => {
         unsubscribe: unsubscribePush 
     } = usePushNotifications();
 
-    const navItems = isMerchant ? merchantNavItems : providerNavItems;
+    const activeRole = user?.active_role || 'merchant';
+    const navItemsMap = {
+        merchant: merchantNavItems,
+        provider: providerNavItems,
+        driver: driverNavItems,
+        basic: basicNavItems,
+    };
+    const navItems = navItemsMap[activeRole] || merchantNavItems;
+
+    const isDriver = activeRole === 'driver';
+    const showDriverOnboarding = isDriver && !user?.driver_onboarding_complete;
 
     // Show notification prompt on first load if not subscribed
     useEffect(() => {
@@ -289,6 +335,18 @@ export const DashboardLayout = ({ children }) => {
                             </div>
                         </div>
                     ) : null}
+                    {user?.active_role === 'admin' && (
+                        <Link
+                            to="/admin"
+                            className={cn(
+                                "flex items-center gap-3 px-3 py-2 rounded-sm mb-1 text-primary font-medium hover:bg-primary/10 transition-colors",
+                                !sidebarOpen && "justify-center px-0"
+                            )}
+                        >
+                            <Settings className="w-5 h-5 flex-shrink-0" />
+                            {sidebarOpen && <span>Admin Panel</span>}
+                        </Link>
+                    )}
                     <Button 
                         variant="ghost" 
                         className={cn("w-full justify-start", !sidebarOpen && "justify-center px-0")}
@@ -310,6 +368,25 @@ export const DashboardLayout = ({ children }) => {
                 )}
             >
                 <div className="p-6 lg:p-8">
+                    {/* Driver Onboarding Banner */}
+                    {showDriverOnboarding && (
+                        <Link to="/driver/onboarding" className="block mb-6">
+                            <div className="bg-gradient-to-r from-violet-500 to-violet-700 text-white rounded-xl p-4 flex items-center justify-between hover:from-violet-600 hover:to-violet-800 transition-all shadow-lg shadow-violet-500/20">
+                                <div className="flex items-center gap-3">
+                                    <div className="w-10 h-10 bg-white/20 rounded-lg flex items-center justify-center">
+                                        <AlertCircle className="w-5 h-5" />
+                                    </div>
+                                    <div>
+                                        <p className="font-semibold">Complete your vehicle profile</p>
+                                        <p className="text-sm opacity-80">Add your vehicle details to start accepting delivery jobs</p>
+                                    </div>
+                                </div>
+                                <Badge variant="secondary" className="bg-white/20 text-white border-0 hover:bg-white/30">
+                                    Complete Now →
+                                </Badge>
+                            </div>
+                        </Link>
+                    )}
                     {children}
                 </div>
             </main>

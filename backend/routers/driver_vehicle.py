@@ -1,0 +1,184 @@
+# /app/backend/routers/driver_vehicle.py
+# Auto-extracted from server.py — Driver Vehicle endpoints
+
+from fastapi import APIRouter, HTTPException, Depends, Query, Header, Request
+from typing import List, Optional, Dict, Any
+from datetime import datetime, timezone, timedelta
+from sqlalchemy import select, update, delete, and_, or_, func
+from sqlalchemy.ext.asyncio import AsyncSession
+import logging
+
+from database import get_db
+from models import (
+    User, Asset, Order, APIKey, Payment, PushSubscription, MobileDevice,
+    OrderLocation, LogisticsPartner, PartnerConnection, WalletTransaction,
+    StorageBooking, AssetType, AssetStatus, OrderStatus, OrderType,
+    TrustTier, PricingModel, RoutingPriority, DeliveryCostBearer,
+    PriceAlert, EcommerceIntegration, EcommerceVendor, EcommerceOrder,
+    ChatMessage, DeliveryConfirmToken, AssetDocument, IoTSensorReading,
+    AssetStaff, PriceNegotiation,
+    DeliverySchedule, ScheduleBooking
+)
+from dependencies import (
+    get_current_user, verify_api_key, build_user_response,
+    create_access_token, hash_password, verify_password,
+    generate_tracking_code, generate_api_key_value, generate_slug,
+    calculate_distance, calculate_storage_slots,
+    get_slot_reference, notify_user,
+    SLOT_MATRIX, VISUAL_PROXY_OPTIONS
+)
+from schemas import *
+from config import (
+    SECRET_KEY, ALGORITHM, ACCESS_TOKEN_EXPIRE_HOURS,
+    PAYSTACK_SECRET_KEY, PAYSTACK_PUBLIC_KEY,
+    VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, VAPID_SUBJECT,
+    logger
+)
+from services.trust_tier import (
+    evaluate_trust_tier, get_user_stats, compute_tier_for_role,
+    TIER_ORDER, TIER_LABELS, TIER_COLOURS
+)
+from services.commission import (
+    create_dva_for_user, check_wallet_for_job, deduct_commission
+)
+
+
+from services.vehicle_class import VEHICLE_TYPES as ALL_VEHICLE_TYPES, normalize_vehicle_spec, size_label
+
+
+router = APIRouter(tags=['Driver Vehicle'])
+
+# Drivers drive road vehicles — drones are fleet-only
+DRIVER_VEHICLE_TYPES = [t for t in ALL_VEHICLE_TYPES if t != "drone"]
+
+
+def _validated_spec(body: DriverVehicleRequest) -> dict:
+    vtype = body.vehicle_type.lower().strip()
+    if vtype not in DRIVER_VEHICLE_TYPES:
+        raise HTTPException(status_code=400, detail=f"Invalid vehicle type. Must be one of: {DRIVER_VEHICLE_TYPES}")
+    try:
+        return normalize_vehicle_spec(vtype, body.vehicle_size_class, body.vehicle_wheels, body.vehicle_seats)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+def _vehicle_view(u: User) -> dict:
+    return {
+        "vehicle_type": u.vehicle_type,
+        "vehicle_size_class": u.vehicle_size_class,
+        "vehicle_size_label": size_label(u.vehicle_size_class),
+        "vehicle_wheels": u.vehicle_wheels,
+        "vehicle_seats": u.vehicle_seats,
+        "vehicle_plate": u.vehicle_plate,
+        "vehicle_make": u.vehicle_make,
+        "vehicle_model_name": u.vehicle_model_name,
+        "vehicle_year": u.vehicle_year,
+        "vehicle_color": u.vehicle_color,
+        "vehicle_photo_url": u.vehicle_photo_url,
+    }
+
+# ==================== DRIVER VEHICLE ONBOARDING (inDrive-style) ====================
+
+
+@router.get("/api/driver/vehicle")
+async def get_driver_vehicle(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Get the current driver's vehicle info."""
+    if user.active_role not in ("driver",):
+        raise HTTPException(status_code=403, detail="Only drivers can access vehicle info")
+    
+    return {
+        **_vehicle_view(user),
+        "driver_licence_url": user.driver_licence_url,
+        "driver_onboarding_complete": user.driver_onboarding_complete,
+    }
+
+
+@router.post("/api/driver/vehicle")
+async def submit_driver_vehicle(
+    body: DriverVehicleRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Submit vehicle details (post-registration onboarding). Marks driver onboarding as complete."""
+    if user.active_role not in ("driver",):
+        raise HTTPException(status_code=403, detail="Only drivers can submit vehicle info")
+    
+    spec = _validated_spec(body)
+    
+    await db.execute(
+        update(User).where(User.id == user.id).values(
+            vehicle_type=body.vehicle_type.lower(),
+            vehicle_size_class=spec["size_class"],
+            vehicle_wheels=spec["wheels"],
+            vehicle_seats=spec["seats"],
+            vehicle_plate=body.vehicle_plate.upper().strip(),
+            vehicle_make=(body.vehicle_make or "").strip(),
+            vehicle_model_name=(body.vehicle_model_name or "").strip(),
+            vehicle_year=body.vehicle_year,
+            vehicle_color=body.vehicle_color,
+            vehicle_photo_url=body.vehicle_photo_url,
+            driver_licence_url=body.driver_licence_url,
+            driver_onboarding_complete=True,
+        )
+    )
+    await db.commit()
+    
+    # Refresh user
+    result = await db.execute(select(User).where(User.id == user.id))
+    updated_user = result.scalar_one()
+    
+    return {
+        "message": "Vehicle details submitted successfully",
+        "driver_onboarding_complete": True,
+        "vehicle": _vehicle_view(updated_user),
+    }
+
+
+@router.put("/api/driver/vehicle")
+async def update_driver_vehicle(
+    body: DriverVehicleRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Update vehicle details for an already-onboarded driver."""
+    if user.active_role not in ("driver",):
+        raise HTTPException(status_code=403, detail="Only drivers can update vehicle info")
+    
+    spec = _validated_spec(body)
+    
+    await db.execute(
+        update(User).where(User.id == user.id).values(
+            vehicle_type=body.vehicle_type.lower(),
+            vehicle_size_class=spec["size_class"],
+            vehicle_wheels=spec["wheels"],
+            vehicle_seats=spec["seats"],
+            vehicle_plate=body.vehicle_plate.upper().strip(),
+            vehicle_make=(body.vehicle_make or "").strip(),
+            vehicle_model_name=(body.vehicle_model_name or "").strip(),
+            vehicle_year=body.vehicle_year,
+            vehicle_color=body.vehicle_color,
+            vehicle_photo_url=body.vehicle_photo_url,
+            driver_licence_url=body.driver_licence_url,
+        )
+    )
+    await db.commit()
+    
+    return {"message": "Vehicle details updated", "vehicle": {
+        "vehicle_type": body.vehicle_type.lower(),
+        "vehicle_size_class": spec["size_class"],
+        "vehicle_size_label": size_label(spec["size_class"]),
+        "vehicle_wheels": spec["wheels"],
+        "vehicle_seats": spec["seats"],
+    }}
+
+
+@router.get("/api/vehicle-classes")
+async def get_vehicle_classes():
+    """strapQ vehicle size scale (micro → xx_large), wheel options and per-type defaults."""
+    from services.vehicle_class import catalog
+    return catalog()
+
+

@@ -27,8 +27,69 @@ import {
     Sparkles
 } from 'lucide-react';
 import { toast } from 'sonner';
+import { DriverRecommendationList, DriverOffersPanel } from '@/components/orders/DriverRecommendations';
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
+
+// ── Unit Groups for Item Quantity ─────────────────────────────────────────
+const UNIT_GROUPS = [
+    { group: 'Weight',    units: ['kg', 'metric tonne (MT)', 'g', 'lb'] },
+    { group: 'Volume',    units: ['litre', 'gallon', 'cubic metre (m³)', 'fluid ounce (fl oz)', 'millilitre (ml)'] },
+    { group: 'Pack / Count', units: ['bag', 'basket', 'crate', 'carton', 'pack', 'bundle', 'tuber', 'piece', 'can', 'pouch', 'unit', 'roll', 'bale'] },
+    { group: 'Food Service', units: ['portion', 'plate', 'bowl', 'serving', 'loaf', 'slice'] },
+];
+const ALL_PRESET_UNITS = UNIT_GROUPS.flatMap(g => g.units);
+
+function UnitComboSelect({ value, onChange }) {
+    const [open, setOpen] = useState(false);
+    const [search, setSearch] = useState('');
+    const isCustom = value && !ALL_PRESET_UNITS.includes(value);
+    const filtered = search
+        ? UNIT_GROUPS.map(g => ({ ...g, units: g.units.filter(u => u.toLowerCase().includes(search.toLowerCase())) })).filter(g => g.units.length > 0)
+        : UNIT_GROUPS;
+
+    return (
+        <div className="relative">
+            <button type="button" onClick={() => setOpen(o => !o)}
+                className="flex items-center justify-between w-full h-10 rounded-sm border border-input bg-background px-3 text-sm hover:border-primary/50 focus:outline-none focus:ring-2 focus:ring-ring">
+                <span className={value ? '' : 'text-muted-foreground'}>{value || 'Unit'}</span>
+                <svg className="w-3 h-3 text-muted-foreground" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7"/></svg>
+            </button>
+            {open && (
+                <div className="absolute z-50 top-full left-0 right-0 mt-1 bg-card border rounded-sm shadow-xl max-h-72 overflow-y-auto">
+                    <div className="p-2 sticky top-0 bg-card border-b">
+                        <input autoFocus className="w-full text-sm border border-input rounded-sm px-2 py-1.5 focus:outline-none"
+                            placeholder="Search or type custom unit…" value={search}
+                            onChange={e => setSearch(e.target.value)}
+                            onKeyDown={e => {
+                                if (e.key === 'Enter' && search.trim()) {
+                                    onChange(search.trim()); setSearch(''); setOpen(false);
+                                }
+                            }} />
+                    </div>
+                    {search && !ALL_PRESET_UNITS.some(u => u.toLowerCase() === search.toLowerCase()) && (
+                        <button type="button" className="w-full text-left px-3 py-2 text-sm hover:bg-accent border-b"
+                            onClick={() => { onChange(search.trim()); setSearch(''); setOpen(false); }}>
+                            + Use "{search}" as custom unit
+                        </button>
+                    )}
+                    {filtered.map(({ group, units }) => (
+                        <div key={group}>
+                            <div className="px-3 py-1 text-xs font-semibold text-muted-foreground uppercase tracking-wide bg-muted/40">{group}</div>
+                            {units.map(u => (
+                                <button key={u} type="button"
+                                    className={`w-full text-left px-3 py-2 text-sm hover:bg-accent ${value === u ? 'bg-primary/5 text-primary font-medium' : ''}`}
+                                    onClick={() => { onChange(u); setSearch(''); setOpen(false); }}>
+                                    {u}
+                                </button>
+                            ))}
+                        </div>
+                    ))}
+                </div>
+            )}
+        </div>
+    );
+}
 
 const formatNaira = (amount) => {
     return new Intl.NumberFormat('en-NG', {
@@ -48,6 +109,12 @@ export default function NewOrderPage() {
     const [matches, setMatches] = useState([]);
     const [selectedMatch, setSelectedMatch] = useState(null);
     const [createdOrder, setCreatedOrder] = useState(null);
+    // Delivery: top-3 driver recommendations in the pickup city
+    const [matchMeta, setMatchMeta] = useState(null);          // { type, city, target }
+    const [excludedDrivers, setExcludedDrivers] = useState([]); // removed by the merchant
+    const [removingDriverId, setRemovingDriverId] = useState(null);
+    const [dispatching, setDispatching] = useState(false);
+    const isDeliveryFlow = matchMeta?.type === 'driver_scored';
 
     const [formData, setFormData] = useState({
         order_type: 'delivery',
@@ -58,7 +125,9 @@ export default function NewOrderPage() {
         slots_needed: 1,
         storage_category: '',  // agricultural / non_agricultural
         perishable_type: '',   // perishable / non_perishable
-        notes: ''
+        notes: '',
+        payment_method: 'transfer',  // cash | transfer | online
+        payment_bearer: 'sender',    // sender | recipient
     });
     
     const [slotReference, setSlotReference] = useState(null);
@@ -182,6 +251,7 @@ export default function NewOrderPage() {
             }, 500);
             return () => clearTimeout(timer);
         }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [formData.slots_needed, formData.pickup_location.city]);
 
     // Select a recommended asset
@@ -234,6 +304,20 @@ export default function NewOrderPage() {
         return '';
     };
 
+    const requestMatches = async (excluded) => {
+        const response = await axios.post(`${API}/orders/match`, {
+            ...formData,
+            exclude_driver_ids: excluded,
+        });
+        setMatches(response.data.matches || []);
+        setMatchMeta({
+            type: response.data.match_type,
+            city: response.data.city || formData.pickup_location.city,
+            target: response.data.target || 3,
+        });
+        return response.data;
+    };
+
     const findMatches = async () => {
         if (!formData.pickup_location.city) {
             toast.error('Please enter pickup city');
@@ -245,17 +329,71 @@ export default function NewOrderPage() {
         }
 
         setMatchLoading(true);
+        setExcludedDrivers([]);
+        setSelectedMatch(null);
         try {
-            const response = await axios.post(`${API}/match`, formData);
-            setMatches(response.data.matches || []);
+            const data = await requestMatches([]);
             setStep(2);
-            if (response.data.matches?.length === 0) {
-                toast.info('No matches found. Try adjusting your requirements.');
+            if (data.matches?.length === 0) {
+                toast.info(data.match_type === 'driver_scored'
+                    ? `No available drivers in ${data.city || formData.pickup_location.city} right now.`
+                    : 'No matches found. Try adjusting your requirements.');
             }
         } catch (error) {
-            toast.error('Failed to find matches');
+            toast.error(error.response?.data?.detail || 'Failed to find matches');
         } finally {
             setMatchLoading(false);
+        }
+    };
+
+    // Merchant rejects a recommended driver -> next best in the city takes the slot
+    const removeRecommendedDriver = async (rec) => {
+        const next = [...excludedDrivers, rec.driverId];
+        setRemovingDriverId(rec.driverId);
+        try {
+            setExcludedDrivers(next);
+            const data = await requestMatches(next);
+            const before = matches.length - 1;
+            if ((data.matches?.length || 0) > before) {
+                toast.success(`${rec.name} removed. Next best driver added.`);
+            } else {
+                toast.info(`${rec.name} removed. No other drivers available in ${data.city || 'this city'} right now.`);
+            }
+        } catch (error) {
+            toast.error('Could not refresh recommendations');
+        } finally {
+            setRemovingDriverId(null);
+        }
+    };
+
+    const refreshRecommendations = async () => {
+        setMatchLoading(true);
+        try {
+            await requestMatches(excludedDrivers);
+        } catch (error) {
+            toast.error('Could not refresh recommendations');
+        } finally {
+            setMatchLoading(false);
+        }
+    };
+
+    // Create the delivery order and offer it to the top 3 drivers at once
+    const dispatchDeliveryOrder = async () => {
+        setDispatching(true);
+        try {
+            const response = await axios.post(`${API}/orders/auto-dispatch`, {
+                ...formData,
+                exclude_driver_ids: excludedDrivers,
+            });
+            setCreatedOrder(response.data);
+            setStep(4);
+            response.data.dispatched_to > 0
+                ? toast.success(response.data.message)
+                : toast.info(response.data.message);
+        } catch (error) {
+            toast.error(error.response?.data?.detail || 'Failed to create order');
+        } finally {
+            setDispatching(false);
         }
     };
 
@@ -316,26 +454,22 @@ export default function NewOrderPage() {
 
                 {/* Progress Steps */}
                 <div className="flex items-center gap-4">
-                    <div className={`flex items-center gap-2 ${step >= 1 ? 'text-foreground' : 'text-muted-foreground'}`}>
-                        <div className={`w-8 h-8 rounded-full flex items-center justify-center text-sm font-medium ${step >= 1 ? 'bg-primary text-primary-foreground' : 'bg-muted'}`}>
-                            1
+                    {[
+                        { n: 1, label: 'Details' },
+                        { n: 2, label: isDeliveryFlow ? 'Drivers' : 'Match' },
+                        { n: 3, label: 'Confirm' },
+                        ...(isDeliveryFlow ? [{ n: 4, label: 'Dispatch' }] : []),
+                    ].map((s, i) => (
+                        <div key={s.n} className="contents">
+                            {i > 0 && <div className="flex-1 h-px bg-border" />}
+                            <div className={`flex items-center gap-2 ${step >= s.n ? 'text-foreground' : 'text-muted-foreground'}`}>
+                                <div className={`w-8 h-8 rounded-full flex items-center justify-center text-sm font-medium transition-colors ${step >= s.n ? 'bg-primary text-primary-foreground' : 'bg-muted'}`}>
+                                    {step > s.n ? <CheckCircle2 className="w-4 h-4" /> : s.n}
+                                </div>
+                                <span className="hidden sm:inline">{s.label}</span>
+                            </div>
                         </div>
-                        <span className="hidden sm:inline">Details</span>
-                    </div>
-                    <div className="flex-1 h-px bg-border" />
-                    <div className={`flex items-center gap-2 ${step >= 2 ? 'text-foreground' : 'text-muted-foreground'}`}>
-                        <div className={`w-8 h-8 rounded-full flex items-center justify-center text-sm font-medium ${step >= 2 ? 'bg-primary text-primary-foreground' : 'bg-muted'}`}>
-                            2
-                        </div>
-                        <span className="hidden sm:inline">Match</span>
-                    </div>
-                    <div className="flex-1 h-px bg-border" />
-                    <div className={`flex items-center gap-2 ${step >= 3 ? 'text-foreground' : 'text-muted-foreground'}`}>
-                        <div className={`w-8 h-8 rounded-full flex items-center justify-center text-sm font-medium ${step >= 3 ? 'bg-primary text-primary-foreground' : 'bg-muted'}`}>
-                            3
-                        </div>
-                        <span className="hidden sm:inline">Confirm</span>
-                    </div>
+                    ))}
                 </div>
 
                 {/* Step 1: Order Details */}
@@ -420,19 +554,12 @@ export default function NewOrderPage() {
                                                 className="rounded-sm"
                                             />
                                         </div>
-                                        <div className="w-24 space-y-1">
+                                        <div className="w-40 space-y-1">
                                             <Label>Unit</Label>
-                                            <select
+                                            <UnitComboSelect
                                                 value={item.unit}
-                                                onChange={(e) => updateItem(index, 'unit', e.target.value)}
-                                                className="w-full h-10 rounded-sm border border-input bg-background px-3 text-sm"
-                                            >
-                                                <option value="kg">kg</option>
-                                                <option value="tonnes">tonnes</option>
-                                                <option value="crates">crates</option>
-                                                <option value="bags">bags</option>
-                                                <option value="units">units</option>
-                                            </select>
+                                                onChange={(v) => updateItem(index, 'unit', v)}
+                                            />
                                         </div>
                                         <div className="flex items-center gap-2 pb-0.5">
                                             <label className="flex items-center gap-1 text-xs cursor-pointer">
@@ -538,6 +665,19 @@ export default function NewOrderPage() {
                                                     className="rounded-sm"
                                                 />
                                             </div>
+                                        </div>
+                                        <div className="space-y-1">
+                                            <Label>Address</Label>
+                                            <Input
+                                                placeholder="Full address"
+                                                value={formData.delivery_location.address}
+                                                onChange={(e) => setFormData({
+                                                    ...formData,
+                                                    delivery_location: { ...formData.delivery_location, address: e.target.value }
+                                                })}
+                                                className="rounded-sm"
+                                                data-testid="delivery-address"
+                                            />
                                         </div>
                                     </div>
                                 )}
@@ -840,8 +980,76 @@ export default function NewOrderPage() {
                     </div>
                 )}
 
-                {/* Step 2: Matches */}
-                {step === 2 && (
+                {/* Step 2: Delivery — top 3 drivers in the pickup city */}
+                {step === 2 && isDeliveryFlow && (
+                    <div className="space-y-6">
+                        <div className="flex items-start justify-between gap-4">
+                            <div>
+                                <h2 className="font-heading font-bold text-xl">Top drivers in {matchMeta.city}</h2>
+                                <p className="text-sm text-muted-foreground mt-1">
+                                    Ranked by distance, rating, trust tier and reliability. All {matches.length || matchMeta.target} will be offered the job; the first to accept gets it.
+                                    Remove anyone you don't want and the next best driver takes their place.
+                                </p>
+                            </div>
+                            <Button variant="outline" onClick={() => setStep(1)} className="rounded-sm shrink-0">
+                                Back to Details
+                            </Button>
+                        </div>
+
+                        {matches.length === 0 ? (
+                            <Card className="rounded-sm">
+                                <CardContent className="py-12 text-center">
+                                    <Truck className="w-12 h-12 mx-auto text-muted-foreground mb-4" />
+                                    <h3 className="font-heading font-bold text-lg mb-2">No available drivers in {matchMeta.city}</h3>
+                                    <p className="text-muted-foreground mb-4 max-w-md mx-auto">
+                                        {excludedDrivers.length > 0
+                                            ? `You've removed ${excludedDrivers.length} driver(s). No one else is available in this city right now.`
+                                            : 'Drivers appear here when they go available in this city. Try again in a few minutes.'}
+                                    </p>
+                                    <div className="flex justify-center gap-3">
+                                        {excludedDrivers.length > 0 && (
+                                            <Button variant="ghost" className="rounded-sm" onClick={async () => {
+                                                setExcludedDrivers([]);
+                                                setMatchLoading(true);
+                                                try { await requestMatches([]); } finally { setMatchLoading(false); }
+                                            }}>
+                                                Reset removed drivers
+                                            </Button>
+                                        )}
+                                        <Button variant="outline" onClick={refreshRecommendations} className="rounded-sm" disabled={matchLoading}>
+                                            {matchLoading ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : null}
+                                            Search again
+                                        </Button>
+                                    </div>
+                                </CardContent>
+                            </Card>
+                        ) : (
+                            <DriverRecommendationList
+                                matches={matches}
+                                target={matchMeta.target}
+                                city={matchMeta.city}
+                                onRemove={removeRecommendedDriver}
+                                removingId={removingDriverId}
+                                onSearchAgain={refreshRecommendations}
+                                searching={matchLoading}
+                            />
+                        )}
+
+                        {matches.length > 0 && (
+                            <Button
+                                onClick={() => setStep(3)}
+                                className="w-full rounded-sm h-12"
+                                data-testid="continue-to-confirm-btn"
+                            >
+                                Continue with {matches.length} driver{matches.length > 1 ? 's' : ''}
+                                <ArrowRight className="w-5 h-5 ml-2" />
+                            </Button>
+                        )}
+                    </div>
+                )}
+
+                {/* Step 2: Matches (storage / bundled) */}
+                {step === 2 && !isDeliveryFlow && (
                     <div className="space-y-6">
                         <div className="flex items-center justify-between">
                             <h2 className="font-heading font-bold text-xl">Available Matches</h2>
@@ -961,6 +1169,74 @@ export default function NewOrderPage() {
                             </Button>
                         </div>
 
+                        {/* Payment Options */}
+                        <Card className="rounded-sm border-primary/20">
+                            <CardHeader className="pb-3">
+                                <CardTitle className="text-base flex items-center gap-2">
+                                    <CreditCard className="w-5 h-5 text-primary" />
+                                    Payment Options
+                                </CardTitle>
+                            </CardHeader>
+                            <CardContent className="space-y-5">
+                                {/* Payment Method */}
+                                <div className="space-y-3">
+                                    <Label className="text-sm font-medium">How will delivery be paid?</Label>
+                                    <RadioGroup
+                                        value={formData.payment_method}
+                                        onValueChange={(val) => setFormData({ ...formData, payment_method: val })}
+                                        className="grid grid-cols-3 gap-3"
+                                    >
+                                        {[
+                                            { value: 'transfer', label: 'Bank Transfer', desc: 'Via DVA' },
+                                            { value: 'cash', label: 'Cash', desc: 'Pay driver' },
+                                            { value: 'online', label: 'Online', desc: 'Paystack' },
+                                        ].map(opt => (
+                                            <label
+                                                key={opt.value}
+                                                className={`flex flex-col items-center gap-1 p-3 rounded-lg border-2 cursor-pointer transition-all text-center
+                                                    ${formData.payment_method === opt.value
+                                                        ? 'border-primary bg-primary/5'
+                                                        : 'border-border hover:border-primary/30'
+                                                    }`}
+                                            >
+                                                <RadioGroupItem value={opt.value} className="sr-only" />
+                                                <span className="font-medium text-sm">{opt.label}</span>
+                                                <span className="text-xs text-muted-foreground">{opt.desc}</span>
+                                            </label>
+                                        ))}
+                                    </RadioGroup>
+                                </div>
+
+                                {/* Payment Bearer */}
+                                <div className="space-y-3">
+                                    <Label className="text-sm font-medium">Who pays for delivery?</Label>
+                                    <RadioGroup
+                                        value={formData.payment_bearer}
+                                        onValueChange={(val) => setFormData({ ...formData, payment_bearer: val })}
+                                        className="grid grid-cols-2 gap-3"
+                                    >
+                                        {[
+                                            { value: 'sender', label: 'I will pay', desc: 'Sender pays delivery fee' },
+                                            { value: 'recipient', label: 'Recipient pays', desc: 'Pay on delivery' },
+                                        ].map(opt => (
+                                            <label
+                                                key={opt.value}
+                                                className={`flex flex-col items-center gap-1 p-3 rounded-lg border-2 cursor-pointer transition-all text-center
+                                                    ${formData.payment_bearer === opt.value
+                                                        ? 'border-primary bg-primary/5'
+                                                        : 'border-border hover:border-primary/30'
+                                                    }`}
+                                            >
+                                                <RadioGroupItem value={opt.value} className="sr-only" />
+                                                <span className="font-medium text-sm">{opt.label}</span>
+                                                <span className="text-xs text-muted-foreground">{opt.desc}</span>
+                                            </label>
+                                        ))}
+                                    </RadioGroup>
+                                </div>
+                            </CardContent>
+                        </Card>
+
                         <Card className="rounded-sm">
                             <CardHeader>
                                 <CardTitle>Order Summary</CardTitle>
@@ -986,6 +1262,15 @@ export default function NewOrderPage() {
                                         <span className="font-medium">{formData.delivery_location.city}</span>
                                     </div>
                                 )}
+                                {isDeliveryFlow && (
+                                    <div className="flex justify-between py-2 border-b">
+                                        <span className="text-muted-foreground">Drivers to notify</span>
+                                        <span className="font-medium text-right">
+                                            {matches.map(m => m.full_name?.split(' ')[0]).filter(Boolean).join(', ')}
+                                            <span className="block text-xs text-muted-foreground font-normal">Top {matches.length} in {matchMeta.city} · first to accept wins</span>
+                                        </span>
+                                    </div>
+                                )}
                                 {selectedMatch !== null && matches[selectedMatch] && (
                                     <div className="flex justify-between py-2 pt-4 border-t">
                                         <span className="font-medium">Estimated Total</span>
@@ -997,6 +1282,23 @@ export default function NewOrderPage() {
                             </CardContent>
                         </Card>
 
+                        {isDeliveryFlow ? (
+                            <Button
+                                onClick={dispatchDeliveryOrder}
+                                className="w-full rounded-sm h-12 bg-emerald-600 hover:bg-emerald-700"
+                                disabled={dispatching}
+                                data-testid="dispatch-order-btn"
+                            >
+                                {dispatching ? (
+                                    <Loader2 className="w-5 h-5 animate-spin" />
+                                ) : (
+                                    <>
+                                        <Zap className="w-5 h-5 mr-2" />
+                                        Confirm & notify {matches.length} driver{matches.length > 1 ? 's' : ''}
+                                    </>
+                                )}
+                            </Button>
+                        ) : (
                         <div className="flex flex-col sm:flex-row gap-4">
                             <Button 
                                 onClick={() => createOrder(true)} 
@@ -1030,6 +1332,26 @@ export default function NewOrderPage() {
                                 )}
                             </Button>
                         </div>
+                        )}
+                    </div>
+                )}
+
+                {/* Step 4: Live driver offers (delivery) */}
+                {step === 4 && createdOrder && (
+                    <div className="space-y-6">
+                        <div className="flex items-start justify-between gap-4">
+                            <div>
+                                <h2 className="font-heading font-bold text-xl">Finding your driver</h2>
+                                <p className="text-sm text-muted-foreground mt-1">
+                                    Order <code className="bg-muted px-1.5 py-0.5 rounded">{createdOrder.tracking_code}</code> ·
+                                    {' '}if a driver declines or you remove one, the next best driver in the city is offered automatically.
+                                </p>
+                            </div>
+                            <Button variant="outline" onClick={() => navigate('/orders')} className="rounded-sm shrink-0">
+                                View orders
+                            </Button>
+                        </div>
+                        <DriverOffersPanel orderId={createdOrder.id} />
                     </div>
                 )}
             </div>
