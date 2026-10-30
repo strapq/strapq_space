@@ -295,8 +295,8 @@ async def cancel_shipment(
     if not order:
         raise HTTPException(status_code=404, detail=error("NOT_FOUND", "Shipment not found"))
 
-    non_cancellable = {"in_transit", "delivered", "cancelled"}
-    if order.status in non_cancellable:
+    from services.order_state import can_transition, CANCELLED
+    if not can_transition(order.status, CANCELLED):
         raise HTTPException(
             status_code=409,
             detail=error(

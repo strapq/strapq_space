@@ -47,6 +47,7 @@ import uuid
 import secrets
 
 from routers.chat import post_system_chat
+from services.delivery_completion import complete_delivery, run_delivery_side_effects
 
 router = APIRouter(tags=['Off-Platform Confirmation'])
 
@@ -213,21 +214,17 @@ async def self_confirm_delivery(
         )
 
     now = datetime.now(timezone.utc)
-    await db.execute(update(Order).where(Order.id == order_id).values(
-        storage_receipt_confirmed=True,
-        storage_receipt_confirmed_at=now,
-        storage_receipt_confirmed_by=user.id,
-        status="delivered",
-    ))
-    await db.commit()
-    await post_system_chat(order_id, "✅ Delivery confirmed by owner — goods received at own warehouse.", db)
-    await db.commit()
-    await evaluate_trust_tier(order.merchant_id, db)
-    if order.assigned_driver_id:
-        await evaluate_trust_tier(order.assigned_driver_id, db)
-    # Deduct StrapQ commission from driver/provider wallet
-    await db.refresh(order)
-    await deduct_commission(order, db)
+    order, changed = await complete_delivery(
+        db, order_id, actor_id=user.id, method="self_confirm",
+        extra_values={
+            "storage_receipt_confirmed": True,
+            "storage_receipt_confirmed_at": now,
+            "storage_receipt_confirmed_by": user.id,
+        },
+    )
+    if changed:
+        await run_delivery_side_effects(
+            order, db, "✅ Delivery confirmed by owner — goods received at own warehouse.")
 
     return {"status": "confirmed", "mode": "self", "confirmed_at": now.isoformat()}
 
@@ -267,30 +264,19 @@ async def warehouse_confirm_receipt(
         raise HTTPException(status_code=409, detail="Receipt already confirmed.")
 
     now = datetime.now(timezone.utc)
-    await db.execute(update(Order).where(Order.id == order_id).values(
-        storage_receipt_confirmed=True,
-        storage_receipt_confirmed_at=now,
-        storage_receipt_confirmed_by=user.id,
-        status="delivered",
-    ))
-    await db.commit()
-
     mode_label = {"warehouse_owner": "warehouse owner", "co_host": "co-host", "self": "owner"}.get(mode_info["mode"], "warehouse party")
-    await post_system_chat(order_id, f"✅ Goods received and confirmed by {mode_label} ({user.id[:8]}…) at storage facility.", db)
-    await db.commit()
-
-    # Notify the merchant
-    await notify_user(
-        order.merchant_id, "Storage Receipt Confirmed",
-        f"Your goods for order {order.tracking_code} have been received at the warehouse.",
-        f"/orders/{order_id}", db
+    order, changed = await complete_delivery(
+        db, order_id, actor_id=user.id, method=f"storage_receipt:{mode_info['mode']}",
+        extra_values={
+            "storage_receipt_confirmed": True,
+            "storage_receipt_confirmed_at": now,
+            "storage_receipt_confirmed_by": user.id,
+        },
     )
-    await evaluate_trust_tier(order.merchant_id, db)
-    if order.assigned_driver_id:
-        await evaluate_trust_tier(order.assigned_driver_id, db)
-    # Deduct StrapQ commission from driver/provider wallet
-    await db.refresh(order)
-    await deduct_commission(order, db)
+    if changed:
+        await run_delivery_side_effects(
+            order, db,
+            f"✅ Goods received and confirmed by {mode_label} ({user.id[:8]}…) at storage facility.")
 
     return {
         "status": "confirmed",
@@ -421,31 +407,19 @@ async def confirm_delivery(token: str, body: ConfirmDeliveryRequest, db: AsyncSe
         raise HTTPException(status_code=409, detail="Already confirmed")
     if ct.expires_at < datetime.now(timezone.utc):
         raise HTTPException(status_code=410, detail="Link expired")
-    if ct.pin != body.pin.strip():
+    if not secrets.compare_digest(ct.pin, (body.pin or "").strip()):
         raise HTTPException(status_code=400, detail="Incorrect PIN")
 
     now = datetime.now(timezone.utc)
-    await db.execute(update(DeliveryConfirmToken).where(DeliveryConfirmToken.id == ct.id).values(
-        used=True, used_at=now
-    ))
-    await db.execute(update(Order).where(Order.id == ct.order_id).values(
-        off_platform_confirmed=True,
-        off_platform_confirmed_at=now,
-        status="delivered",
-    ))
-    await db.commit()
-
-    # Post system chat message and evaluate tiers
-    order_result = await db.execute(select(Order).where(Order.id == ct.order_id))
-    order = order_result.scalar_one_or_none()
-    if order:
-        await post_system_chat(ct.order_id, f"✅ Delivery confirmed by {ct.recipient_name} (off-platform PIN).", db)
-        await db.commit()
-        await evaluate_trust_tier(order.merchant_id, db)
-        if order.assigned_driver_id:
-            await evaluate_trust_tier(order.assigned_driver_id, db)
-        await notify_user(order.merchant_id, "Delivery Confirmed!",
-            f"Your order {order.tracking_code} has been confirmed by {ct.recipient_name}.", "/orders", db)
+    ct.used = True
+    ct.used_at = now
+    order, changed = await complete_delivery(
+        db, ct.order_id, actor_id=None, method="off_platform_pin",
+        extra_values={"off_platform_confirmed": True, "off_platform_confirmed_at": now},
+    )
+    if changed:
+        await run_delivery_side_effects(
+            order, db, f"✅ Delivery confirmed by {ct.recipient_name} (off-platform PIN).")
 
     return {"status": "confirmed", "confirmed_at": now.isoformat()}
 

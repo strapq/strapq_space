@@ -80,10 +80,11 @@ async def run_settlement_check(
         except Exception as e:
             logger.error(f"Failed to deduct commission for order {order.id}: {e}")
     
-    # 2. Flag orders past 7-day settlement window
+    # 2. Flag orders whose commission is still owed (debt) past the 7-day window
     overdue = await db.execute(
         select(Order).where(
-            Order.settlement_status == "settled",
+            Order.commission_deducted == True,
+            Order.settlement_status == "pending",
             Order.settlement_deadline != None,
             Order.settlement_deadline < now
         )

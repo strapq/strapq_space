@@ -202,6 +202,11 @@ async def accept_negotiation(
         raise HTTPException(status_code=403, detail="Not a party to this negotiation")
     
     # Accept the latest price
+    from services.order_state import assert_transition, MATCHED
+    if order.job_accepted_at or (order.assigned_driver_id and order.assigned_driver_id != negotiation.driver_id):
+        raise HTTPException(status_code=409, detail="Another driver has already been assigned to this order")
+    assert_transition(order.status, MATCHED)
+
     agreed_price = negotiation.latest_price
     negotiation.agreed_price = agreed_price
     negotiation.status = "accepted"

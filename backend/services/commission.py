@@ -147,48 +147,73 @@ async def check_wallet_for_job(user: User, delivery_fee: float, db: AsyncSession
     }
 
 
-async def deduct_commission(order: Order, db: AsyncSession) -> dict:
+async def deduct_commission(order: Order, db: AsyncSession, *, commit: bool = True) -> dict:
     """
     Deduct StrapQ's 2% commission from the driver/provider wallet.
     Called after delivery confirmation.
 
+    Idempotent: the order row is locked (SELECT … FOR UPDATE) and
+    `commission_deducted` is re-checked under the lock, so concurrent or
+    repeated calls charge at most once. Pass commit=False to make the
+    deduction part of the caller's transaction.
+
     Sets settlement_deadline = now + 7 days for withdrawal window.
     """
+    order = (await db.execute(
+        select(Order).where(Order.id == order.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )).scalar_one()
+
+    if order.commission_deducted:
+        return {"status": "already_deducted", "amount": order.commission_amount or 0}
+
     delivery_amount = order.delivery_fee or order.total_price or 0
-    commission = delivery_amount * 0.02
+    commission = round(delivery_amount * 0.02, 2)
 
     if commission <= 0:
         return {"status": "no_commission", "amount": 0}
 
     # Determine wallet owner
-    wallet_owner = None
+    wallet_owner_id = None
     if order.assigned_driver_id:
         driver = await db.get(User, order.assigned_driver_id)
         if driver and driver.driver_type == "managed" and driver.company_id:
-            wallet_owner = await db.get(User, driver.company_id)
-        else:
-            wallet_owner = driver
+            wallet_owner_id = driver.company_id
+        elif driver:
+            wallet_owner_id = driver.id
     elif order.assigned_partner_id:
-        wallet_owner = await db.get(User, order.assigned_partner_id)
+        wallet_owner_id = order.assigned_partner_id
+
+    wallet_owner = None
+    if wallet_owner_id:
+        wallet_owner = (await db.execute(
+            select(User).where(User.id == wallet_owner_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )).scalar_one_or_none()
 
     if not wallet_owner:
         return {"status": "error", "message": "No wallet owner found"}
 
     # Deduct commission
     result = {"status": "success", "amount": commission, "wallet_owner_id": wallet_owner.id}
+    balance = wallet_owner.wallet_balance or 0
 
-    if wallet_owner.wallet_balance >= commission:
-        wallet_owner.wallet_balance -= commission
+    if balance >= commission:
+        wallet_owner.wallet_balance = balance - commission
+        settlement_status = "settled"
     else:
-        deficit = commission - wallet_owner.wallet_balance
+        deficit = commission - balance
         wallet_owner.wallet_balance = 0
-        wallet_owner.current_debt += deficit
+        wallet_owner.current_debt = (wallet_owner.current_debt or 0) + deficit
         wallet_owner.last_debt_at = datetime.now(timezone.utc)
 
-        if wallet_owner.current_debt >= wallet_owner.max_debt_allowed:
+        if wallet_owner.current_debt >= (wallet_owner.max_debt_allowed or 0):
             wallet_owner.debt_blocked = True
 
         result["debt_created"] = deficit
+        settlement_status = "pending"  # outstanding debt — flagged overdue after the deadline
 
     # Log commission transaction
     tx = WalletTransaction(
@@ -203,17 +228,19 @@ async def deduct_commission(order: Order, db: AsyncSession) -> dict:
     db.add(tx)
 
     # Update order commission fields
+    now = datetime.now(timezone.utc)
     order.commission_amount = commission
     order.commission_rate = 0.02
     order.commission_deducted = True
-    order.commission_deducted_at = datetime.now(timezone.utc)
+    order.commission_deducted_at = now
     order.commission_wallet_id = wallet_owner.id
 
     # Set settlement deadline
-    order.settlement_deadline = datetime.now(timezone.utc) + timedelta(days=7)
-    order.settlement_status = "settled"
+    order.settlement_deadline = now + timedelta(days=7)
+    order.settlement_status = settlement_status
 
-    await db.commit()
+    if commit:
+        await db.commit()
 
     logger.info(f"Commission deducted: ₦{commission:.2f} from {wallet_owner.id} for order {order.tracking_code}")
     return result

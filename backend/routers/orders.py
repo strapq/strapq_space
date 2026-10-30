@@ -47,6 +47,10 @@ from services.matching import (
     public_driver_view, OFFER_TARGET,
 )
 from services.geo_city import match_city_keys
+from services import order_state
+from services.delivery_completion import (
+    complete_delivery, run_delivery_side_effects, lock_order, append_timeline,
+)
 from models import OrderOffer
 
 
@@ -395,78 +399,68 @@ async def update_order_status(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
+    new_status = (new_status or "").strip().lower()
     result = await db.execute(select(Order).where(Order.id == order_id))
     order = result.scalar_one_or_none()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
-    
-    # Check authorization
+
+    # Who is asking?
+    is_admin = "admin" in (user.roles or [])
     is_merchant = order.merchant_id == user.id
-    is_provider = False
-    
-    if order.assigned_assets:
+    is_carrier = order.assigned_driver_id == user.id
+    if not is_carrier and order.assigned_assets:
         provider_check = await db.execute(
-            select(Asset).where(and_(
+            select(Asset.id).where(and_(
                 Asset.id.in_(order.assigned_assets),
                 Asset.owner_id == user.id
-            ))
+            )).limit(1)
         )
-        is_provider = provider_check.scalar_one_or_none() is not None
-    
-    if not is_merchant and not is_provider:
+        is_carrier = provider_check.scalar_one_or_none() is not None
+
+    if not (is_admin or is_merchant or is_carrier):
         raise HTTPException(status_code=403, detail="Not authorized")
-    
-    await db.execute(update(Order).where(Order.id == order_id).values(status=new_status))
+
+    # What may each party set? (admin: any legal transition)
+    allowed_for_role = set()
+    if is_merchant:
+        allowed_for_role |= {order_state.CANCELLED, order_state.COMPLETED}
+    if is_carrier:
+        allowed_for_role |= {order_state.IN_TRANSIT, order_state.DELIVERED}
+    if not is_admin and new_status not in allowed_for_role:
+        raise HTTPException(status_code=403, detail=f"You cannot set status '{new_status}' on this order")
+
+    # Repeating "delivered" is a harmless no-op (never re-charges commission)
+    if new_status == order_state.DELIVERED:
+        order, changed = await complete_delivery(
+            db, order_id, actor_id=user.id, method="status_update",
+        )
+        if changed:
+            await run_delivery_side_effects(order, db, "✅ Delivery marked complete by the carrier.")
+        return {"message": "Status updated" if changed else "Already delivered", "status": order.status}
+
+    order = await lock_order(db, order_id)
+    if order.status == new_status:
+        return {"message": "Status unchanged", "status": order.status}
+    order_state.assert_transition(order.status, new_status)
+
+    order.status = new_status
+    append_timeline(order, new_status, user.id)
+    if new_status == order_state.CANCELLED:
+        # Withdraw any live driver offers
+        await db.execute(
+            update(OrderOffer)
+            .where(and_(OrderOffer.order_id == order_id, OrderOffer.status == "offered"))
+            .values(status="superseded", reason="order_cancelled", responded_at=datetime.now(timezone.utc))
+            .execution_options(synchronize_session=False)
+        )
     await db.commit()
-    
+
     # Send notification
-    if new_status == "in_transit":
+    if new_status == order_state.IN_TRANSIT:
         await notify_user(order.merchant_id, "Delivery Started",
             f"Your order {order.tracking_code} is now in transit!", f"/track/{order.tracking_code}", db)
-    elif new_status == "delivered":
-        await notify_user(order.merchant_id, "Delivery Complete",
-            f"Your order {order.tracking_code} has been delivered!", "/orders", db)
-        # Auto-evaluate trust tier for merchant, driver, and provider on delivery
-        await evaluate_trust_tier(order.merchant_id, db)
-        if order.assigned_driver_id:
-            await evaluate_trust_tier(order.assigned_driver_id, db)
 
-            # Complete the trip log and set driver back to online
-            trip_result = await db.execute(
-                select(DriverTrip).where(
-                    and_(
-                        DriverTrip.order_id == order.id,
-                        DriverTrip.driver_id == order.assigned_driver_id,
-                        DriverTrip.status == "started",
-                    )
-                )
-            )
-            trip = trip_result.scalar_one_or_none()
-            if trip:
-                now = datetime.now(timezone.utc)
-                duration = (now - trip.started_at).total_seconds() / 60 if trip.started_at else None
-                distance = None
-                if trip.pickup_lat and trip.pickup_lng and trip.dropoff_lat and trip.dropoff_lng:
-                    distance = calculate_distance(trip.pickup_lat, trip.pickup_lng, trip.dropoff_lat, trip.dropoff_lng)
-
-                trip.status = "completed"
-                trip.completed_at = now
-                trip.duration_minutes = round(duration, 1) if duration else None
-                trip.distance_km = round(distance, 2) if distance else None
-                trip.earnings = order.delivery_fee or order.total_price or 0
-
-            # Set driver back to online
-            driver = await db.get(User, order.assigned_driver_id)
-            if driver:
-                driver.driver_status = "online"
-                driver.total_trips = (driver.total_trips or 0) + 1
-                if trip and trip.distance_km:
-                    driver.total_distance_km = (driver.total_distance_km or 0) + trip.distance_km
-
-        # Deduct StrapQ commission from driver/provider wallet
-        await db.refresh(order)
-        await deduct_commission(order, db)
-    
     return {"message": "Status updated", "status": new_status}
 
 
@@ -484,6 +478,7 @@ async def assign_order(
     
     if order.merchant_id != user.id:
         raise HTTPException(status_code=403, detail="Only merchant can assign")
+    order_state.assert_transition(order.status, order_state.MATCHED)
     
     asset_result = await db.execute(
         select(Asset).where(and_(Asset.id == asset_id, Asset.status == "available"))
