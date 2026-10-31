@@ -31,6 +31,7 @@ import BusinessPage from "@/pages/BusinessPage";
 import DevelopersPage from "@/pages/DevelopersPage";
 import ConfirmPage from "@/pages/ConfirmPage";
 import OrderRedirectPage from "@/pages/OrderRedirectPage";
+import WalletCallbackPage from "@/pages/WalletCallbackPage";
 
 // Admin Pages
 import AdminOverviewPage from "@/pages/admin/AdminOverviewPage";
@@ -129,6 +130,7 @@ function AppRoutes() {
             <Route path="/driver/onboarding" element={<ProtectedRoute><DriverOnboardingPage /></ProtectedRoute>} />
             <Route path="/fleet" element={<ProtectedRoute><FleetPage /></ProtectedRoute>} />
             <Route path="/wallet" element={<ProtectedRoute><WalletPage /></ProtectedRoute>} />
+            <Route path="/wallet/callback" element={<ProtectedRoute><WalletCallbackPage /></ProtectedRoute>} />
             <Route path="/verification" element={<ProtectedRoute><VerificationPage /></ProtectedRoute>} />
             <Route path="/ecommerce" element={<ProtectedRoute><EcommerceIntegrationsPage /></ProtectedRoute>} />
             <Route path="/profile" element={<ProtectedRoute><ProfilePage /></ProtectedRoute>} />

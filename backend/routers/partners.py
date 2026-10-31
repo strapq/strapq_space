@@ -321,17 +321,21 @@ async def update_api_key_settings(
     # Validate settings
     routing_priority = settings.get("routing_priority", api_key.routing_priority)
     delivery_cost_bearer = settings.get("delivery_cost_bearer", api_key.delivery_cost_bearer)
+    trusted_only = settings.get("trusted_partners_only", bool(api_key.trusted_partners_only))
     
     if routing_priority not in ["cheapest_first", "preferred_sequence"]:
         raise HTTPException(status_code=400, detail="Invalid routing priority")
     if delivery_cost_bearer not in ["business", "customer"]:
         raise HTTPException(status_code=400, detail="Invalid delivery cost bearer")
+    if not isinstance(trusted_only, bool):
+        raise HTTPException(status_code=400, detail="trusted_partners_only must be true or false")
     
     await db.execute(
         update(APIKey).where(APIKey.id == key_id)
         .values(
             routing_priority=routing_priority,
-            delivery_cost_bearer=delivery_cost_bearer
+            delivery_cost_bearer=delivery_cost_bearer,
+            trusted_partners_only=trusted_only,
         )
     )
     await db.commit()
@@ -339,7 +343,8 @@ async def update_api_key_settings(
     return {
         "message": "Settings updated",
         "routing_priority": routing_priority,
-        "delivery_cost_bearer": delivery_cost_bearer
+        "delivery_cost_bearer": delivery_cost_bearer,
+        "trusted_partners_only": trusted_only,
     }
 
 

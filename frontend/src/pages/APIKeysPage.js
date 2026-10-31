@@ -82,9 +82,9 @@ export default function APIKeysPage() {
         }
     };
 
-    const handleToggleTrusted = async (keyId) => {
+    const handleToggleTrusted = async (keyId, enabled) => {
         try {
-            const response = await axios.put(`${API}/api-keys/${keyId}/toggle-trusted`);
+            const response = await axios.put(`${API}/api-keys/${keyId}/settings`, { trusted_partners_only: enabled });
             toast.success(`Trusted Partners Only: ${response.data.trusted_partners_only ? 'Enabled' : 'Disabled'}`);
             fetchApiKeys();
         } catch (error) {
@@ -247,7 +247,7 @@ export default function APIKeysPage() {
                                                 </div>
                                                 <Switch
                                                     checked={apiKey.trusted_partners_only}
-                                                    onCheckedChange={() => handleToggleTrusted(apiKey.id)}
+                                                    onCheckedChange={(checked) => handleToggleTrusted(apiKey.id, checked)}
                                                     data-testid="trusted-toggle"
                                                 />
                                             </div>
