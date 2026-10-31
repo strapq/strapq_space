@@ -44,6 +44,7 @@ from services.commission import (
 
 import uuid
 import httpx
+from services.money import to_kobo
 
 router = APIRouter(tags=['Payments'])
 
@@ -83,7 +84,7 @@ async def initialize_payment(
             headers={"Authorization": f"Bearer {PAYSTACK_SECRET_KEY}"},
             json={
                 "email": user.email,
-                "amount": int(order.total_price * 100),
+                "amount": to_kobo(order.total_price),
                 "reference": reference,
                 "metadata": {"order_id": order_id}
             }

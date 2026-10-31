@@ -19,6 +19,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from models import User, Payment, WalletTransaction, Order
+from services.money import add, sub, money, from_kobo
 
 logger = logging.getLogger("strapq")
 
@@ -53,7 +54,7 @@ def _paid_naira(paystack_data: dict) -> float | None:
     if (paystack_data.get("currency") or "NGN").upper() != "NGN":
         return None
     try:
-        return round(int(paystack_data.get("amount", 0)) / 100, 2)
+        return from_kobo(int(paystack_data.get("amount", 0)))
     except (TypeError, ValueError):
         return None
 
@@ -74,8 +75,8 @@ async def complete_payment(db: AsyncSession, reference: str, paystack_data: dict
     if paid is None:
         await db.rollback()
         return {"status": "not_successful"}
-    expected = round(float(payment.amount or 0), 2)
-    if paid + 0.001 < expected:
+    expected = money(payment.amount)
+    if paid < expected:
         payment.status = "amount_mismatch"
         await db.commit()
         logger.error(f"Paystack amount mismatch for {reference}: paid {paid}, expected {expected}")
@@ -92,7 +93,7 @@ async def complete_payment(db: AsyncSession, reference: str, paystack_data: dict
     if payment.payment_type == "wallet_topup":
         user = await lock_user(db, payment.user_id)
         before = user.wallet_balance or 0
-        user.wallet_balance = round(before + paid, 2)
+        user.wallet_balance = add(before, paid)
         db.add(WalletTransaction(
             user_id=user.id, transaction_type="topup", amount=paid,
             balance_before=before, balance_after=user.wallet_balance,
@@ -135,9 +136,9 @@ async def credit_dva_deposit(db: AsyncSession, paystack_data: dict) -> dict:
     credit = amount
     debt_recovered = 0.0
     if (user.current_debt or 0) > 0:
-        debt_recovered = round(min(user.current_debt, credit), 2)
-        user.current_debt = round(user.current_debt - debt_recovered, 2)
-        credit = round(credit - debt_recovered, 2)
+        debt_recovered = money(min(user.current_debt, credit))
+        user.current_debt = sub(user.current_debt, debt_recovered)
+        credit = sub(credit, debt_recovered)
         if user.current_debt <= 0:
             user.current_debt = 0
             user.debt_blocked = False
@@ -146,7 +147,7 @@ async def credit_dva_deposit(db: AsyncSession, paystack_data: dict) -> dict:
             balance_before=before, balance_after=before,
             description=f"Debt recovery from DVA deposit (ref: {reference})", reference=reference,
         ))
-    user.wallet_balance = round(before + credit, 2)
+    user.wallet_balance = add(before, credit)
     db.add(WalletTransaction(
         user_id=user.id, transaction_type="dva_deposit", amount=amount,
         balance_before=before, balance_after=user.wallet_balance,
@@ -195,8 +196,8 @@ async def settle_withdrawal(db: AsyncSession, transfer_ref: str, outcome: str) -
     tx.status = "failed"
     user = await lock_user(db, user_id)
     before = user.wallet_balance or 0
-    refund = abs(tx.amount)
-    user.wallet_balance = round(before + refund, 2)
+    refund = money(abs(tx.amount or 0))
+    user.wallet_balance = add(before, refund)
     db.add(WalletTransaction(
         user_id=user.id, transaction_type="withdrawal_refund", amount=refund,
         balance_before=before, balance_after=user.wallet_balance,

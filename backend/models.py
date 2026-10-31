@@ -3,11 +3,17 @@ import uuid
 from datetime import datetime, timezone
 from sqlalchemy import (
     Column, String, Integer, Float, Boolean, DateTime, Text, 
-    ForeignKey, Enum as SQLEnum, JSON, Index, Date, UniqueConstraint
+    ForeignKey, Enum as SQLEnum, JSON, Index, Date, UniqueConstraint, Numeric
 )
 from sqlalchemy.orm import relationship
 from database import Base
 import enum
+
+# Money is stored exactly (NUMERIC) so balances/sums never drift. asdecimal=False keeps
+# Python-side values as float for the many read-only/display paths; money mutations go
+# through services.money (Decimal, 2dp ROUND_HALF_UP) before being written back.
+MONEY = Numeric(14, 2, asdecimal=False)   # naira, 2dp
+RATE = Numeric(6, 4, asdecimal=False)     # fractions such as 0.0200 commission
 
 def generate_uuid():
     return str(uuid.uuid4())
@@ -209,7 +215,7 @@ class User(Base):
     total_ratings = Column(Integer, default=0)
     
     # ── WALLET & DVA (Dedicated Virtual Account) ──
-    wallet_balance = Column(Float, default=0.0)
+    wallet_balance = Column(MONEY, default=0.0)
     wallet_type = Column(String(20), default="standard")
     # standard (merchant/basic) | dva_independent | dva_master (provider)
 
@@ -221,9 +227,9 @@ class User(Base):
     paystack_dva_id = Column(String(50), nullable=True)
 
     # Wallet minimum balance & debt tracking
-    min_wallet_balance = Column(Float, default=0)   # ₦300 independent driver, ₦1000 provider
-    current_debt = Column(Float, default=0)          # Running debt (providers only, max ₦2,000)
-    max_debt_allowed = Column(Float, default=0)      # 0 for drivers (no debt), 2000 for providers
+    min_wallet_balance = Column(MONEY, default=0)   # ₦300 independent driver, ₦1000 provider
+    current_debt = Column(MONEY, default=0)          # Running debt (providers only, max ₦2,000)
+    max_debt_allowed = Column(MONEY, default=0)      # 0 for drivers (no debt), 2000 for providers
     debt_blocked = Column(Boolean, default=False)    # True when debt ceiling hit
     last_debt_at = Column(DateTime(timezone=True), nullable=True)
 
@@ -295,9 +301,9 @@ class Asset(Base):
     allowed_items = Column(JSON, default=[])
     
     # Pricing
-    price_per_km = Column(Float, nullable=True)     # For vehicles
-    price_per_day = Column(Float, nullable=True)    # For storage (daily)
-    price_per_slot = Column(Float, nullable=True)   # Per slot pricing
+    price_per_km = Column(MONEY, nullable=True)     # For vehicles
+    price_per_day = Column(MONEY, nullable=True)    # For storage (daily)
+    price_per_slot = Column(MONEY, nullable=True)   # Per slot pricing
     
     # Features
     features = Column(JSON, default=[])  # e.g., ["refrigerated", "gps_tracking"]
@@ -385,8 +391,8 @@ class Order(Base):
     slots_booked = Column(Integer, nullable=True)
     
     # Pricing
-    total_price = Column(Float, default=0)
-    delivery_fee = Column(Float, default=0)
+    total_price = Column(MONEY, default=0)
+    delivery_fee = Column(MONEY, default=0)
 
     # Delivery urgency
     is_instant = Column(Boolean, default=True)  # True = now, False = scheduled/flexible
@@ -457,8 +463,8 @@ class Order(Base):
     payment_bearer = Column(String(20), default="merchant")  # merchant | customer | recipient
 
     # ── COMMISSION TRACKING ──
-    commission_amount = Column(Float, default=0)             # Calculated: delivery_fee × 2%
-    commission_rate = Column(Float, default=0.02)            # 2% for all
+    commission_amount = Column(MONEY, default=0)             # Calculated: delivery_fee × 2%
+    commission_rate = Column(RATE, default=0.02)            # 2% for all
     commission_deducted = Column(Boolean, default=False)
     commission_deducted_at = Column(DateTime(timezone=True), nullable=True)
     commission_wallet_id = Column(String(36), nullable=True)  # Which wallet was charged
@@ -467,7 +473,7 @@ class Order(Base):
     settlement_deadline = Column(DateTime(timezone=True), nullable=True)  # confirmed_at + 7 days
     settlement_status = Column(String(20), default="pending")  # pending | settled | overdue | reconciled
     reconciliation_notes = Column(Text, nullable=True)
-    reconciled_amount = Column(Float, nullable=True)         # Adjusted amount if manual reconciliation
+    reconciled_amount = Column(MONEY, nullable=True)         # Adjusted amount if manual reconciliation
     reconciled_by = Column(String(36), nullable=True)        # Admin user_id
     reconciled_at = Column(DateTime(timezone=True), nullable=True)
 
@@ -497,10 +503,10 @@ class PriceNegotiation(Base):
     order_id = Column(String(36), ForeignKey('orders.id', ondelete='CASCADE'), nullable=False, index=True)
     driver_id = Column(String(36), ForeignKey('users.id'), nullable=False, index=True)
 
-    merchant_price = Column(Float, nullable=False)      # Merchant's offered price
-    driver_price = Column(Float, nullable=True)         # Driver's counter-offer
-    agreed_price = Column(Float, nullable=True)         # Final agreed price
-    latest_price = Column(Float, nullable=True)         # Most recent price in negotiation
+    merchant_price = Column(MONEY, nullable=False)      # Merchant's offered price
+    driver_price = Column(MONEY, nullable=True)         # Driver's counter-offer
+    agreed_price = Column(MONEY, nullable=True)         # Final agreed price
+    latest_price = Column(MONEY, nullable=True)         # Most recent price in negotiation
     latest_by = Column(String(20), nullable=True)       # "merchant" or "driver"
 
     status = Column(String(20), default="pending", index=True)
@@ -570,9 +576,9 @@ class LogisticsPartner(Base):
     static_rates = Column(JSON, default={})  # {"Agege->Ikeja": 1500, "Agege->Lekki": 3500}
     
     # Dynamic pricing parameters
-    base_drop_fee = Column(Float, default=0)  # Base fee
-    price_per_km = Column(Float, default=0)   # Per kilometer
-    price_per_slot = Column(Float, default=0) # Per slot of space
+    base_drop_fee = Column(MONEY, default=0)  # Base fee
+    price_per_km = Column(MONEY, default=0)   # Per kilometer
+    price_per_slot = Column(MONEY, default=0) # Per slot of space
     
     # Capacity
     max_concurrent_jobs = Column(Integer, default=10)
@@ -612,9 +618,9 @@ class WalletTransaction(Base):
     user_id = Column(String(36), ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True)
     
     transaction_type = Column(String(30), nullable=False)  # topup, delivery_fee, refund, withdrawal
-    amount = Column(Float, nullable=False)
-    balance_before = Column(Float, nullable=False, default=0)
-    balance_after = Column(Float, nullable=False)
+    amount = Column(MONEY, nullable=False)
+    balance_before = Column(MONEY, nullable=False, default=0)
+    balance_after = Column(MONEY, nullable=False)
     
     description = Column(String(500), nullable=True)
     reference = Column(String(100), nullable=True)
@@ -640,7 +646,7 @@ class Payment(Base):
     order_id = Column(String(36), nullable=True)
     
     reference = Column(String(100), unique=True, nullable=False, index=True)
-    amount = Column(Float, nullable=False)
+    amount = Column(MONEY, nullable=False)
     status = Column(String(20), default="pending")  # pending, success, failed
     payment_type = Column(String(50), nullable=False)  # order, wallet_topup, subscription
     
@@ -737,7 +743,7 @@ class PriceAlert(Base):
     perishable_type = Column(String(50), nullable=False)   # perishable/non_perishable
     
     # Price threshold
-    max_price_per_slot = Column(Float, nullable=False)  # Alert when price drops below this
+    max_price_per_slot = Column(MONEY, nullable=False)  # Alert when price drops below this
     
     # Alert settings
     is_active = Column(Boolean, default=True)
@@ -1133,7 +1139,7 @@ class DeliverySchedule(Base):
 
     # Capacity & Pricing
     total_slots = Column(Integer, default=20)
-    price_per_slot = Column(Float, default=0)
+    price_per_slot = Column(MONEY, default=0)
     vehicle_type = Column(String(50), nullable=True)         # truck, van, bike, etc.
 
     # Status
@@ -1170,7 +1176,7 @@ class ScheduleBooking(Base):
     pickup_address = Column(String(500), nullable=True)
 
     status = Column(String(20), default="confirmed")         # confirmed | cancelled | completed
-    total_price = Column(Float, default=0)
+    total_price = Column(MONEY, default=0)
     paid = Column(Boolean, default=False)
 
     created_at = Column(DateTime(timezone=True), default=utc_now)
@@ -1206,8 +1212,8 @@ class DriverTrip(Base):
     duration_minutes = Column(Float, nullable=True)      # Trip duration
 
     # Earnings
-    earnings = Column(Float, default=0.0)                # What the driver earned
-    commission_deducted = Column(Float, default=0.0)     # StrapQ commission taken
+    earnings = Column(MONEY, default=0.0)                # What the driver earned
+    commission_deducted = Column(MONEY, default=0.0)     # StrapQ commission taken
 
     created_at = Column(DateTime(timezone=True), default=utc_now)
 

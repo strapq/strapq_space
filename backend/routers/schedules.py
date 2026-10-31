@@ -7,6 +7,7 @@ from datetime import datetime, timezone, timedelta
 from sqlalchemy import select, update, delete, and_, or_, func
 from sqlalchemy.ext.asyncio import AsyncSession
 import logging
+from services.money import money, D
 
 from database import get_db
 from models import (
@@ -344,7 +345,7 @@ async def book_schedule(
             detail=f"Only {available} slots available on {departure_date}. Requested: {body.slots_booked}"
         )
     
-    total_price = body.slots_booked * schedule.price_per_slot
+    total_price = money(body.slots_booked * D(schedule.price_per_slot))
     
     booking = ScheduleBooking(
         schedule_id=schedule_id,

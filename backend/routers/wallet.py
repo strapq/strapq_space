@@ -49,6 +49,7 @@ import hashlib
 import hmac
 import json
 
+from services.money import sub, money, to_kobo
 from services.ledger import (
     complete_payment, credit_dva_deposit, settle_withdrawal, lock_user
 )
@@ -74,7 +75,7 @@ async def get_wallet(
     min_balance = user.min_wallet_balance or 0
     return {
         "balance": balance,
-        "available_balance": max(0, round(balance - min_balance, 2)),
+        "available_balance": max(0, sub(balance, min_balance)),
         "min_wallet_balance": min_balance,
         "current_debt": user.current_debt or 0,
         "debt_blocked": bool(user.debt_blocked),
@@ -132,7 +133,7 @@ async def initiate_wallet_topup(
             headers={"Authorization": f"Bearer {PAYSTACK_SECRET_KEY}"},
             json={
                 "email": user.email,
-                "amount": int(topup.amount * 100),
+                "amount": to_kobo(topup.amount),
                 "reference": reference,
                 "callback_url": f"{os.environ.get('FRONTEND_URL', '')}/wallet/callback"
             }
@@ -295,7 +296,7 @@ async def withdraw_to_bank(
     recorded BEFORE money leaves via Paystack, so concurrent requests cannot
     overdraw. A failed transfer is refunded exactly once via settle_withdrawal.
     """
-    amount = body.amount
+    amount = money(body.amount)
     
     if amount < 500:
         raise HTTPException(status_code=400, detail="Minimum withdrawal is ₦500")
@@ -365,7 +366,7 @@ async def withdraw_to_bank(
     
     transfer_ref = f"wdl_{uuid.uuid4().hex}"
     before = locked.wallet_balance or 0
-    locked.wallet_balance = round(before - amount, 2)
+    locked.wallet_balance = sub(before, amount)
     recipient_code = locked.paystack_recipient_code
     full_name = locked.full_name
     bank_name = locked.bank_name
@@ -381,7 +382,7 @@ async def withdraw_to_bank(
         status="pending",
     ))
     await db.commit()
-    new_balance = round(before - amount, 2)
+    new_balance = sub(before, amount)
     
     # Initiate transfer
     try:
@@ -392,7 +393,7 @@ async def withdraw_to_bank(
                 json={
                     "source": "balance",
                     "reason": f"StrapQ wallet withdrawal for {full_name}",
-                    "amount": int(round(amount * 100)),  # kobo
+                    "amount": to_kobo(amount),  # kobo
                     "recipient": recipient_code,
                     "reference": transfer_ref
                 }

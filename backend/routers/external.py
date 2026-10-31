@@ -7,6 +7,7 @@ from datetime import datetime, timezone, timedelta
 from sqlalchemy import select, update, delete, and_, or_, func
 from sqlalchemy.ext.asyncio import AsyncSession
 import logging
+from services.money import sub
 
 from database import get_db
 from models import (
@@ -180,7 +181,7 @@ async def create_external_order(
         user_result = await db.execute(select(User).where(User.id == api_key.user_id))
         business = user_result.scalar_one_or_none()
         
-        new_balance = business.wallet_balance - quote_response.get("delivery_fee", 0)
+        new_balance = sub(business.wallet_balance, quote_response.get("delivery_fee", 0))
         await db.execute(
             update(User).where(User.id == api_key.user_id).values(wallet_balance=new_balance)
         )

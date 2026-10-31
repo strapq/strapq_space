@@ -13,6 +13,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from config import PAYSTACK_SECRET_KEY
 from models import User, Order, WalletTransaction
 from dependencies import notify_user
+from services.money import pct, add, sub
+
+COMMISSION_RATE = 0.02  # StrapQ's 2% commission on the delivery fee
 
 logger = logging.getLogger("strapq")
 
@@ -89,7 +92,7 @@ async def check_wallet_for_job(user: User, delivery_fee: float, db: AsyncSession
 
     Returns: {"allowed": bool, "message": str, "via_debt": bool, "commission": float}
     """
-    commission = delivery_fee * 0.02  # 2% commission
+    commission = pct(delivery_fee, COMMISSION_RATE)  # 2% commission
 
     # Determine wallet owner
     wallet_owner = user
@@ -169,7 +172,7 @@ async def deduct_commission(order: Order, db: AsyncSession, *, commit: bool = Tr
         return {"status": "already_deducted", "amount": order.commission_amount or 0}
 
     delivery_amount = order.delivery_fee or order.total_price or 0
-    commission = round(delivery_amount * 0.02, 2)
+    commission = pct(delivery_amount, COMMISSION_RATE)
 
     if commission <= 0:
         return {"status": "no_commission", "amount": 0}
@@ -201,12 +204,12 @@ async def deduct_commission(order: Order, db: AsyncSession, *, commit: bool = Tr
     balance = wallet_owner.wallet_balance or 0
 
     if balance >= commission:
-        wallet_owner.wallet_balance = balance - commission
+        wallet_owner.wallet_balance = sub(balance, commission)
         settlement_status = "settled"
     else:
-        deficit = commission - balance
+        deficit = sub(commission, balance)
         wallet_owner.wallet_balance = 0
-        wallet_owner.current_debt = (wallet_owner.current_debt or 0) + deficit
+        wallet_owner.current_debt = add(wallet_owner.current_debt, deficit)
         wallet_owner.last_debt_at = datetime.now(timezone.utc)
 
         if wallet_owner.current_debt >= (wallet_owner.max_debt_allowed or 0):
@@ -230,7 +233,7 @@ async def deduct_commission(order: Order, db: AsyncSession, *, commit: bool = Tr
     # Update order commission fields
     now = datetime.now(timezone.utc)
     order.commission_amount = commission
-    order.commission_rate = 0.02
+    order.commission_rate = COMMISSION_RATE
     order.commission_deducted = True
     order.commission_deducted_at = now
     order.commission_wallet_id = wallet_owner.id

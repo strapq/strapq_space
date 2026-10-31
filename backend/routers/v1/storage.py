@@ -16,6 +16,7 @@ from models import Asset, StorageBooking, Order
 from dependencies import generate_tracking_code
 from services.v1.auth import require_scopes, V1AuthContext
 from services.v1.envelope import success, error, paginated_list
+from services.money import money, D
 
 router = APIRouter(prefix="/v1", tags=["Storage"])
 
@@ -204,7 +205,7 @@ async def create_booking(
     # Calculate price
     per_slot = asset.price_per_slot or 0
     per_day = asset.price_per_day or 0
-    total_price = (per_slot * data.slots_needed * data.duration_days) or (per_day * data.duration_days)
+    total_price = money((D(per_slot) * data.slots_needed * data.duration_days) or (D(per_day) * data.duration_days))
 
     # Create the Order (storage type)
     tracking_code = generate_tracking_code()
