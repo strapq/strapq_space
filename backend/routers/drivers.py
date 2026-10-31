@@ -57,6 +57,8 @@ from services.matching import (
 )
 from services.geo_city import reverse_geocode_city
 from services.delivery_codes import issue_codes_for_order, send_code_emails
+from services import order_state
+from routers.handover import handover_summary
 from config import REQUIRE_DELIVERY_CODE
 
 
@@ -186,6 +188,7 @@ async def get_driver_jobs(
         "accepted_at": _iso(o.job_accepted_at),
         "driver_rating": o.driver_rating,
         "created_at": _iso(o.created_at),
+        "handover": handover_summary(o),
     } for o in orders]
 
     stats = {
@@ -553,6 +556,68 @@ async def accept_job(
         f"/track/{order.tracking_code}", db)
 
     return {"message": "Job accepted", "tracking_code": order.tracking_code}
+
+
+@router.post("/api/driver/jobs/{order_id}/release")
+async def release_job(
+    order_id: str,
+    action: JobActionRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """
+    Driver hands back an accepted job BEFORE pickup (replaces driver 'cancel').
+    The order returns to the pool and is re-offered to other drivers; this
+    driver is not offered it again. The recipient's delivery code stays valid.
+    """
+    order = (await db.execute(
+        select(Order).where(Order.id == order_id).with_for_update()
+        .execution_options(populate_existing=True)
+    )).scalar_one_or_none()
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    if order.assigned_driver_id != user.id or not order.job_accepted_at:
+        raise HTTPException(status_code=403, detail="This job is not assigned to you")
+    if order.pickup_verified:
+        raise HTTPException(status_code=409, detail="Goods have been picked up — the job can no longer be released")
+    if order.status == order_state.MATCHED:
+        order_state.assert_transition(order.status, order_state.PENDING)
+    elif order.status != order_state.IN_TRANSIT:
+        # in_transit-before-pickup only exists while REQUIRE_DELIVERY_CODE is off
+        raise HTTPException(status_code=409, detail=f"Job cannot be released while order is '{order.status}'")
+
+    now = datetime.now(timezone.utc)
+    reason = (action.reason or "")[:255] or None
+    order.status = order_state.PENDING
+    order.assigned_driver_id = None
+    order.job_accepted_at = None
+    order.assigned_assets = []
+    order.pickup_driver_item_count = None
+
+    await db.execute(
+        update(OrderOffer)
+        .where(and_(OrderOffer.order_id == order_id, OrderOffer.driver_id == user.id,
+                    OrderOffer.status == "accepted"))
+        .values(status="released", reason=reason, responded_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    await db.execute(
+        update(DriverTrip)
+        .where(and_(DriverTrip.order_id == order_id, DriverTrip.driver_id == user.id,
+                    DriverTrip.status == "started"))
+        .values(status="cancelled", cancelled_at=now, cancel_reason=reason or "released_by_driver")
+        .execution_options(synchronize_session=False)
+    )
+    user.driver_status = "online"
+    await db.commit()
+
+    result = await fill_offers(order, db)
+    await notify_user(order.merchant_id, "Driver released the job",
+        f"The driver handed back {order.tracking_code} before pickup. "
+        + ("We're offering it to other drivers now." if result["active_count"] else
+           "We'll offer it to drivers as they come online."),
+        f"/track/{order.tracking_code}", db)
+    return {"message": "Job released", "replacements_offered": len(result["new"])}
 
 
 @router.post("/api/driver/jobs/{order_id}/reject")

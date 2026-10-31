@@ -7,6 +7,8 @@
 #   GET  /api/orders/{id}/delivery-code          recipient/merchant views their code (never the carrier)
 #   POST /api/orders/{id}/delivery-code/reissue  merchant reissues (expired / locked / lost)
 #   POST /api/orders/{id}/deliver                assigned driver enters the recipient's code → delivered
+#   GET  /api/orders/{id}/handover               handover state for any party (drives the UI)
+#   GET  /api/config/public                      public flags (REQUIRE_DELIVERY_CODE, …)
 
 import logging
 from datetime import datetime, timezone
@@ -17,7 +19,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
-from config import DELIVERY_CODE_MAX_ATTEMPTS
+from config import DELIVERY_CODE_MAX_ATTEMPTS, REQUIRE_DELIVERY_CODE, DELIVERY_CODE_TTL_HOURS
 from dependencies import get_current_user, notify_user
 from models import User, Order
 from services import order_state
@@ -58,6 +60,68 @@ async def _fire(db, order: Order, event: str) -> None:
         await fire_shipment_event(db, user_id=order.merchant_id, event=event, order=order)
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"Webhook {event} failed for order {order.id}: {exc}")
+
+
+def handover_summary(order: Order) -> dict:
+    """Pickup/delivery handover state embedded in order payloads (no secrets)."""
+    return {
+        "require_code": REQUIRE_DELIVERY_CODE,
+        "pickup_driver_item_count": order.pickup_driver_item_count,
+        "pickup_item_count": order.pickup_item_count,
+        "pickup_verified": bool(order.pickup_verified),
+        "pickup_verified_at": order.pickup_verified_at.isoformat() if order.pickup_verified_at else None,
+        "awaiting_vendor_confirmation": (
+            order.pickup_driver_item_count is not None and not order.pickup_verified
+        ),
+    }
+
+
+@router.get("/api/config/public")
+async def public_config():
+    """Feature flags the web and mobile clients need before rendering a flow."""
+    return {
+        "require_delivery_code": REQUIRE_DELIVERY_CODE,
+        "delivery_code_ttl_hours": DELIVERY_CODE_TTL_HOURS,
+        "delivery_code_max_attempts": DELIVERY_CODE_MAX_ATTEMPTS,
+    }
+
+
+@router.get("/api/orders/{order_id}/handover")
+async def get_handover_state(
+    order_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Who the caller is on this order and which handover step applies. Never returns the code."""
+    order = await _get_order(db, order_id)
+    if user.id == order.assigned_driver_id:
+        role = "driver"
+    elif user.id == order.merchant_id:
+        role = "merchant"
+    elif user.id == order.recipient_user_id:
+        role = "recipient"
+    elif _is_admin(user):
+        role = "admin"
+    else:
+        raise HTTPException(status_code=403, detail="Not a party to this order")
+
+    open_ = order.status not in order_state.CLOSED_STATUSES
+    summary = handover_summary(order)
+    return {
+        "order_id": order.id,
+        "tracking_code": order.tracking_code,
+        "status": order.status,
+        "viewer_role": role,
+        **summary,
+        "can_declare_pickup": role == "driver" and open_ and not order.pickup_verified
+            and order.status in (order_state.MATCHED, order_state.IN_TRANSIT),
+        "can_confirm_pickup": role in ("merchant", "admin") and open_ and summary["awaiting_vendor_confirmation"],
+        "can_enter_code": role == "driver" and order.status == order_state.IN_TRANSIT,
+        "can_view_code": role in ("merchant", "recipient", "admin") and open_ and bool(order.assigned_driver_id),
+        "can_reissue_code": role in ("merchant", "admin") and open_ and bool(order.assigned_driver_id),
+        "can_release": role == "driver" and open_ and not order.pickup_verified
+            and order.status in (order_state.MATCHED, order_state.IN_TRANSIT),
+    }
 
 
 # ── Pickup handover ─────────────────────────────────────────────────────────

@@ -61,6 +61,8 @@ async def update_location(
     order = result.scalar_one_or_none()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
+    if order.assigned_driver_id != user.id and "admin" not in (user.roles or []):
+        raise HTTPException(status_code=403, detail="Only the assigned driver can report location for this order")
     
     # Calculate distance to destination
     distance_km = None

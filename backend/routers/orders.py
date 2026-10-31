@@ -57,6 +57,9 @@ from models import OrderOffer
 
 router = APIRouter(tags=['Orders'])
 
+from routers.handover import handover_summary
+
+
 # ==================== ORDER ENDPOINTS ====================
 
 @router.get("/api/orders")
@@ -100,6 +103,11 @@ async def get_orders(
         "notes": o.notes,
         "preferred_date": o.preferred_date,
         "paid": o.paid,
+        "assigned_driver_id": o.assigned_driver_id,
+        "recipient_name": o.off_platform_recipient_name,
+        "recipient_phone": o.off_platform_recipient_phone,
+        "recipient_email": o.recipient_email,
+        "handover": handover_summary(o),
         "created_at": o.created_at.isoformat() if o.created_at else None
     } for o in orders]
 
@@ -539,12 +547,33 @@ async def track_order(tracking_code: str, db: AsyncSession = Depends(get_db)):
     )
     location = loc_result.scalar_one_or_none()
     
+    # Phase names/poll cadence used by the web tracking page
+    phase_map = {"nearby": "arriving", "approaching": "close", "en_route": "medium",
+                 "far": "far", "very_far": "very_far"}
+    poll_seconds = {"arriving": 30, "close": 60, "medium": 120, "far": 300, "very_far": 600}
+    phase = phase_map.get(location.phase) if location else None
+
+    driver_info = None
+    if order.assigned_driver_id:
+        driver = await db.get(User, order.assigned_driver_id)
+        if driver:
+            driver_info = {
+                "driver_name": (driver.full_name or "Driver").split(" ")[0],  # first name only (public page)
+                "name": " ".join(p for p in (driver.vehicle_make, driver.vehicle_model_name) if p) or None,
+                "type": driver.vehicle_type,
+            }
+    
     return {
+        "id": order.id,
         "tracking_code": order.tracking_code,
         "status": order.status,
         "order_type": order.order_type,
         "pickup_location": {"city": order.pickup_city, "state": order.pickup_state},
         "delivery_location": {"city": order.delivery_city, "state": order.delivery_state},
+        "pickup_city": order.pickup_city,
+        "pickup_state": order.pickup_state,
+        "delivery_city": order.delivery_city,
+        "delivery_state": order.delivery_state,
         "current_location": {
             "lat": location.lat,
             "lng": location.lng,
@@ -553,6 +582,13 @@ async def track_order(tracking_code: str, db: AsyncSession = Depends(get_db)):
             "distance_km": location.distance_to_destination,
             "eta_minutes": location.eta_minutes
         } if location else None,
+        "distance_km": round(location.distance_to_destination, 1) if location and location.distance_to_destination is not None else None,
+        "eta_minutes": location.eta_minutes if location else None,
+        "phase": phase,
+        "poll_interval": poll_seconds.get(phase, 60),
+        "asset": driver_info,
+        "pickup_verified": bool(order.pickup_verified),
+        "delivered_at": order.delivery_verified_at.isoformat() if order.delivery_verified_at else None,
         "created_at": order.created_at.isoformat() if order.created_at else None
     }
 

@@ -70,8 +70,26 @@ async def get_wallet(
     )
     transactions = result.scalars().all()
     
+    balance = user.wallet_balance or 0
+    min_balance = user.min_wallet_balance or 0
     return {
-        "balance": user.wallet_balance,
+        "balance": balance,
+        "available_balance": max(0, round(balance - min_balance, 2)),
+        "min_wallet_balance": min_balance,
+        "current_debt": user.current_debt or 0,
+        "debt_blocked": bool(user.debt_blocked),
+        "wallet_type": user.wallet_type or "standard",
+        "dva_details": {
+            "bank_name": user.dva_bank_name,
+            "account_number": user.dva_account_number,
+            "account_name": user.dva_account_name,
+        } if user.dva_account_number else None,
+        "bank_details": {
+            "bank_name": user.bank_name,
+            "bank_code": user.bank_code,
+            "account_number": user.bank_account_number,
+            "account_name": user.bank_account_name,
+        } if user.bank_account_number else None,
         "transactions": [{
             "id": t.id,
             "type": t.transaction_type,
@@ -420,6 +438,33 @@ async def _paystack_transfer_missing(transfer_ref: str, headers: dict) -> bool:
 
 # ── Bank details endpoint ──
 
+_BANKS_CACHE: dict = {"at": None, "banks": []}
+
+
+@router.get("/api/wallet/banks")
+async def list_banks(user: User = Depends(get_current_user)):
+    """Nigerian banks (name + Paystack code) for the bank-details form. Cached for 24h."""
+    now = datetime.now(timezone.utc)
+    if _BANKS_CACHE["at"] and now - _BANKS_CACHE["at"] < timedelta(hours=24) and _BANKS_CACHE["banks"]:
+        return {"banks": _BANKS_CACHE["banks"]}
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.get(
+                "https://api.paystack.co/bank?country=nigeria&perPage=200",
+                headers={"Authorization": f"Bearer {PAYSTACK_SECRET_KEY}"}
+            )
+            data = resp.json()
+    except Exception as e:
+        logger.warning(f"Bank list fetch failed: {e}")
+        data = {}
+    banks = [{"name": b.get("name"), "code": b.get("code")}
+             for b in (data.get("data") or []) if b.get("code") and b.get("active", True)]
+    if banks:
+        _BANKS_CACHE.update(at=now, banks=banks)
+    elif not _BANKS_CACHE["banks"]:
+        raise HTTPException(status_code=503, detail="Bank list unavailable. Please try again shortly.")
+    return {"banks": banks or _BANKS_CACHE["banks"]}
+
 
 @router.post("/api/wallet/bank-details")
 async def update_bank_details(
@@ -441,6 +486,7 @@ async def update_bank_details(
     user.bank_code = body.bank_code
     user.bank_account_number = body.account_number
     user.bank_account_name = verify_data["data"].get("account_name", "")
+    user.bank_name = next((b["name"] for b in _BANKS_CACHE["banks"] if b["code"] == body.bank_code), user.bank_name)
     user.paystack_recipient_code = None  # Reset — will be recreated on next withdrawal
     
     await db.commit()
@@ -449,7 +495,8 @@ async def update_bank_details(
         "status": "success",
         "account_name": user.bank_account_name,
         "account_number": user.bank_account_number,
-        "bank_code": user.bank_code
+        "bank_code": user.bank_code,
+        "bank_name": user.bank_name,
     }
 
 
