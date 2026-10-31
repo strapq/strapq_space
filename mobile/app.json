@@ -58,6 +58,7 @@
       ]
     ],
     "extra": {
+      "apiUrl": "",
       "eas": {
         "projectId": "your-project-id"
       }
