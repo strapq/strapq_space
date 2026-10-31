@@ -29,6 +29,8 @@ import SchedulesPage from "@/pages/SchedulesPage";
 import ManageSchedulesPage from "@/pages/ManageSchedulesPage";
 import BusinessPage from "@/pages/BusinessPage";
 import DevelopersPage from "@/pages/DevelopersPage";
+import ConfirmPage from "@/pages/ConfirmPage";
+import OrderRedirectPage from "@/pages/OrderRedirectPage";
 
 // Admin Pages
 import AdminOverviewPage from "@/pages/admin/AdminOverviewPage";
@@ -109,12 +111,14 @@ function AppRoutes() {
             <Route path="/track/:trackingCode" element={<TrackingPage />} />
             <Route path="/biz/:slug" element={<BusinessPage />} />
             <Route path="/developers" element={<DevelopersPage />} />
+            <Route path="/confirm/:token" element={<ConfirmPage />} />
             
             {/* Protected Routes */}
             <Route path="/dashboard" element={<ProtectedRoute><DashboardPage /></ProtectedRoute>} />
             <Route path="/assets" element={<ProtectedRoute><AssetsPage /></ProtectedRoute>} />
             <Route path="/orders" element={<ProtectedRoute><OrdersPage /></ProtectedRoute>} />
             <Route path="/orders/new" element={<ProtectedRoute><NewOrderPage /></ProtectedRoute>} />
+            <Route path="/orders/:orderId" element={<ProtectedRoute><OrderRedirectPage /></ProtectedRoute>} />
             <Route path="/api-keys" element={<ProtectedRoute><APIKeysPage /></ProtectedRoute>} />
             <Route path="/carrier-roster" element={<ProtectedRoute><CarrierRosterPage /></ProtectedRoute>} />
             <Route path="/partner-onboarding" element={<ProtectedRoute><PartnerOnboardingPage /></ProtectedRoute>} />

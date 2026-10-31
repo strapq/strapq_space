@@ -18,7 +18,8 @@ import {
     CheckCircle2,
     AlertCircle,
     MapPin,
-    Star
+    Star,
+    PackageCheck
 } from 'lucide-react';
 import { toast } from 'sonner';
 
@@ -178,6 +179,12 @@ export default function OrdersPage() {
                                                     <Badge variant="outline">
                                                         {order.order_type}
                                                     </Badge>
+                                                    {order.handover?.awaiting_vendor_confirmation && (
+                                                        <Badge className="bg-amber-100 text-amber-800 border border-amber-300 animate-pulse" data-testid="awaiting-pickup-badge">
+                                                            <PackageCheck className="w-3 h-3 mr-1" />
+                                                            Driver at pickup · {order.handover.pickup_driver_item_count} item(s)
+                                                        </Badge>
+                                                    )}
                                                 </div>
                                                 
                                                 <div className="flex items-center gap-6 text-sm">
@@ -232,9 +239,16 @@ export default function OrdersPage() {
                                                         </div>
                                                     )}
                                                     <Link to={`/track/${order.tracking_code}`}>
-                                                        <Button variant="outline" size="sm" className="rounded-sm">
-                                                            Track Order
-                                                        </Button>
+                                                        {order.handover?.awaiting_vendor_confirmation && isMerchant ? (
+                                                            <Button size="sm" className="rounded-sm bg-amber-500 hover:bg-amber-600 text-white" data-testid="confirm-pickup-link">
+                                                                <PackageCheck className="w-4 h-4 mr-1" />
+                                                                Confirm Pickup
+                                                            </Button>
+                                                        ) : (
+                                                            <Button variant="outline" size="sm" className="rounded-sm">
+                                                                Track Order
+                                                            </Button>
+                                                        )}
                                                     </Link>
                                                 </div>
                                             </div>

@@ -9,6 +9,8 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, Di
 import { Textarea } from '@/components/ui/textarea';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { AvailabilityCard } from '@/components/driver/AvailabilityCard';
+import { DriverHandoverActions } from '@/components/handover/DriverHandoverActions';
+import { usePublicConfig } from '@/hooks/usePublicConfig';
 import { 
     Package, 
     MapPin, 
@@ -76,6 +78,7 @@ const getCurrentPosition = () => new Promise((resolve, reject) => {
 
 export default function DriverAppPage() {
     const { user, logout } = useAuth();
+    const { require_delivery_code: requireCode } = usePublicConfig();
     const [activeTab, setActiveTab] = useState('pending');
     const [pendingJobs, setPendingJobs] = useState([]);
     const [activeJobs, setActiveJobs] = useState([]);
@@ -136,6 +139,11 @@ export default function DriverAppPage() {
     useEffect(() => {
         Promise.all([fetchAvailability(), fetchPendingJobs(), fetchJobs()]);
     }, [fetchAvailability, fetchPendingJobs, fetchJobs]);
+
+    // Keep the open job card in sync with the latest list (released jobs disappear)
+    useEffect(() => {
+        setSelectedJob((current) => current ? (activeJobs.find((j) => j.id === current.id) || null) : null);
+    }, [activeJobs]);
 
     // Available / New Trip / Offline — every "go available" captures a fresh GPS fix
     const changeAvailability = async (mode) => {
@@ -261,22 +269,17 @@ export default function DriverAppPage() {
         }
     };
 
-    // Update order status
-    const updateOrderStatus = async (orderId, newStatus) => {
-        try {
-            await axios.put(`${API}/orders/${orderId}/status?new_status=${newStatus}`);
-            fetchJobs();
+    // Handover callbacks (pickup count / delivery code / release live in DriverHandoverActions)
+    const refreshAfterHandover = () => {
+        fetchJobs();
+        fetchAvailability();
+    };
 
-            if (newStatus === 'delivered') {
-                setSelectedJob(null);
-                await fetchAvailability();
-                toast.success("Delivered! Tap 'Ready for New Trip' when you're set for the next job.");
-            } else {
-                toast.success(`Order marked as ${newStatus}`);
-            }
-        } catch (error) {
-            toast.error(error.response?.data?.detail || 'Failed to update status');
-        }
+    const onDelivered = async () => {
+        setSelectedJob(null);
+        fetchJobs();
+        await fetchAvailability();
+        toast.success("Tap 'Ready for New Trip' when you're set for the next job.");
     };
 
     if (loading) {
@@ -543,27 +546,25 @@ export default function DriverAppPage() {
                                         </span>
                                     </div>
 
+                                    {/* Handover: pickup count → delivery code, release before pickup */}
+                                    <DriverHandoverActions
+                                        job={selectedJob}
+                                        requireCode={requireCode}
+                                        onChanged={refreshAfterHandover}
+                                        onDelivered={onDelivered}
+                                    />
+
                                     {/* Action Buttons */}
                                     <div className="grid grid-cols-2 gap-3">
                                         {selectedJob.status === 'in_transit' && (
-                                            <>
-                                                <Button 
-                                                    variant="outline"
-                                                    className="rounded-sm"
-                                                    onClick={() => sendLocationUpdate(selectedJob.id)}
-                                                >
-                                                    <RefreshCw className="w-4 h-4 mr-2" />
-                                                    Update Location
-                                                </Button>
-                                                <Button 
-                                                    className="rounded-sm bg-green-600 hover:bg-green-700"
-                                                    onClick={() => updateOrderStatus(selectedJob.id, 'delivered')}
-                                                    data-testid="complete-delivery-btn"
-                                                >
-                                                    <CheckCircle2 className="w-4 h-4 mr-2" />
-                                                    Complete
-                                                </Button>
-                                            </>
+                                            <Button 
+                                                variant="outline"
+                                                className="rounded-sm col-span-2"
+                                                onClick={() => sendLocationUpdate(selectedJob.id)}
+                                            >
+                                                <RefreshCw className="w-4 h-4 mr-2" />
+                                                Update Location
+                                            </Button>
                                         )}
                                         {selectedJob.status === 'delivered' && selectedJob.driver_rating && (
                                             <div className="col-span-2 text-center py-2">

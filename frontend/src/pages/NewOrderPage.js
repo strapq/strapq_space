@@ -128,6 +128,17 @@ export default function NewOrderPage() {
         notes: '',
         payment_method: 'transfer',  // cash | transfer | online
         payment_bearer: 'sender',    // sender | recipient
+        recipient_name: '',          // who receives the goods (gets the delivery code)
+        recipient_phone: '',
+        recipient_email: '',
+    });
+
+    // Blank recipient fields → null (the API validates email format)
+    const orderPayload = () => ({
+        ...formData,
+        recipient_name: (formData.recipient_name || '').trim() || null,
+        recipient_phone: (formData.recipient_phone || '').trim() || null,
+        recipient_email: (formData.recipient_email || '').trim() || null,
     });
     
     const [slotReference, setSlotReference] = useState(null);
@@ -382,7 +393,7 @@ export default function NewOrderPage() {
         setDispatching(true);
         try {
             const response = await axios.post(`${API}/orders/auto-dispatch`, {
-                ...formData,
+                ...orderPayload(),
                 exclude_driver_ids: excludedDrivers,
             });
             setCreatedOrder(response.data);
@@ -400,7 +411,7 @@ export default function NewOrderPage() {
     const createOrder = async (withPayment = false) => {
         setLoading(true);
         try {
-            const response = await axios.post(`${API}/orders`, formData);
+            const response = await axios.post(`${API}/orders`, orderPayload());
             const order = response.data;
             setCreatedOrder(order);
             
@@ -678,6 +689,43 @@ export default function NewOrderPage() {
                                                 className="rounded-sm"
                                                 data-testid="delivery-address"
                                             />
+                                        </div>
+
+                                        {/* Recipient — receives the 6-digit delivery code */}
+                                        <div className="rounded-sm border border-dashed border-primary/30 bg-primary/5 p-4 space-y-3">
+                                            <div>
+                                                <Label className="text-sm font-medium">Recipient</Label>
+                                                <p className="text-xs text-muted-foreground">
+                                                    We send them a delivery code to give the driver at drop-off. Leave blank if you are receiving it yourself.
+                                                </p>
+                                            </div>
+                                            <div className="grid sm:grid-cols-3 gap-3">
+                                                <Input
+                                                    placeholder="Full name"
+                                                    value={formData.recipient_name}
+                                                    onChange={(e) => setFormData({ ...formData, recipient_name: e.target.value })}
+                                                    className="rounded-sm bg-background"
+                                                    maxLength={255}
+                                                    data-testid="recipient-name"
+                                                />
+                                                <Input
+                                                    type="tel"
+                                                    placeholder="Phone"
+                                                    value={formData.recipient_phone}
+                                                    onChange={(e) => setFormData({ ...formData, recipient_phone: e.target.value })}
+                                                    className="rounded-sm bg-background"
+                                                    maxLength={30}
+                                                    data-testid="recipient-phone"
+                                                />
+                                                <Input
+                                                    type="email"
+                                                    placeholder="Email (for the code)"
+                                                    value={formData.recipient_email}
+                                                    onChange={(e) => setFormData({ ...formData, recipient_email: e.target.value })}
+                                                    className="rounded-sm bg-background"
+                                                    data-testid="recipient-email"
+                                                />
+                                            </div>
                                         </div>
                                     </div>
                                 )}

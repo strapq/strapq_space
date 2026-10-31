@@ -4,7 +4,7 @@ import axios from 'axios';
 import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
-import { QRHandshakeDialog, QRCodeDisplay } from '@/components/QRHandshake';
+import { HandoverPanel } from '@/components/handover/HandoverPanel';
 import { useAuth } from '@/contexts/AuthContext';
 import { 
     Package, 
@@ -17,11 +17,8 @@ import {
     AlertCircle,
     Navigation,
     Phone,
-    User,
-    QrCode,
-    ScanLine
+    User
 } from 'lucide-react';
-import { toast } from 'sonner';
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 
@@ -74,18 +71,15 @@ export default function TrackingPage() {
     const { trackingCode } = useParams();
     const { user } = useAuth();
     const [tracking, setTracking] = useState(null);
-    const [qrCodes, setQrCodes] = useState(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
     const [pollInterval, setPollInterval] = useState(30000); // Default 30s
     const pollTimerRef = useRef(null);
     const [lastUpdate, setLastUpdate] = useState(null);
-    const [qrDialogOpen, setQrDialogOpen] = useState(false);
-    const [qrCodeType, setQrCodeType] = useState('pickup');
 
     const fetchTracking = useCallback(async () => {
         try {
-            const response = await axios.get(`${API}/orders/track/${trackingCode}/live`);
+            const response = await axios.get(`${API}/track/${trackingCode}`);
             setTracking(response.data);
             setLastUpdate(new Date());
             
@@ -107,27 +101,10 @@ export default function TrackingPage() {
         }
     }, [trackingCode, pollInterval]); // eslint-disable-line react-hooks/exhaustive-deps
 
-    const fetchQRCodes = useCallback(async () => {
-        if (!tracking?.id) return;
-        try {
-            const response = await axios.get(`${API}/orders/${tracking.id}/qr-codes`);
-            setQrCodes(response.data);
-        } catch (err) {
-            console.error('QR codes fetch error:', err);
-        }
-    }, [tracking?.id]);
-
     useEffect(() => {
         fetchTracking();
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
-
-    // Fetch QR codes when tracking data is available
-    useEffect(() => {
-        if (tracking?.id && user) {
-            fetchQRCodes();
-        }
-    }, [tracking?.id, user, fetchQRCodes]);
 
     // Adaptive polling
     useEffect(() => {
@@ -142,17 +119,6 @@ export default function TrackingPage() {
             };
         }
     }, [tracking?.status, pollInterval, fetchTracking]);
-
-    const handleQRVerified = () => {
-        fetchTracking();
-        fetchQRCodes();
-        toast.success('Verification successful!');
-    };
-
-    const openQRScanner = (type) => {
-        setQrCodeType(type);
-        setQrDialogOpen(true);
-    };
 
     if (loading) {
         return (
@@ -374,96 +340,9 @@ export default function TrackingPage() {
                             </div>
                         )}
 
-                        {/* QR Verification Section */}
-                        {user && qrCodes && (tracking?.status === 'matched' || tracking?.status === 'in_transit') && (
-                            <div className="border rounded-sm p-4 mb-6 bg-gradient-to-r from-primary/5 to-transparent">
-                                <h4 className="font-medium mb-3 flex items-center gap-2">
-                                    <QrCode className="w-5 h-5 text-primary" />
-                                    QR Verification
-                                </h4>
-                                <p className="text-sm text-muted-foreground mb-4">
-                                    Use QR codes to verify pickup and delivery handoffs
-                                </p>
-                                
-                                <div className="grid sm:grid-cols-2 gap-4">
-                                    {/* Pickup Verification */}
-                                    <div className={`border rounded-sm p-4 ${qrCodes.pickup.verified ? 'bg-green-50 border-green-200' : 'bg-white'}`}>
-                                        <div className="flex items-center justify-between mb-2">
-                                            <span className="text-sm font-medium">Pickup</span>
-                                            {qrCodes.pickup.verified ? (
-                                                <Badge variant="secondary" className="bg-green-100 text-green-700">
-                                                    <CheckCircle2 className="w-3 h-3 mr-1" />
-                                                    Verified
-                                                </Badge>
-                                            ) : (
-                                                <Badge variant="outline">Pending</Badge>
-                                            )}
-                                        </div>
-                                        {qrCodes.pickup.verified ? (
-                                            <p className="text-xs text-muted-foreground">
-                                                Verified at {new Date(qrCodes.pickup.verified_at).toLocaleString()}
-                                            </p>
-                                        ) : (
-                                            <div className="space-y-2">
-                                                <div className="text-center p-3 bg-secondary rounded">
-                                                    <code className="font-mono text-lg font-bold tracking-widest">
-                                                        {qrCodes.pickup.code}
-                                                    </code>
-                                                </div>
-                                                <Button 
-                                                    size="sm" 
-                                                    variant="outline"
-                                                    className="w-full rounded-sm"
-                                                    onClick={() => openQRScanner('pickup')}
-                                                    data-testid="scan-pickup-btn"
-                                                >
-                                                    <ScanLine className="w-4 h-4 mr-2" />
-                                                    Scan to Verify
-                                                </Button>
-                                            </div>
-                                        )}
-                                    </div>
-
-                                    {/* Delivery Verification */}
-                                    <div className={`border rounded-sm p-4 ${qrCodes.delivery.verified ? 'bg-green-50 border-green-200' : 'bg-white'}`}>
-                                        <div className="flex items-center justify-between mb-2">
-                                            <span className="text-sm font-medium">Delivery</span>
-                                            {qrCodes.delivery.verified ? (
-                                                <Badge variant="secondary" className="bg-green-100 text-green-700">
-                                                    <CheckCircle2 className="w-3 h-3 mr-1" />
-                                                    Verified
-                                                </Badge>
-                                            ) : (
-                                                <Badge variant="outline">Pending</Badge>
-                                            )}
-                                        </div>
-                                        {qrCodes.delivery.verified ? (
-                                            <p className="text-xs text-muted-foreground">
-                                                Verified at {new Date(qrCodes.delivery.verified_at).toLocaleString()}
-                                            </p>
-                                        ) : (
-                                            <div className="space-y-2">
-                                                <div className="text-center p-3 bg-secondary rounded">
-                                                    <code className="font-mono text-lg font-bold tracking-widest">
-                                                        {qrCodes.delivery.code}
-                                                    </code>
-                                                </div>
-                                                <Button 
-                                                    size="sm" 
-                                                    variant="outline"
-                                                    className="w-full rounded-sm"
-                                                    onClick={() => openQRScanner('delivery')}
-                                                    disabled={!qrCodes.pickup.verified}
-                                                    data-testid="scan-delivery-btn"
-                                                >
-                                                    <ScanLine className="w-4 h-4 mr-2" />
-                                                    {qrCodes.pickup.verified ? 'Scan to Verify' : 'Verify Pickup First'}
-                                                </Button>
-                                            </div>
-                                        )}
-                                    </div>
-                                </div>
-                            </div>
+                        {/* Secure handover (pickup count + delivery code) for logged-in parties */}
+                        {user && tracking?.id && (
+                            <HandoverPanel orderId={tracking.id} onChanged={fetchTracking} />
                         )}
 
                         {/* Order Details */}
@@ -523,17 +402,6 @@ export default function TrackingPage() {
                     </Link>
                 </div>
             </div>
-
-            {/* QR Scanner Dialog */}
-            {tracking?.id && (
-                <QRHandshakeDialog
-                    open={qrDialogOpen}
-                    onOpenChange={setQrDialogOpen}
-                    orderId={tracking.id}
-                    codeType={qrCodeType}
-                    onVerified={handleQRVerified}
-                />
-            )}
         </div>
     );
 }
