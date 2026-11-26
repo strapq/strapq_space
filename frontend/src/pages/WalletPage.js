@@ -22,7 +22,8 @@ const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 
 const MIN_WITHDRAWAL = 500;   // mirrors routers/wallet.py
 const MIN_TOPUP = 100;
-const CREDIT_TYPES = new Set(['topup', 'dva_deposit', 'withdrawal_refund', 'credit', 'refund', 'earning', 'payout']);
+const CREDIT_TYPES = new Set(['topup', 'dva_deposit', 'withdrawal_refund', 'credit', 'refund', 'earning', 'payout',
+    'commission_refund', 'storage_rent_income']);
 
 const TX_LABELS = {
     topup: 'Card top-up',
@@ -32,6 +33,10 @@ const TX_LABELS = {
     commission_deduct: 'Commission',
     debt_recovery: 'Debt recovery',
     debit: 'Debit',
+    storage_subscription: 'Storage subscription',
+    commission_refund: 'Commission refunded',
+    storage_rent_payment: 'Storage rent paid',
+    storage_rent_income: 'Storage rent received',
 };
 
 const naira = (n) => (Number(n) || 0).toLocaleString('en-NG', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -50,6 +55,21 @@ export default function WalletPage() {
     const [topupOpen, setTopupOpen] = useState(false);
     const [topupAmount, setTopupAmount] = useState('');
     const [toppingUp, setToppingUp] = useState(false);
+    const [creatingDva, setCreatingDva] = useState(false);
+
+    // Personal bank account number (Paystack DVA) — transfers to it top up the wallet
+    const createDva = async () => {
+        setCreatingDva(true);
+        try {
+            await axios.post(`${API}/wallet/dva`);
+            toast.success('Your strapQ account number is ready');
+            fetchData();
+        } catch (error) {
+            toast.error(apiError(error, 'Could not create your account number'));
+        } finally {
+            setCreatingDva(false);
+        }
+    };
 
     const fetchData = useCallback(async () => {
         try {
@@ -242,6 +262,23 @@ export default function WalletPage() {
                         </CardContent>
                     </Card>
                 </div>
+
+                {!dva && (
+                    <Card data-testid="dva-missing">
+                        <CardContent className="pt-6 flex flex-wrap items-center justify-between gap-3">
+                            <div className="flex gap-3">
+                                <Landmark className="w-5 h-5 text-primary mt-0.5" />
+                                <div className="text-sm">
+                                    <p className="font-medium">Get your strapQ account number</p>
+                                    <p className="text-muted-foreground">A personal bank account (via Paystack) — any transfer to it tops up your wallet instantly.</p>
+                                </div>
+                            </div>
+                            <Button onClick={createDva} disabled={creatingDva} className="rounded-sm" data-testid="create-dva-btn">
+                                {creatingDva ? <Loader2 className="w-4 h-4 mr-2 animate-spin" /> : null}Create account number
+                            </Button>
+                        </CardContent>
+                    </Card>
+                )}
 
                 {/* DVA Details */}
                 {dva && (

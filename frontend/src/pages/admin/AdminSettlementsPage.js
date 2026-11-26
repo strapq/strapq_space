@@ -100,7 +100,7 @@ export default function AdminSettlementsPage() {
                         <div className="text-sm">
                             <p className="font-medium text-foreground">Settlement Policy</p>
                             <p className="text-muted-foreground mt-0.5">
-                                StrapQ deducts its 2% commission within <strong>24 hours</strong> of delivery confirmation.
+                                strapQ deducts its 2% commission from the driver's wallet <strong>when the job is accepted</strong> (refunded if released or cancelled before pickup).
                                 Providers must withdraw remaining funds within <strong>7 days</strong>. 
                                 After 7 days, orders are flagged as overdue and require manual reconciliation.
                                 StrapQ is not obligated to pay the full amount for overdue settlements.

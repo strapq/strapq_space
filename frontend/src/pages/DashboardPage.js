@@ -2,6 +2,7 @@ import { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import axios from 'axios';
 import { DashboardLayout } from '@/components/layout/DashboardLayout';
+import { IncomingDeliveries } from '@/components/IncomingDeliveries';
 import { useAuth } from '@/contexts/AuthContext';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -25,7 +26,10 @@ import {
     BarChart3,
     Activity,
     MapPin,
-    Percent
+    Percent,
+    Wallet,
+    Copy,
+    Plus
 } from 'lucide-react';
 import { toast } from 'sonner';
 
@@ -42,12 +46,15 @@ const formatNaira = (amount) => {
 const COLORS = ['#0952b5', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6'];
 
 export default function DashboardPage() {
-    const { user, isMerchant } = useAuth();
+    const { user } = useAuth();
+    // Senders = businesses and individuals; the provider view returns in launch Phase 2
+    const isPersonal = user?.active_role === 'basic';
+    const isMerchant = ['merchant', 'basic'].includes(user?.active_role);
     const [stats, setStats] = useState(null);
     const [analytics, setAnalytics] = useState(null);
     const [trends, setTrends] = useState([]);
     const [topRoutes, setTopRoutes] = useState([]);
-    const [prompts, setPrompts] = useState([]);
+    const [walletData, setWalletData] = useState(null);
     const [loading, setLoading] = useState(true);
     const [activeTab, setActiveTab] = useState('overview');
 
@@ -57,18 +64,18 @@ export default function DashboardPage() {
 
     const fetchData = async () => {
         try {
-            const [statsRes, promptsRes, analyticsRes, trendsRes, routesRes] = await Promise.all([
+            const [statsRes, analyticsRes, trendsRes, routesRes, walletRes] = await Promise.all([
                 axios.get(`${API}/dashboard/stats`),
-                axios.get(`${API}/prompts`).catch(() => ({ data: { prompts: [] } })),
                 axios.get(`${API}/analytics/overview`).catch(() => ({ data: null })),
                 axios.get(`${API}/analytics/trends?days=30`).catch(() => ({ data: { trends: [] } })),
-                axios.get(`${API}/analytics/top-routes`).catch(() => ({ data: { top_routes: [] } }))
+                axios.get(`${API}/analytics/top-routes`).catch(() => ({ data: { top_routes: [] } })),
+                axios.get(`${API}/wallet`).catch(() => ({ data: null }))
             ]);
             setStats(statsRes.data);
-            setPrompts(promptsRes.data.prompts || []);
             setAnalytics(analyticsRes.data);
             setTrends(trendsRes.data.trends || []);
             setTopRoutes(routesRes.data.top_routes || []);
+            if (walletRes?.data) setWalletData(walletRes.data);
         } catch (error) {
             console.error('Error fetching dashboard data:', error);
             toast.error('Failed to load dashboard data');
@@ -107,7 +114,7 @@ export default function DashboardPage() {
                 <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
                     <div>
                         <h1 className="font-heading font-bold text-2xl sm:text-3xl" data-testid="dashboard-title">
-                            {isMerchant ? 'Merchant Dashboard' : 'Provider Dashboard'}
+                            {isPersonal ? 'My Deliveries' : isMerchant ? 'Business Dashboard' : 'Provider Dashboard'}
                         </h1>
                         <p className="text-muted-foreground mt-1">
                             Welcome back, {user?.full_name}
@@ -117,7 +124,7 @@ export default function DashboardPage() {
                         <Link to="/orders/new">
                             <Button className="rounded-sm" data-testid="new-order-btn">
                                 <Package className="w-4 h-4 mr-2" />
-                                New Order
+                                {isPersonal ? 'Send a Package' : 'New Delivery'}
                             </Button>
                         </Link>
                     ) : (
@@ -130,44 +137,7 @@ export default function DashboardPage() {
                     )}
                 </div>
 
-                {/* Smart Prompts */}
-                <div className="space-y-3">
-                    {prompts.length > 0 ? prompts.slice(0, 2).map((prompt) => (
-                        <Link 
-                            key={prompt.id}
-                            to={prompt.action || '/dashboard'}
-                            className={`smart-prompt ${isMerchant ? 'merchant' : 'provider'} bg-card border rounded-sm p-4 flex items-center gap-4 no-underline text-foreground hover:border-primary/40 transition-colors`}
-                            data-testid="smart-prompt"
-                        >
-                            <div className={`w-10 h-10 rounded-sm flex items-center justify-center ${isMerchant ? 'bg-blue-100' : 'bg-emerald-100'}`}>
-                                <Zap className={`w-5 h-5 ${isMerchant ? 'text-blue-600' : 'text-emerald-600'}`} />
-                            </div>
-                            <div className="flex-1">
-                                <p className="font-medium">{prompt.text}</p>
-                            </div>
-                            <ArrowRight className="w-4 h-4 text-muted-foreground" />
-                        </Link>
-                    )) : (
-                        <div className={`bg-card border rounded-sm p-4 flex items-center gap-4`}>
-                            <div className={`w-10 h-10 rounded-sm flex items-center justify-center ${isMerchant ? 'bg-blue-100' : 'bg-emerald-100'}`}>
-                                <Zap className={`w-5 h-5 ${isMerchant ? 'text-blue-600' : 'text-emerald-600'}`} />
-                            </div>
-                            <div className="flex-1">
-                                <p className="font-medium">
-                                    {isMerchant 
-                                        ? 'Ready to move goods? Create your first delivery order to get matched with providers.'
-                                        : 'List your assets to start receiving delivery requests from merchants.'
-                                    }
-                                </p>
-                            </div>
-                            <Link to={isMerchant ? '/orders/new' : '/assets'}>
-                                <Button variant="ghost" size="sm" className="rounded-sm">
-                                    <ArrowRight className="w-4 h-4" />
-                                </Button>
-                            </Link>
-                        </div>
-                    )}
-                </div>
+                <IncomingDeliveries />
 
                 {/* Dashboard Tabs */}
                 <Tabs value={activeTab} onValueChange={setActiveTab}>
@@ -183,7 +153,49 @@ export default function DashboardPage() {
                     </TabsList>
 
                     {/* Overview Tab */}
-                    <TabsContent value="overview" className="mt-6 space-y-8">
+                    <TabsContent value="overview" className="mt-6 space-y-6">
+                        {/* Wallet Card */}
+                        <Card className="rounded-sm border-primary/20 bg-gradient-to-r from-primary/5 via-background to-background">
+                            <CardContent className="p-5">
+                                <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+                                    <div className="flex items-start sm:items-center gap-4">
+                                        <div className="w-12 h-12 rounded-sm bg-primary/10 flex items-center justify-center shrink-0">
+                                            <Wallet className="w-6 h-6 text-primary" />
+                                        </div>
+                                        <div>
+                                            <div className="text-xs uppercase tracking-wider font-semibold text-muted-foreground flex items-center gap-2">
+                                                <span>strapQ Wallet</span>
+                                                <Badge variant="secondary" className="text-[10px] font-normal">Active</Badge>
+                                            </div>
+                                            <div className="font-heading font-bold text-2xl sm:text-3xl text-foreground mt-0.5">
+                                                {formatNaira(walletData?.balance ?? stats?.wallet_balance ?? 0)}
+                                            </div>
+                                            <div className="text-xs text-muted-foreground mt-0.5">
+                                                Available: {formatNaira(walletData?.available_balance ?? stats?.wallet_balance ?? 0)}
+                                                {walletData?.dva_details?.account_number && (
+                                                    <span className="ml-2 inline-flex items-center gap-1 font-mono text-[11px] bg-muted px-1.5 py-0.5 rounded">
+                                                        DVA: {walletData.dva_details.bank_name} · {walletData.dva_details.account_number}
+                                                    </span>
+                                                )}
+                                            </div>
+                                        </div>
+                                    </div>
+                                    <div className="flex items-center gap-2 shrink-0">
+                                        <Link to="/wallet">
+                                            <Button size="sm" className="rounded-sm h-9">
+                                                <Plus className="w-4 h-4 mr-1.5" /> Top up
+                                            </Button>
+                                        </Link>
+                                        <Link to="/wallet">
+                                            <Button variant="outline" size="sm" className="rounded-sm h-9">
+                                                Manage Wallet <ArrowRight className="w-3.5 h-3.5 ml-1.5" />
+                                            </Button>
+                                        </Link>
+                                    </div>
+                                </div>
+                            </CardContent>
+                        </Card>
+
                         {/* Stats Grid */}
                         {isMerchant ? (
                             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">

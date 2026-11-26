@@ -1,156 +1,175 @@
 # /app/backend/routers/admin_verification.py
-# Auto-extracted from server.py — Admin endpoints
+# strapQ admin review of identity verification (KYC).
+#
+#   GET  /api/admin/verifications?status_filter=under_review|changes_requested|rejected|verified|suspended|all
+#   GET  /api/admin/verifications/{user_id}
+#   POST /api/admin/verifications/{user_id}/review
+#        {action: approve | reject | request_changes | suspend, reject_reason?, checklist?: {key: true}}
+#
+# Rules:
+#   - approve: the user must have submitted (under_review) a COMPLETE file for their profile, and the
+#     admin must tick every checklist item for that profile (name matches NIN, face matches ID, …)
+#   - an admin can never review their own verification
+#   - reject / request_changes / suspend need a reason the user will see
+#   - every view and decision is written to the admin activity log
 
-from fastapi import APIRouter, HTTPException, Depends, Query, Header, Request
-from typing import List, Optional, Dict, Any
-from datetime import datetime, timezone, timedelta
-from sqlalchemy import select, update, delete, and_, or_, func
+from datetime import datetime, timezone
+from typing import Optional, Dict
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from pydantic import BaseModel, Field
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
-import logging
 
 from database import get_db
-from models import (
-    User, Asset, Order, APIKey, Payment, PushSubscription, MobileDevice,
-    OrderLocation, LogisticsPartner, PartnerConnection, WalletTransaction,
-    StorageBooking, AssetType, AssetStatus, OrderStatus, OrderType,
-    TrustTier, PricingModel, RoutingPriority, DeliveryCostBearer,
-    PriceAlert, EcommerceIntegration, EcommerceVendor, EcommerceOrder,
-    ChatMessage, DeliveryConfirmToken, AssetDocument, IoTSensorReading,
-    AssetStaff, PriceNegotiation,
-    DeliverySchedule, ScheduleBooking
-)
-from dependencies import (
-    get_current_user, verify_api_key, build_user_response,
-    create_access_token, hash_password, verify_password,
-    generate_tracking_code, generate_api_key_value, generate_slug,
-    calculate_distance, calculate_storage_slots,
-    get_slot_reference, notify_user,
-    SLOT_MATRIX, VISUAL_PROXY_OPTIONS
-)
-from schemas import *
-from config import (
-    SECRET_KEY, ALGORITHM, ACCESS_TOKEN_EXPIRE_HOURS,
-    PAYSTACK_SECRET_KEY, PAYSTACK_PUBLIC_KEY,
-    VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, VAPID_SUBJECT,
-    logger
-)
-from services.trust_tier import (
-    evaluate_trust_tier, get_user_stats, compute_tier_for_role,
-    TIER_ORDER, TIER_LABELS, TIER_COLOURS
-)
-from services.commission import (
-    create_dva_for_user, check_wallet_for_job, deduct_commission
-)
+from dependencies import require_admin, notify_user
+from models import User
+from services import kyc
+from services.audit import record
+
+router = APIRouter(tags=["Admin"])
+
+STATUSES = ("under_review", "changes_requested", "rejected", "verified", "suspended", "pending")
 
 
-router = APIRouter(tags=['Admin'])
+def _iso(dt):
+    return dt.isoformat() if dt else None
 
-# ==================== ADMIN VERIFICATION REVIEW ====================
+
+def _summary(u: User) -> dict:
+    profile = u.kyc_profile or kyc.profile_for(u)
+    return {
+        "id": u.id, "full_name": u.full_name, "email": u.email, "phone": u.phone,
+        "role": u.active_role, "driver_type": u.driver_type, "business_name": u.business_name,
+        "profile": profile, "profile_label": kyc.PROFILE_LABELS.get(profile, profile),
+        "verification_status": u.verification_status,
+        "submitted_at": _iso(u.verification_submitted_at),
+        "reviewed_at": _iso(u.verification_reviewed_at),
+        "reject_reason": u.verification_reject_reason,
+    }
+
+
+def _detail(u: User) -> dict:
+    profile = u.kyc_profile or kyc.profile_for(u)
+    return {
+        **_summary(u),
+        "fields": kyc.admin_view(u, profile),
+        "checklist": kyc.checklist(profile),
+        "approved_checklist": u.kyc_checklist,
+        "account_name": u.full_name,
+    }
+
 
 @router.get("/api/admin/verifications")
 async def admin_get_verification_queue(
-    status_filter: Optional[str] = "under_review",
-    user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db)
+    request: Request,
+    status_filter: Optional[str] = Query("under_review"),
+    admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
 ):
-    """Admin: Get users awaiting verification review."""
-    if "admin" not in (user.roles or []):
-        raise HTTPException(status_code=403, detail="Admin access required")
-    
-    query = select(User).where(User.verification_status == status_filter)
+    """Queue with every document (short-lived signed URLs) — each view is logged."""
+    q = select(User)
     if status_filter == "all":
-        query = select(User).where(User.verification_status != "pending")
-    
-    result = await db.execute(query.order_by(User.verification_submitted_at.desc()))
-    users = result.scalars().all()
+        q = q.where(User.verification_status.in_(STATUSES[:-1]))
+    elif status_filter in STATUSES:
+        q = q.where(User.verification_status == status_filter)
+    else:
+        raise HTTPException(status_code=422, detail=f"status_filter must be one of {list(STATUSES)} or 'all'")
+    users = (await db.execute(q.order_by(User.verification_submitted_at.desc()).limit(200))).scalars().all()
+    users = [u for u in users if (u.kyc_profile or kyc.profile_for(u)) != "personal"]
+    record(db, admin, "kyc.view_queue", summary=f"Viewed KYC queue ({status_filter}, {len(users)} records)",
+           meta={"filter": status_filter, "user_ids": [u.id for u in users][:200]}, request=request)
+    await db.commit()
+    return {"verifications": [_detail(u) for u in users], "count": len(users)}
 
-    # Private docs are stored as "private:<key>" refs — resolve to short-lived signed URLs
-    def _safe_signed(url, resource_type="image"):
-        from services.storage_service import resolve_url
-        return resolve_url(url)
 
-    return {"verifications": [{
-        "id": u.id,
-        "full_name": u.full_name,
-        "email": u.email,
-        "role": u.active_role,
-        "driver_type": u.driver_type,
-        "verification_status": u.verification_status,
-        "submitted_at": u.verification_submitted_at.isoformat() if u.verification_submitted_at else None,
-        "documents": {
-            "director_name": u.director_name,
-            "nin_number": u.nin_number,
-            "nin_doc_url": _safe_signed(u.nin_doc_url),
-            "cac_number": u.cac_number,
-            "licence_number": u.licence_number,
-            "selfie_photo_url": _safe_signed(u.selfie_photo_url),
-            "selfie_liveness_passed": u.selfie_liveness_passed,
-        }
-    } for u in users]}
+@router.get("/api/admin/verifications/{user_id}")
+async def admin_get_verification(user_id: str, request: Request, admin: User = Depends(require_admin),
+                                 db: AsyncSession = Depends(get_db)):
+    target = await db.get(User, user_id)
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found")
+    record(db, admin, "kyc.view", target_type="user", target_id=target.id,
+           summary=f"Viewed KYC documents of {target.email}", request=request)
+    await db.commit()
+    return _detail(target)
+
+
+class VerificationReview(BaseModel):
+    action: str = Field(..., pattern="^(approve|reject|request_changes|partial_approve|suspend)$")
+    reject_reason: Optional[str] = Field(None, max_length=2000)
+    checklist: Optional[Dict[str, bool]] = None
 
 
 @router.post("/api/admin/verifications/{user_id}/review")
 async def admin_review_verification(
     user_id: str,
-    body: AdminVerificationAction,
-    user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db)
+    body: VerificationReview,
+    request: Request,
+    admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
 ):
-    """Admin: Approve, reject, or partially approve a user's verification."""
-    if "admin" not in (user.roles or []):
-        raise HTTPException(status_code=403, detail="Admin access required")
-    
     target = await db.get(User, user_id)
     if not target:
         raise HTTPException(status_code=404, detail="User not found")
-    
+    if target.id == admin.id:
+        raise HTTPException(status_code=403, detail="You can't review your own verification — ask another admin.")
+
+    profile = target.kyc_profile or kyc.profile_for(target)
+    action = "request_changes" if body.action == "partial_approve" else body.action
+    reason = (body.reject_reason or "").strip() or None
     now = datetime.now(timezone.utc)
-    
-    if body.action == "approve":
+
+    if action == "approve":
+        if target.verification_status != "under_review":
+            raise HTTPException(status_code=409, detail=f"Nothing to approve — status is '{target.verification_status}'.")
+        # Re-check the file against today's rules (e.g. camera-only photos)
+        problems = kyc.apply_submission(target, profile, {})
+        if problems:
+            raise HTTPException(status_code=409, detail={
+                "code": "kyc_incomplete", "problems": problems,
+                "message": "The submission is incomplete — request changes instead: " + "; ".join(problems)})
+        required = [c["key"] for c in kyc.checklist(profile)]
+        ticked = body.checklist or {}
+        unticked = [k for k in required if ticked.get(k) is not True]
+        if unticked:
+            raise HTTPException(status_code=422, detail={
+                "code": "checklist_incomplete", "unticked": unticked,
+                "message": "Confirm every check before approving: " + "; ".join(kyc.CHECKS[k] for k in unticked)})
         target.verification_status = "verified"
         target.kyc_verified = True
         target.identity_verified = True
-        target.verification_reviewed_at = now
-        target.verification_reviewed_by = user.id
+        if profile == "driver":
+            target.driver_licence_verified = True
+        target.selfie_verified = bool(target.selfie_photo_url)
         target.verification_reject_reason = None
-        
-        await notify_user(user_id, "Verification Approved! ✅",
-            "Your identity has been verified. You now have full access.",
-            "/dashboard", db)
-    
-    elif body.action == "reject":
-        if not body.reject_reason:
-            raise HTTPException(status_code=400, detail="Rejection reason is required")
-        
-        target.verification_status = "rejected"
-        target.verification_reviewed_at = now
-        target.verification_reviewed_by = user.id
-        target.verification_reject_reason = body.reject_reason
-        
-        await notify_user(user_id, "Verification Update ⚠️",
-            f"Your verification was not approved: {body.reject_reason}. Please re-submit.",
-            "/verification", db)
-    
-    elif body.action == "partial_approve":
-        target.verification_status = "under_review"  # Stays in review
-        target.verification_reviewed_at = now
-        target.verification_reviewed_by = user.id
-        target.verification_reject_reason = body.reject_reason  # What needs fixing
-        
-        await notify_user(user_id, "Verification Partially Approved",
-            f"Some documents need attention: {body.reject_reason}",
-            "/verification", db)
-    
-    else:
-        raise HTTPException(status_code=400, detail="Invalid action. Use: approve, reject, partial_approve")
-    
+        target.kyc_checklist = {**{k: True for k in required}, "_by": admin.id, "_at": now.isoformat()}
+        title, msg, link = ("Verification approved ✅",
+                            "Your identity has been verified. You now have full access.", "/dashboard")
+    elif action in ("reject", "request_changes", "suspend"):
+        if not reason:
+            raise HTTPException(status_code=400, detail="Tell the user what's wrong (reason is required).")
+        target.verification_status = {"reject": "rejected", "request_changes": "changes_requested",
+                                      "suspend": "suspended"}[action]
+        target.verification_reject_reason = reason
+        target.kyc_checklist = None
+        if action == "suspend":
+            target.kyc_verified = False
+            target.identity_verified = False
+        title, msg, link = {
+            "reject": ("Verification not approved", f"{reason} Please submit again.", "/verification"),
+            "request_changes": ("Please update your verification", f"{reason}", "/verification"),
+            "suspend": ("Account suspended", f"{reason} Contact support if you think this is a mistake.", "/support"),
+        }[action]
+    else:  # pragma: no cover — pattern-validated
+        raise HTTPException(status_code=400, detail="Invalid action")
+
+    target.verification_reviewed_at = now
+    target.verification_reviewed_by = admin.id
+    record(db, admin, f"kyc.{action}", target_type="user", target_id=target.id,
+           summary=f"{admin.email} → {action} for {target.email} ({profile})",
+           meta={"reason": reason, "checklist": target.kyc_checklist, "profile": profile}, request=request)
     await db.commit()
-    
-    return {
-        "status": target.verification_status,
-        "user_id": user_id,
-        "action": body.action,
-        "reviewed_at": now.isoformat()
-    }
-
-
+    await notify_user(target.id, title, msg, link, db)
+    return {"status": target.verification_status, "user_id": target.id, "action": action,
+            "reviewed_at": now.isoformat()}

@@ -24,10 +24,24 @@ import {
     CreditCard,
     Star,
     MapPin,
-    Sparkles
+    Sparkles,
+    Building2,
+    DollarSign,
+    Calculator,
+    LocateFixed,
+    Bike
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { DriverRecommendationList, DriverOffersPanel } from '@/components/orders/DriverRecommendations';
+import { Switch } from '@/components/ui/switch';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { useFeatures } from '@/hooks/usePublicConfig';
+import { apiError } from '@/lib/apiError';
+import { NIGERIAN_STATES } from '@/lib/nigeria';
+import { VehicleTypePicker } from '@/components/VehicleTypePicker';
+import { ItemPhotoInput } from '@/components/orders/ItemPhotoInput';
+import { WhatsAppShareButton } from '@/components/orders/WhatsAppShareButton';
+import { RecipientSection } from '@/components/orders/RecipientSection';
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 
@@ -99,9 +113,25 @@ const formatNaira = (amount) => {
     }).format(amount);
 };
 
+// 0.1 → "100 m", 5 → "5 km"
+const formatRadius = (km) => (km < 1 ? `${Math.round(km * 1000)} m` : `${km % 1 === 0 ? km : km.toFixed(1)} km`);
+
 export default function NewOrderPage() {
     const navigate = useNavigate();
     const { user } = useAuth();
+    const features = useFeatures();
+    // Businesses must be verified before sending (individuals don't need to be)
+    const needsVerification = user?.active_role === 'merchant' && user?.verification_status !== 'verified';
+    const handleOrderError = (error, fallback) => {
+        const detail = error?.response?.data?.detail;
+        if (detail?.code === 'verification_required') {
+            toast.error(detail.message);
+            navigate('/verification');
+            return;
+        }
+        toast.error(apiError(error, fallback));
+    };          // launch-phase flags (providers / storage are Phase 2)
+    const [locating, setLocating] = useState(false);
     const [step, setStep] = useState(1);
     const [loading, setLoading] = useState(false);
     const [matchLoading, setMatchLoading] = useState(false);
@@ -114,13 +144,20 @@ export default function NewOrderPage() {
     const [excludedDrivers, setExcludedDrivers] = useState([]); // removed by the merchant
     const [removingDriverId, setRemovingDriverId] = useState(null);
     const [dispatching, setDispatching] = useState(false);
+    const [keepSearching, setKeepSearching] = useState(true); // order.auto_dispatch
     const isDeliveryFlow = matchMeta?.type === 'driver_scored';
+
+    const [logisticsPartners, setLogisticsPartners] = useState([]);
+    const [partnersLoading, setPartnersLoading] = useState(false);
+    const [calculatedFee, setCalculatedFee] = useState(2500);
+    const [selectedPartnerDetails, setSelectedPartnerDetails] = useState(null);
 
     const [formData, setFormData] = useState({
         order_type: 'delivery',
         items: [{ name: '', quantity: 1, unit: 'kg', requires_refrigeration: false }],
-        pickup_location: { address: '', city: '', state: '', lat: 6.5244, lng: 3.3792 },
-        delivery_location: { address: '', city: '', state: '', lat: 9.0820, lng: 8.6753 },
+        // lat/lng stay null unless pinned via "Use my location"; the server geocodes the address
+        pickup_location: { address: '', city: '', state: '', lat: null, lng: null },
+        delivery_location: { address: '', city: '', state: '', lat: null, lng: null },
         storage_duration_days: 1,
         slots_needed: 1,
         storage_category: '',  // agricultural / non_agricultural
@@ -131,15 +168,118 @@ export default function NewOrderPage() {
         recipient_name: '',          // who receives the goods (gets the delivery code)
         recipient_phone: '',
         recipient_email: '',
+        recipient_is_sender: false,  // "I'm receiving it myself"
+        pricing_mode: 'name_price',  // 'name_price' | 'logistics_company'
+        offered_price: 2500,
+        logistics_partner_id: '',
+        vehicle_types: [],           // [] = any vehicle; several = any of them
     });
+
+    // Load available logistics partners on mount
+    useEffect(() => {
+        let isMounted = true;
+        if (!features.providers) return () => { isMounted = false; };
+        const loadPartners = async () => {
+            setPartnersLoading(true);
+            try {
+                const res = await axios.get(`${API}/logistics-partners`);
+                if (isMounted) {
+                    setLogisticsPartners(res.data || []);
+                }
+            } catch (err) {
+                console.error('Failed to load logistics partners:', err);
+            } finally {
+                if (isMounted) setPartnersLoading(false);
+            }
+        };
+        loadPartners();
+        return () => { isMounted = false; };
+    }, [features.providers]);
+
+    // Estimate straight-line distance in km between pickup & delivery coordinates
+    const calculateEstimatedDistance = () => {
+        const p = formData.pickup_location;
+        const d = formData.delivery_location;
+        if (p?.lat && p?.lng && d?.lat && d?.lng) {
+            const R = 6371;
+            const dLat = (d.lat - p.lat) * Math.PI / 180;
+            const dLng = (d.lng - p.lng) * Math.PI / 180;
+            const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+                      Math.cos(p.lat * Math.PI / 180) * Math.cos(d.lat * Math.PI / 180) *
+                      Math.sin(dLng / 2) * Math.sin(dLng / 2);
+            const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+            return Math.max(1, Math.round(R * c));
+        }
+        return 10;
+    };
+
+    // Compute delivery fee for a specific logistics partner
+    const computePartnerCost = (partner) => {
+        if (!partner) return 2500;
+        const dist = calculateEstimatedDistance();
+        if (partner.pricing_model === 'static') {
+            const routeKey = `${formData.pickup_location.city}->${formData.delivery_location.city}`;
+            return (partner.static_rates && partner.static_rates[routeKey]) || 2000;
+        }
+        const base = partner.base_drop_fee || 1000;
+        const perKm = partner.price_per_km || 100;
+        return Math.round(base + (perKm * dist));
+    };
+
+    const handleSelectPartner = (partner) => {
+        const cost = computePartnerCost(partner);
+        setFormData(prev => ({
+            ...prev,
+            logistics_partner_id: partner.id,
+            offered_price: cost
+        }));
+        setSelectedPartnerDetails(partner);
+        setCalculatedFee(cost);
+    };
+
+    const handlePriceChange = (val) => {
+        const num = Math.max(0, parseInt(val) || 0);
+        setFormData(prev => ({
+            ...prev,
+            offered_price: num
+        }));
+        setCalculatedFee(num);
+    };
 
     // Blank recipient fields → null (the API validates email format)
     const orderPayload = () => ({
         ...formData,
-        recipient_name: (formData.recipient_name || '').trim() || null,
-        recipient_phone: (formData.recipient_phone || '').trim() || null,
-        recipient_email: (formData.recipient_email || '').trim() || null,
+        recipient_is_sender: !!formData.recipient_is_sender,
+        recipient_name: formData.recipient_is_sender ? null : ((formData.recipient_name || '').trim() || null),
+        recipient_phone: formData.recipient_is_sender ? null : ((formData.recipient_phone || '').trim() || null),
+        recipient_email: formData.recipient_is_sender ? null : ((formData.recipient_email || '').trim() || null),
+        offered_price: calculatedFee,
+        delivery_fee: calculatedFee,
+        total_price: calculatedFee,
+        vehicle_type: formData.vehicle_types[0] || null,
+        vehicle_types: formData.vehicle_types.length ? formData.vehicle_types : null,
+        // Logistics-company pricing is launch Phase 2
+        pricing_mode: features.providers ? formData.pricing_mode : 'name_price',
+        logistics_partner_id: (features.providers && formData.logistics_partner_id) || null,
     });
+
+    // Pin the pickup to the browser's GPS (more precise than the typed address)
+    const useMyLocation = () => {
+        if (!navigator.geolocation) { toast.error('Location is not available in this browser'); return; }
+        setLocating(true);
+        navigator.geolocation.getCurrentPosition(
+            (pos) => {
+                setFormData(prev => ({
+                    ...prev,
+                    pickup_location: { ...prev.pickup_location, lat: pos.coords.latitude, lng: pos.coords.longitude },
+                }));
+                setLocating(false);
+                toast.success('Pickup pinned to your current location');
+            },
+            () => { setLocating(false); toast.error('Could not get your location. Type the address instead.'); },
+            { enableHighAccuracy: true, timeout: 10000 }
+        );
+    };
     
     const [slotReference, setSlotReference] = useState(null);
     const [recommendations, setRecommendations] = useState([]);
@@ -317,21 +457,39 @@ export default function NewOrderPage() {
 
     const requestMatches = async (excluded) => {
         const response = await axios.post(`${API}/orders/match`, {
-            ...formData,
+            ...orderPayload(),
             exclude_driver_ids: excluded,
         });
         setMatches(response.data.matches || []);
+        if (response.data.estimated_delivery_fee) {
+            setCalculatedFee(response.data.estimated_delivery_fee);
+        }
         setMatchMeta({
             type: response.data.match_type,
             city: response.data.city || formData.pickup_location.city,
             target: response.data.target || 3,
+            deliveryFee: response.data.estimated_delivery_fee || calculatedFee,
+            partnerName: response.data.partner_name,
+            radiusKm: response.data.search_radius_km,
+            maxRadiusKm: response.data.max_radius_km,
         });
         return response.data;
     };
 
     const findMatches = async () => {
-        if (!formData.pickup_location.city) {
-            toast.error('Please enter pickup city');
+        const pick = formData.pickup_location;
+        const drop = formData.delivery_location;
+        if (!pick.city && !pick.address && pick.lat == null) {
+            toast.error('Enter the pickup address and city (or use your location)');
+            return;
+        }
+        if (formData.order_type !== 'storage' && !drop.city && !drop.address) {
+            toast.error('Enter the delivery address and city');
+            return;
+        }
+        if (formData.order_type !== 'storage' && !formData.recipient_is_sender
+            && !(formData.recipient_phone || '').trim() && !(formData.recipient_email || '').trim()) {
+            toast.error("Add the recipient's phone number, or choose \"I'm receiving it\"");
             return;
         }
         if (formData.items.some(item => !item.name || !item.quantity)) {
@@ -347,11 +505,11 @@ export default function NewOrderPage() {
             setStep(2);
             if (data.matches?.length === 0) {
                 toast.info(data.match_type === 'driver_scored'
-                    ? `No available drivers in ${data.city || formData.pickup_location.city} right now.`
+                    ? `No available drivers within ${formatRadius(data.max_radius_km || 50)} of the pickup right now.`
                     : 'No matches found. Try adjusting your requirements.');
             }
         } catch (error) {
-            toast.error(error.response?.data?.detail || 'Failed to find matches');
+            handleOrderError(error, 'Failed to find matches');
         } finally {
             setMatchLoading(false);
         }
@@ -395,6 +553,7 @@ export default function NewOrderPage() {
             const response = await axios.post(`${API}/orders/auto-dispatch`, {
                 ...orderPayload(),
                 exclude_driver_ids: excludedDrivers,
+                auto_dispatch: keepSearching,
             });
             setCreatedOrder(response.data);
             setStep(4);
@@ -402,7 +561,7 @@ export default function NewOrderPage() {
                 ? toast.success(response.data.message)
                 : toast.info(response.data.message);
         } catch (error) {
-            toast.error(error.response?.data?.detail || 'Failed to create order');
+            handleOrderError(error, 'Failed to create order');
         } finally {
             setDispatching(false);
         }
@@ -444,7 +603,7 @@ export default function NewOrderPage() {
                 navigate('/orders');
             }
         } catch (error) {
-            toast.error(error.response?.data?.detail || 'Failed to create order');
+            handleOrderError(error, 'Failed to create order');
         } finally {
             setLoading(false);
         }
@@ -456,12 +615,26 @@ export default function NewOrderPage() {
                 {/* Header */}
                 <div>
                     <h1 className="font-heading font-bold text-2xl sm:text-3xl" data-testid="new-order-title">
-                        Create New Order
+                        {features.storage ? 'Create New Order' : 'Send a Delivery'}
                     </h1>
                     <p className="text-muted-foreground mt-1">
-                        Find the best logistics solution for your needs
+                        Tell us what's moving and where — we'll find verified riders near the pickup
                     </p>
                 </div>
+
+                {needsVerification && (
+                    <div className="rounded-lg border border-amber-300 bg-amber-50 p-4 flex flex-wrap items-center justify-between gap-3" data-testid="verify-business-banner">
+                        <div className="text-sm text-amber-900">
+                            <p className="font-medium">Verify your business to send deliveries</p>
+                            <p>{user?.verification_status === 'under_review'
+                                ? "Your documents are being reviewed — we'll notify you once approved."
+                                : "It takes a few minutes: director's name and NIN. You can fill in the order meanwhile."}</p>
+                        </div>
+                        {user?.verification_status !== 'under_review' && (
+                            <Button size="sm" onClick={() => navigate('/verification')} className="rounded-sm">Verify now</Button>
+                        )}
+                    </div>
+                )}
 
                 {/* Progress Steps */}
                 <div className="flex items-center gap-4">
@@ -486,7 +659,8 @@ export default function NewOrderPage() {
                 {/* Step 1: Order Details */}
                 {step === 1 && (
                     <div className="space-y-6">
-                        {/* Order Type */}
+                        {/* Order Type — storage & bundled open with launch Phase 2 */}
+                        {features.storage && (
                         <Card className="rounded-sm">
                             <CardHeader>
                                 <CardTitle className="text-lg">What do you need?</CardTitle>
@@ -533,6 +707,7 @@ export default function NewOrderPage() {
                                 </RadioGroup>
                             </CardContent>
                         </Card>
+                        )}
 
                         {/* Items */}
                         <Card className="rounded-sm">
@@ -573,6 +748,12 @@ export default function NewOrderPage() {
                                             />
                                         </div>
                                         <div className="flex items-center gap-2 pb-0.5">
+                                            {/* Optional product photo — helps the driver recognise the parcel */}
+                                            <ItemPhotoInput
+                                                value={item.image_url}
+                                                onChange={(url) => updateItem(index, 'image_url', url || null)}
+                                                testId={`item-photo-${index}`}
+                                            />
                                             <label className="flex items-center gap-1 text-xs cursor-pointer">
                                                 <input
                                                     type="checkbox"
@@ -605,7 +786,13 @@ export default function NewOrderPage() {
                             </CardHeader>
                             <CardContent className="space-y-6">
                                 <div className="space-y-4">
-                                    <Label className="text-base font-medium">Pickup Location</Label>
+                                    <div className="flex items-center justify-between gap-2">
+                                        <Label className="text-base font-medium">Pickup Location</Label>
+                                        <Button type="button" variant="outline" size="sm" onClick={useMyLocation} disabled={locating} className="rounded-sm" data-testid="use-my-location">
+                                            {locating ? <Loader2 className="w-4 h-4 mr-1 animate-spin" /> : <LocateFixed className="w-4 h-4 mr-1" />}
+                                            {formData.pickup_location.lat != null ? 'Pinned ✓' : 'Use my location'}
+                                        </Button>
+                                    </div>
                                     <div className="grid grid-cols-2 gap-4">
                                         <div className="space-y-1">
                                             <Label>City *</Label>
@@ -614,7 +801,7 @@ export default function NewOrderPage() {
                                                 value={formData.pickup_location.city}
                                                 onChange={(e) => setFormData({
                                                     ...formData,
-                                                    pickup_location: { ...formData.pickup_location, city: e.target.value }
+                                                    pickup_location: { ...formData.pickup_location, city: e.target.value, lat: null, lng: null }
                                                 })}
                                                 className="rounded-sm"
                                                 data-testid="pickup-city"
@@ -622,15 +809,15 @@ export default function NewOrderPage() {
                                         </div>
                                         <div className="space-y-1">
                                             <Label>State</Label>
-                                            <Input
-                                                placeholder="Lagos"
-                                                value={formData.pickup_location.state}
-                                                onChange={(e) => setFormData({
-                                                    ...formData,
-                                                    pickup_location: { ...formData.pickup_location, state: e.target.value }
-                                                })}
-                                                className="rounded-sm"
-                                            />
+                                            <Select
+                                                value={formData.pickup_location.state || undefined}
+                                                onValueChange={(v) => setFormData({ ...formData, pickup_location: { ...formData.pickup_location, state: v, lat: null, lng: null } })}
+                                            >
+                                                <SelectTrigger className="rounded-sm" data-testid="pickup-state"><SelectValue placeholder="Select state" /></SelectTrigger>
+                                                <SelectContent>
+                                                    {NIGERIAN_STATES.map((st) => <SelectItem key={st} value={st}>{st}</SelectItem>)}
+                                                </SelectContent>
+                                            </Select>
                                         </div>
                                     </div>
                                     <div className="space-y-1">
@@ -640,7 +827,7 @@ export default function NewOrderPage() {
                                             value={formData.pickup_location.address}
                                             onChange={(e) => setFormData({
                                                 ...formData,
-                                                pickup_location: { ...formData.pickup_location, address: e.target.value }
+                                                pickup_location: { ...formData.pickup_location, address: e.target.value, lat: null, lng: null }
                                             })}
                                             className="rounded-sm"
                                         />
@@ -658,7 +845,7 @@ export default function NewOrderPage() {
                                                     value={formData.delivery_location.city}
                                                     onChange={(e) => setFormData({
                                                         ...formData,
-                                                        delivery_location: { ...formData.delivery_location, city: e.target.value }
+                                                        delivery_location: { ...formData.delivery_location, city: e.target.value, lat: null, lng: null }
                                                     })}
                                                     className="rounded-sm"
                                                     data-testid="delivery-city"
@@ -666,15 +853,15 @@ export default function NewOrderPage() {
                                             </div>
                                             <div className="space-y-1">
                                                 <Label>State</Label>
-                                                <Input
-                                                    placeholder="Kaduna"
-                                                    value={formData.delivery_location.state}
-                                                    onChange={(e) => setFormData({
-                                                        ...formData,
-                                                        delivery_location: { ...formData.delivery_location, state: e.target.value }
-                                                    })}
-                                                    className="rounded-sm"
-                                                />
+                                                <Select
+                                                    value={formData.delivery_location.state || undefined}
+                                                    onValueChange={(v) => setFormData({ ...formData, delivery_location: { ...formData.delivery_location, state: v, lat: null, lng: null } })}
+                                                >
+                                                    <SelectTrigger className="rounded-sm" data-testid="delivery-state"><SelectValue placeholder="Select state" /></SelectTrigger>
+                                                    <SelectContent>
+                                                        {NIGERIAN_STATES.map((st) => <SelectItem key={st} value={st}>{st}</SelectItem>)}
+                                                    </SelectContent>
+                                                </Select>
                                             </div>
                                         </div>
                                         <div className="space-y-1">
@@ -684,7 +871,7 @@ export default function NewOrderPage() {
                                                 value={formData.delivery_location.address}
                                                 onChange={(e) => setFormData({
                                                     ...formData,
-                                                    delivery_location: { ...formData.delivery_location, address: e.target.value }
+                                                    delivery_location: { ...formData.delivery_location, address: e.target.value, lat: null, lng: null }
                                                 })}
                                                 className="rounded-sm"
                                                 data-testid="delivery-address"
@@ -692,11 +879,12 @@ export default function NewOrderPage() {
                                         </div>
 
                                         {/* Recipient — receives the 6-digit delivery code */}
-                                        <div className="rounded-sm border border-dashed border-primary/30 bg-primary/5 p-4 space-y-3">
+                                        <RecipientSection formData={formData} setFormData={setFormData} user={user} />
+                                        <div className={formData.recipient_is_sender ? 'hidden' : 'rounded-sm border border-dashed border-primary/30 bg-primary/5 p-4 space-y-3'}>
                                             <div>
-                                                <Label className="text-sm font-medium">Recipient</Label>
+                                                <Label className="text-sm font-medium">Recipient details</Label>
                                                 <p className="text-xs text-muted-foreground">
-                                                    We send them a delivery code to give the driver at drop-off. Leave blank if you are receiving it yourself.
+                                                    They get a 6-digit code to give the driver at drop-off. Phone is required.
                                                 </p>
                                             </div>
                                             <div className="grid sm:grid-cols-3 gap-3">
@@ -727,6 +915,240 @@ export default function NewOrderPage() {
                                                 />
                                             </div>
                                         </div>
+                                    </div>
+                                )}
+
+                                {/* Delivery Pricing Mode & Logistics Partner Selection */}
+                                {(formData.order_type === 'delivery' || formData.order_type === 'bundled') && (
+                                    <div className="space-y-4 pt-4 border-t">
+                                        <div className="flex items-center justify-between">
+                                            <Label className="text-base font-medium flex items-center gap-2">
+                                                <DollarSign className="w-4 h-4 text-primary" /> Delivery Pricing & Carrier
+                                            </Label>
+                                            <Badge variant="outline" className="text-xs">
+                                                {formData.pricing_mode === 'name_price' ? 'Name Your Price' : 'Logistics Company'}
+                                            </Badge>
+                                        </div>
+
+                                        {/* Pricing Mode Toggle (logistics companies join in launch Phase 2) */}
+                                        <div className={`grid gap-3 ${features.providers ? 'sm:grid-cols-2' : ''}`}>
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    setFormData({ ...formData, pricing_mode: 'name_price', logistics_partner_id: '' });
+                                                    setSelectedPartnerDetails(null);
+                                                    setCalculatedFee(formData.offered_price || 2500);
+                                                }}
+                                                className={`p-4 border rounded-sm text-left transition-all ${
+                                                    formData.pricing_mode === 'name_price'
+                                                        ? 'border-primary bg-primary/5 ring-1 ring-primary/20'
+                                                        : 'hover:border-primary/50'
+                                                }`}
+                                                data-testid="pricing-mode-name-price"
+                                            >
+                                                <div className="flex items-center justify-between mb-1">
+                                                    <span className="font-semibold text-sm">Name Your Price</span>
+                                                    <Badge variant="secondary" className="text-[10px]">inDrive style</Badge>
+                                                </div>
+                                                <p className="text-xs text-muted-foreground">
+                                                    Set what you want to pay. Nearby independent drivers can accept or propose a counter-offer.
+                                                </p>
+                                            </button>
+
+                                            {features.providers && (
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    const firstPartner = logisticsPartners[0];
+                                                    const cost = firstPartner ? computePartnerCost(firstPartner) : 2500;
+                                                    setFormData({
+                                                        ...formData,
+                                                        pricing_mode: 'logistics_company',
+                                                        logistics_partner_id: firstPartner?.id || '',
+                                                        offered_price: cost
+                                                    });
+                                                    setSelectedPartnerDetails(firstPartner || null);
+                                                    setCalculatedFee(cost);
+                                                }}
+                                                className={`p-4 border rounded-sm text-left transition-all ${
+                                                    formData.pricing_mode === 'logistics_company'
+                                                        ? 'border-primary bg-primary/5 ring-1 ring-primary/20'
+                                                        : 'hover:border-primary/50'
+                                                }`}
+                                                data-testid="pricing-mode-logistics-company"
+                                            >
+                                                <div className="flex items-center justify-between mb-1">
+                                                    <span className="font-semibold text-sm">Logistics Company</span>
+                                                    <Badge variant="secondary" className="text-[10px]">Fixed rate card</Badge>
+                                                </div>
+                                                <p className="text-xs text-muted-foreground">
+                                                    Select a verified logistics partner by name. Cost is calculated automatically from their rate card.
+                                                </p>
+                                            </button>
+                                            )}
+                                        </div>
+
+                                        {/* Name Your Price input */}
+                                        {formData.pricing_mode === 'name_price' && (
+                                            <div className="p-4 bg-muted/30 border rounded-sm space-y-3">
+                                                <div className="flex items-center justify-between">
+                                                    <Label htmlFor="offered-price" className="text-sm font-medium">Your Offer to Drivers</Label>
+                                                    <span className="text-xs text-muted-foreground">Min. ₦500</span>
+                                                </div>
+                                                <div className="relative">
+                                                    <span className="absolute left-3 top-2.5 text-muted-foreground font-semibold">₦</span>
+                                                    <Input
+                                                        id="offered-price"
+                                                        type="number"
+                                                        min="500"
+                                                        step="100"
+                                                        placeholder="2,500"
+                                                        value={formData.offered_price || ''}
+                                                        onChange={(e) => handlePriceChange(e.target.value)}
+                                                        className="pl-8 rounded-sm text-lg font-bold"
+                                                        data-testid="offered-price-input"
+                                                    />
+                                                </div>
+                                                <p className="text-xs text-muted-foreground">
+                                                    Fair offers get picked up faster. Riders can accept or counter-offer; you pay the rider the agreed price.
+                                                </p>
+                                                <div className="pt-1 space-y-1.5">
+                                                    <Label className="text-sm font-medium">How will you pay the rider?</Label>
+                                                    <div className="grid grid-cols-2 gap-2" data-testid="payment-method-toggle">
+                                                        {[
+                                                            { value: 'transfer', label: 'Bank transfer', desc: 'Transfer to the rider' },
+                                                            { value: 'cash', label: 'Cash', desc: 'Pay the rider in cash' },
+                                                        ].map((opt) => (
+                                                            <button
+                                                                key={opt.value}
+                                                                type="button"
+                                                                onClick={() => setFormData({ ...formData, payment_method: opt.value })}
+                                                                className={`p-2.5 rounded-lg border-2 text-left transition-all ${formData.payment_method === opt.value ? 'border-primary bg-primary/5' : 'border-border hover:border-primary/30'}`}
+                                                                data-testid={`payment-${opt.value}`}
+                                                            >
+                                                                <span className="block text-sm font-medium">{opt.label}</span>
+                                                                <span className="block text-xs text-muted-foreground">{opt.desc}</span>
+                                                            </button>
+                                                        ))}
+                                                    </div>
+                                                    <p className="text-xs text-muted-foreground">You can change this until delivery (e.g. after agreeing a price).</p>
+                                                </div>
+                                            </div>
+                                        )}
+
+                                        {/* Vehicle requirement — e.g. a keke for bulky market goods */}
+                                        <div className="space-y-2">
+                                            <div className="flex items-baseline justify-between gap-2">
+                                                <Label className="text-sm font-medium flex items-center gap-2"><Bike className="w-4 h-4" />Which vehicle do you need?</Label>
+                                                <span className="text-xs text-muted-foreground">Pick one or more — riders with any of them get the job</span>
+                                            </div>
+                                            <VehicleTypePicker
+                                                allowAny
+                                                compact
+                                                multiple
+                                                value={formData.vehicle_types}
+                                                onChange={(v) => setFormData({ ...formData, vehicle_types: v })}
+                                            />
+                                            {formData.vehicle_types.length > 1 && (
+                                                <p className="text-xs text-muted-foreground" data-testid="vehicle-multi-note">
+                                                    {formData.vehicle_types.length} vehicle types selected — we search from 100 m outwards (500 m, 1 km, 2 km … up to 50 km) for any of them.
+                                                </p>
+                                            )}
+                                        </div>
+
+                                        {/* Logistics Company selector & live cost calculator */}
+                                        {formData.pricing_mode === 'logistics_company' && (
+                                            <div className="space-y-3">
+                                                <div className="flex items-center justify-between">
+                                                    <Label className="text-sm font-medium">Choose a Logistics Partner</Label>
+                                                    <span className="text-xs text-muted-foreground">
+                                                        {logisticsPartners.length} partner{logisticsPartners.length === 1 ? '' : 's'} available
+                                                    </span>
+                                                </div>
+                                                {partnersLoading ? (
+                                                    <div className="p-6 text-center text-sm text-muted-foreground flex items-center justify-center gap-2">
+                                                        <Loader2 className="w-4 h-4 animate-spin text-primary" /> Loading logistics partners…
+                                                    </div>
+                                                ) : logisticsPartners.length === 0 ? (
+                                                    <div className="p-4 text-center border rounded-sm bg-muted/20 text-sm text-muted-foreground">
+                                                        No active logistics companies found. You can switch to "Name Your Price" to request instant independent drivers.
+                                                    </div>
+                                                ) : (
+                                                    <div className="grid gap-2 max-h-64 overflow-y-auto pr-1">
+                                                        {logisticsPartners.map((partner) => {
+                                                            const isSelected = formData.logistics_partner_id === partner.id;
+                                                            const partnerCost = computePartnerCost(partner);
+                                                            return (
+                                                                <div
+                                                                    key={partner.id}
+                                                                    onClick={() => handleSelectPartner(partner)}
+                                                                    className={`p-3.5 border rounded-sm cursor-pointer transition-all flex items-center justify-between ${
+                                                                        isSelected
+                                                                            ? 'border-primary bg-primary/5 ring-1 ring-primary/20 shadow-sm'
+                                                                            : 'hover:border-primary/50'
+                                                                    }`}
+                                                                    data-testid={`partner-card-${partner.id}`}
+                                                                >
+                                                                    <div className="flex items-center gap-3">
+                                                                        <div className="w-9 h-9 rounded-full bg-primary/10 flex items-center justify-center text-primary font-bold text-xs shrink-0">
+                                                                            <Building2 className="w-4 h-4" />
+                                                                        </div>
+                                                                        <div>
+                                                                            <div className="font-semibold text-sm flex items-center gap-2">
+                                                                                {partner.business_name}
+                                                                                {partner.pricing_model === 'static' ? (
+                                                                                    <Badge variant="outline" className="text-[10px]">Zonal Flat</Badge>
+                                                                                ) : (
+                                                                                    <Badge variant="outline" className="text-[10px]">Per KM</Badge>
+                                                                                )}
+                                                                            </div>
+                                                                            <p className="text-xs text-muted-foreground line-clamp-1">
+                                                                                {partner.description || 'Verified strapQ Logistics Partner'}
+                                                                            </p>
+                                                                            <div className="flex items-center gap-2 mt-1 text-[11px]">
+                                                                                <span className={`inline-flex items-center gap-1 ${partner.drivers_online > 0 ? 'text-emerald-700' : 'text-muted-foreground'}`}>
+                                                                                    <span className={`w-1.5 h-1.5 rounded-full ${partner.drivers_online > 0 ? 'bg-emerald-500 animate-pulse' : 'bg-slate-300'}`} />
+                                                                                    {partner.drivers_online || 0} of {partner.fleet_size || 0} drivers online
+                                                                                </span>
+                                                                                <span className="text-muted-foreground">·</span>
+                                                                                <span className={partner.allow_driver_negotiation ? 'text-violet-700' : 'text-muted-foreground'} data-testid={`partner-negotiation-${partner.id}`}>
+                                                                                    {partner.allow_driver_negotiation
+                                                                                        ? `Drivers may counter up to +${Math.round(partner.negotiation_max_markup_pct || 0)}%`
+                                                                                        : 'Fixed price'}
+                                                                                </span>
+                                                                            </div>
+                                                                        </div>
+                                                                    </div>
+                                                                    <div className="text-right shrink-0">
+                                                                        <div className="font-bold text-primary text-base">
+                                                                            {formatNaira(partnerCost)}
+                                                                        </div>
+                                                                        <div className="text-[11px] text-muted-foreground">
+                                                                            {partner.pricing_model === 'static' ? 'Flat rate' : `Base ₦${partner.base_drop_fee || 1000} + ₦${partner.price_per_km || 100}/km`}
+                                                                        </div>
+                                                                    </div>
+                                                                </div>
+                                                            );
+                                                        })}
+                                                    </div>
+                                                )}
+
+                                                {/* Live Distance & Cost Calculation Summary */}
+                                                {selectedPartnerDetails && (
+                                                    <div className="p-3 bg-emerald-50 rounded-sm border border-emerald-200 text-xs text-emerald-800 flex items-center justify-between">
+                                                        <div className="flex items-center gap-2">
+                                                            <Calculator className="w-4 h-4 text-emerald-600" />
+                                                            <span>
+                                                                Estimated: <strong>~{calculateEstimatedDistance()} km</strong> · Rate: <strong>{selectedPartnerDetails.pricing_model === 'static' ? 'Zonal Flat' : `₦${selectedPartnerDetails.price_per_km || 100}/km`}</strong>
+                                                            </span>
+                                                        </div>
+                                                        <span className="font-bold text-sm text-emerald-900">
+                                                            Calculated Cost: {formatNaira(calculatedFee)}
+                                                        </span>
+                                                    </div>
+                                                )}
+                                            </div>
+                                        )}
                                     </div>
                                 )}
 
@@ -1018,6 +1440,11 @@ export default function NewOrderPage() {
                         >
                             {matchLoading ? (
                                 <Loader2 className="w-5 h-5 animate-spin" />
+                            ) : formData.order_type === 'delivery' && formData.pricing_mode === 'logistics_company' ? (
+                                <>
+                                    <Building2 className="w-5 h-5 mr-2" />
+                                    Continue with {selectedPartnerDetails?.business_name || 'Selected Partner'} & Match Drivers
+                                </>
                             ) : (
                                 <>
                                     <Zap className="w-5 h-5 mr-2" />
@@ -1033,9 +1460,11 @@ export default function NewOrderPage() {
                     <div className="space-y-6">
                         <div className="flex items-start justify-between gap-4">
                             <div>
-                                <h2 className="font-heading font-bold text-xl">Top drivers in {matchMeta.city}</h2>
+                                <h2 className="font-heading font-bold text-xl">
+                                    Top drivers {matchMeta.radiusKm ? `within ${formatRadius(matchMeta.radiusKm)}` : `in ${matchMeta.city}`}
+                                </h2>
                                 <p className="text-sm text-muted-foreground mt-1">
-                                    Ranked by distance, rating, trust tier and reliability. All {matches.length || matchMeta.target} will be offered the job; the first to accept gets it.
+                                    We search from 100 m outwards (500 m, 1 km, 2 km … up to 50 km) and offer the nearest riders first. Ranked by distance, rating, trust tier and reliability. All {matches.length || matchMeta.target} will be offered the job; the first to accept gets it.
                                     Remove anyone you don't want and the next best driver takes their place.
                                 </p>
                             </div>
@@ -1044,15 +1473,37 @@ export default function NewOrderPage() {
                             </Button>
                         </div>
 
+                        {/* Delivery Fare Banner */}
+                        <div className="p-4 bg-primary/5 border border-primary/20 rounded-sm flex items-center justify-between">
+                            <div>
+                                <div className="text-xs uppercase tracking-wider text-muted-foreground font-semibold">
+                                    {formData.pricing_mode === 'logistics_company' && (selectedPartnerDetails?.business_name || matchMeta?.partnerName)
+                                        ? `Logistics Partner: ${selectedPartnerDetails?.business_name || matchMeta?.partnerName}`
+                                        : 'Delivery Fee Offered to Drivers'}
+                                </div>
+                                <div className="font-heading font-bold text-2xl text-primary mt-0.5">
+                                    {formatNaira(calculatedFee)}
+                                </div>
+                                <div className="text-xs text-muted-foreground">
+                                    {formData.pricing_mode === 'logistics_company' ? 'Calculated from company rate card' : 'Driver receives this fee upon completion'}
+                                </div>
+                            </div>
+                            <Badge className="bg-primary text-white">
+                                {formData.pricing_mode === 'logistics_company' ? 'Carrier Rate' : 'Name Your Price'}
+                            </Badge>
+                        </div>
+
                         {matches.length === 0 ? (
                             <Card className="rounded-sm">
                                 <CardContent className="py-12 text-center">
                                     <Truck className="w-12 h-12 mx-auto text-muted-foreground mb-4" />
-                                    <h3 className="font-heading font-bold text-lg mb-2">No available drivers in {matchMeta.city}</h3>
+                                    <h3 className="font-heading font-bold text-lg mb-2">No available drivers within {formatRadius(matchMeta.maxRadiusKm || 50)} of the pickup</h3>
                                     <p className="text-muted-foreground mb-4 max-w-md mx-auto">
                                         {excludedDrivers.length > 0
                                             ? `You've removed ${excludedDrivers.length} driver(s). No one else is available in this city right now.`
-                                            : 'Drivers appear here when they go available in this city. Try again in a few minutes.'}
+                                            : (formData.vehicle_types.length
+                                                ? 'Try adding more vehicle types, or search again in a few minutes — riders come online all the time.'
+                                                : 'Riders appear here when they go online near your pickup. Try again in a few minutes.')}
                                     </p>
                                     <div className="flex justify-center gap-3">
                                         {excludedDrivers.length > 0 && (
@@ -1232,12 +1683,11 @@ export default function NewOrderPage() {
                                     <RadioGroup
                                         value={formData.payment_method}
                                         onValueChange={(val) => setFormData({ ...formData, payment_method: val })}
-                                        className="grid grid-cols-3 gap-3"
+                                        className="grid grid-cols-2 gap-3"
                                     >
                                         {[
-                                            { value: 'transfer', label: 'Bank Transfer', desc: 'Via DVA' },
-                                            { value: 'cash', label: 'Cash', desc: 'Pay driver' },
-                                            { value: 'online', label: 'Online', desc: 'Paystack' },
+                                            { value: 'transfer', label: 'Bank Transfer', desc: 'Transfer to the rider' },
+                                            { value: 'cash', label: 'Cash', desc: 'Pay the rider in cash' },
                                         ].map(opt => (
                                             <label
                                                 key={opt.value}
@@ -1319,6 +1769,22 @@ export default function NewOrderPage() {
                                         </span>
                                     </div>
                                 )}
+                                {isDeliveryFlow && (
+                                    <>
+                                        <div className="flex justify-between py-2 border-b">
+                                            <span className="text-muted-foreground">Delivery Fee</span>
+                                            <span className="font-heading font-bold text-base text-primary">
+                                                {formatNaira(calculatedFee)}
+                                            </span>
+                                        </div>
+                                        <div className="flex justify-between py-2 pt-4 border-t">
+                                            <span className="font-medium">Total Delivery Price</span>
+                                            <span className="font-heading font-bold text-xl text-primary">
+                                                {formatNaira(calculatedFee)}
+                                            </span>
+                                        </div>
+                                    </>
+                                )}
                                 {selectedMatch !== null && matches[selectedMatch] && (
                                     <div className="flex justify-between py-2 pt-4 border-t">
                                         <span className="font-medium">Estimated Total</span>
@@ -1329,6 +1795,20 @@ export default function NewOrderPage() {
                                 )}
                             </CardContent>
                         </Card>
+
+                        {isDeliveryFlow && (
+                            <label className="flex items-center justify-between gap-3 rounded-sm border bg-card px-4 py-3 cursor-pointer" data-testid="keep-searching-toggle">
+                                <span className="text-sm">
+                                    <span className="font-medium block">Keep searching automatically</span>
+                                    <span className="text-xs text-muted-foreground">
+                                        {keepSearching
+                                            ? 'If a driver declines or times out, we offer the next best one for you.'
+                                            : 'You choose when to search for more drivers.'}
+                                    </span>
+                                </span>
+                                <Switch checked={keepSearching} onCheckedChange={setKeepSearching} />
+                            </label>
+                        )}
 
                         {isDeliveryFlow ? (
                             <Button
@@ -1342,7 +1822,7 @@ export default function NewOrderPage() {
                                 ) : (
                                     <>
                                         <Zap className="w-5 h-5 mr-2" />
-                                        Confirm & notify {matches.length} driver{matches.length > 1 ? 's' : ''}
+                                        Confirm & notify {matches.length} driver{matches.length > 1 ? 's' : ''} ({formatNaira(calculatedFee)})
                                     </>
                                 )}
                             </Button>
@@ -1395,9 +1875,17 @@ export default function NewOrderPage() {
                                     {' '}if a driver declines or you remove one, the next best driver in the city is offered automatically.
                                 </p>
                             </div>
-                            <Button variant="outline" onClick={() => navigate('/orders')} className="rounded-sm shrink-0">
-                                View orders
-                            </Button>
+                            <div className="flex flex-wrap gap-2 justify-end shrink-0">
+                                <WhatsAppShareButton
+                                    trackingCode={createdOrder.tracking_code}
+                                    recipientPhone={createdOrder.recipient_phone || formData.recipient_phone}
+                                    recipientName={createdOrder.recipient_name || formData.recipient_name}
+                                    size="default"
+                                />
+                                <Button variant="outline" onClick={() => navigate('/orders')} className="rounded-sm shrink-0">
+                                    View orders
+                                </Button>
+                            </div>
                         </div>
                         <DriverOffersPanel orderId={createdOrder.id} />
                     </div>

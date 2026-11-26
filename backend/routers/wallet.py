@@ -27,6 +27,7 @@ from dependencies import (
     get_slot_reference, notify_user,
     SLOT_MATRIX, VISUAL_PROXY_OPTIONS
 )
+from dependencies import Actor, as_actor, require_permission
 from schemas import *
 from config import (
     SECRET_KEY, ALGORITHM, ACCESS_TOKEN_EXPIRE_HOURS,
@@ -53,16 +54,27 @@ from services.money import sub, money, to_kobo
 from services.ledger import (
     complete_payment, credit_dva_deposit, settle_withdrawal, lock_user
 )
+from config import DRIVER_MIN_WALLET_BALANCE
 
 router = APIRouter(tags=['Wallet'])
+
+
+def _reserve_balance(u) -> float:
+    """Balance that must stay in the wallet (not withdrawable).
+    Independent drivers keep the platform minimum needed to accept jobs
+    (DRIVER_MIN_WALLET_BALANCE, ₦100) — older driver accounts stored ₦300."""
+    if (u.wallet_type or "") == "dva_independent":
+        return float(DRIVER_MIN_WALLET_BALANCE)
+    return u.min_wallet_balance or 0
 
 # ==================== WALLET ENDPOINTS ====================
 
 @router.get("/api/wallet")
 async def get_wallet(
-    user: User = Depends(get_current_user),
+    actor: Actor = Depends(require_permission("wallet:view")),
     db: AsyncSession = Depends(get_db)
 ):
+    user = as_actor(actor).owner
     """Get wallet balance and transactions"""
     
     result = await db.execute(
@@ -72,7 +84,7 @@ async def get_wallet(
     transactions = result.scalars().all()
     
     balance = user.wallet_balance or 0
-    min_balance = user.min_wallet_balance or 0
+    min_balance = _reserve_balance(user)
     return {
         "balance": balance,
         "available_balance": max(0, sub(balance, min_balance)),
@@ -103,12 +115,35 @@ async def get_wallet(
         } for t in transactions]
     }
 
+@router.post("/api/wallet/dva")
+async def create_or_retry_dva(
+    actor: Actor = Depends(require_permission("wallet:view")),
+    db: AsyncSession = Depends(get_db)
+):
+    """Create (or retry creating) your Paystack Dedicated Virtual Account — a personal
+    bank account number that tops up your strapQ wallet whenever you transfer to it."""
+    user = as_actor(actor).owner
+    if not user.dva_account_number:
+        try:
+            await create_dva_for_user(user, db)
+        except Exception as e:
+            logger.warning(f"DVA creation failed for {user.id}: {e}")
+            raise HTTPException(status_code=502, detail="We couldn't create your account number right now. "
+                                                        "Please try again shortly, or top up by card.")
+    return {
+        "bank_name": user.dva_bank_name,
+        "account_number": user.dva_account_number,
+        "account_name": user.dva_account_name,
+    }
+
+
 @router.post("/api/wallet/topup")
 async def initiate_wallet_topup(
     topup: WalletTopupRequest,
-    user: User = Depends(get_current_user),
+    actor: Actor = Depends(require_permission("wallet:view")),
     db: AsyncSession = Depends(get_db)
 ):
+    user = as_actor(actor).owner
     """Initiate wallet top-up via Paystack"""
     
     if topup.amount < 100:
@@ -152,9 +187,10 @@ async def initiate_wallet_topup(
 @router.get("/api/wallet/verify/{reference}")
 async def verify_wallet_topup(
     reference: str,
-    user: User = Depends(get_current_user),
+    actor: Actor = Depends(require_permission("wallet:view")),
     db: AsyncSession = Depends(get_db)
 ):
+    user = as_actor(actor).owner
     """Verify wallet top-up payment"""
     
     payment_result = await db.execute(
@@ -285,9 +321,10 @@ async def paystack_webhook(request: Request, db: AsyncSession = Depends(get_db))
 @router.post("/api/wallet/withdraw")
 async def withdraw_to_bank(
     body: WithdrawRequest,
-    user: User = Depends(get_current_user),
+    actor: Actor = Depends(require_permission("wallet:withdraw")),
     db: AsyncSession = Depends(get_db)
 ):
+    user = as_actor(actor).owner
     """
     Withdraw funds from StrapQ wallet to personal bank account.
     Uses Paystack Transfer API. Min withdrawal: ₦500.
@@ -307,14 +344,15 @@ async def withdraw_to_bank(
             detail=f"Clear your outstanding balance of ₦{(user.current_debt or 0):,.2f} before withdrawing"
         )
     
-    # Available balance = wallet_balance - min_wallet_balance
-    available = (user.wallet_balance or 0) - (user.min_wallet_balance or 0)
+    # Available balance = wallet_balance - reserve (min_wallet_balance; ₦100 for independent drivers)
+    reserve = _reserve_balance(user)
+    available = (user.wallet_balance or 0) - reserve
     if amount > available:
         raise HTTPException(
             status_code=400,
             detail=f"Insufficient available balance. "
-                   f"Wallet: ₦{user.wallet_balance:,.2f}, "
-                   f"Minimum required: ₦{user.min_wallet_balance:,.2f}, "
+                   f"Wallet: ₦{(user.wallet_balance or 0):,.2f}, "
+                   f"Minimum required: ₦{reserve:,.2f}, "
                    f"Available: ₦{available:,.2f}"
         )
     
@@ -359,7 +397,7 @@ async def withdraw_to_bank(
     
     # Lock, re-check, debit and record a pending withdrawal — committed before any money moves
     locked = await lock_user(db, user_id)
-    available = (locked.wallet_balance or 0) - (locked.min_wallet_balance or 0)
+    available = (locked.wallet_balance or 0) - _reserve_balance(locked)
     if amount > available or (locked.current_debt or 0) > 0 or locked.debt_blocked:
         await db.rollback()
         raise HTTPException(status_code=400, detail="Insufficient available balance")
@@ -443,7 +481,7 @@ _BANKS_CACHE: dict = {"at": None, "banks": []}
 
 
 @router.get("/api/wallet/banks")
-async def list_banks(user: User = Depends(get_current_user)):
+async def list_banks(actor: Actor = Depends(require_permission("wallet:view"))):
     """Nigerian banks (name + Paystack code) for the bank-details form. Cached for 24h."""
     now = datetime.now(timezone.utc)
     if _BANKS_CACHE["at"] and now - _BANKS_CACHE["at"] < timedelta(hours=24) and _BANKS_CACHE["banks"]:
@@ -470,9 +508,10 @@ async def list_banks(user: User = Depends(get_current_user)):
 @router.post("/api/wallet/bank-details")
 async def update_bank_details(
     body: BankDetailsRequest,
-    user: User = Depends(get_current_user),
+    actor: Actor = Depends(require_permission("wallet:withdraw")),
     db: AsyncSession = Depends(get_db)
 ):
+    user = as_actor(actor).owner
     """Add or update personal bank details for withdrawals."""
     # Verify account with Paystack
     async with httpx.AsyncClient(timeout=10.0) as client:

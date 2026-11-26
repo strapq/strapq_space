@@ -179,6 +179,11 @@ async def fire_shipment_event(
         data["pickup_city"] = order.pickup_city
     if order.delivery_city:
         data["delivery_city"] = order.delivery_city
+    # Correlation fields so integrators can map events back to their own orders
+    for key, attr in (("external_order_id", "external_order_id"), ("store_id", "store_id"), ("metadata", "meta")):
+        value = getattr(order, attr, None)
+        if value:
+            data[key] = value
 
     # Add any extra fields (metadata, timestamps, etc.)
     if extra:

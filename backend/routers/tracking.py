@@ -43,6 +43,8 @@ from services.commission import (
 )
 
 
+from services.driver_location import record_driver_location, TRAIL_STATUSES
+
 router = APIRouter(tags=['Tracking'])
 
 # ==================== LOCATION TRACKING ====================
@@ -57,76 +59,67 @@ async def update_location(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    result = await db.execute(select(Order).where(Order.id == order_id))
-    order = result.scalar_one_or_none()
+    """
+    Legacy per-order GPS endpoint (prefer POST /api/driver/location, which trails
+    every active order). Goes through the same write path, so the driver's own
+    position is refreshed for matching too.
+
+    Returns stopped=true once the order is no longer active, so background
+    trackers know to stop posting.
+    """
+    order = (await db.execute(select(Order).where(Order.id == order_id))).scalar_one_or_none()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
-    if order.assigned_driver_id != user.id and "admin" not in (user.roles or []):
+    if order.assigned_driver_id != user.id:
         raise HTTPException(status_code=403, detail="Only the assigned driver can report location for this order")
-    
-    # Calculate distance to destination
-    distance_km = None
-    if order.delivery_lat and order.delivery_lng:
-        distance_km = calculate_distance(lat, lng, order.delivery_lat, order.delivery_lng)
-    
-    # Determine phase based on distance
-    phase = "unknown"
-    if distance_km is not None:
-        if distance_km < 1:
-            phase = "nearby"
-        elif distance_km <= 10:
-            phase = "approaching"
-        elif distance_km <= 100:
-            phase = "en_route"
-        elif distance_km <= 500:
-            phase = "far"
-        else:
-            phase = "very_far"
-    
-    # Calculate ETA (rough estimate: 30 km/h average)
-    eta_minutes = int(distance_km / 0.5) if distance_km else None
-    
-    location = OrderLocation(
-        order_id=order_id,
-        lat=lat,
-        lng=lng,
-        speed=speed,
-        heading=heading,
-        distance_to_destination=distance_km,
-        phase=phase,
-        eta_minutes=eta_minutes
-    )
-    
-    db.add(location)
-    await db.commit()
-    
+    if order.status not in TRAIL_STATUSES:
+        return {"success": False, "stopped": True, "status": order.status,
+                "distance_km": None, "phase": None, "eta_minutes": None}
+
+    result = await record_driver_location(db, user, lat, lng, speed, heading)
+    mine = next((o for o in result["active_orders"] if o["order_id"] == order_id), None) or {}
     return {
         "success": True,
-        "distance_km": round(distance_km, 2) if distance_km else None,
-        "phase": phase,
-        "eta_minutes": eta_minutes
+        "stopped": False,
+        "distance_km": mine.get("distance_km"),
+        "phase": mine.get("phase", "unknown"),
+        "eta_minutes": mine.get("eta_minutes"),
     }
 
+
+async def _can_view_order_location(order: Order, user: User) -> bool:
+    return (
+        user.id in (order.merchant_id, order.assigned_driver_id, order.recipient_user_id)
+        or "admin" in (user.roles or [])
+    )
+
+
 @router.get("/api/track/{order_id}/location")
-async def get_location(order_id: str, db: AsyncSession = Depends(get_db)):
+async def get_location(
+    order_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Latest driver position for an order (sender, recipient, driver or admin only).
+    The public tracking page uses GET /api/track/{tracking_code} instead."""
+    order = await db.get(Order, order_id)
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    if not await _can_view_order_location(order, user):
+        raise HTTPException(status_code=403, detail="Not authorized for this order")
+
     result = await db.execute(
         select(OrderLocation).where(OrderLocation.order_id == order_id)
         .order_by(OrderLocation.timestamp.desc()).limit(1)
     )
     location = result.scalar_one_or_none()
-    
+
     if not location:
         return {"location": None, "message": "No location data"}
-    
-    # Get poll interval based on phase
-    poll_intervals = {
-        "nearby": 90,
-        "approaching": 900,
-        "en_route": 9000,
-        "far": 120000,
-        "very_far": 1200000
-    }
-    
+
+    # Suggested client poll interval (seconds): 15s near pickup/drop-off, ≤30s otherwise
+    from services.driver_location import tracking_poll_seconds
+
     return {
         "location": {
             "lat": location.lat,
@@ -137,8 +130,6 @@ async def get_location(order_id: str, db: AsyncSession = Depends(get_db)):
         "distance_km": location.distance_to_destination,
         "phase": location.phase,
         "eta_minutes": location.eta_minutes,
-        "poll_interval": poll_intervals.get(location.phase, 90),
+        "poll_interval": tracking_poll_seconds(order, location),
         "timestamp": location.timestamp.isoformat() if location.timestamp else None
     }
-
-

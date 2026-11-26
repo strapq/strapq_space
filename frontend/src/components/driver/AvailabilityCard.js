@@ -33,6 +33,8 @@ export function AvailabilityCard({ availability, action, location, locationError
     const activeTrip = availability?.active_trip;
     const city = availability?.city;
     const busy = Boolean(action);
+    const activeCount = availability?.active_count || 0;
+    const capacity = availability?.capacity || 1;
 
     let state = 'offline';
     if (status === 'online') state = 'available';
@@ -54,15 +56,21 @@ export function AvailabilityCard({ availability, action, location, locationError
             iconBg: 'bg-emerald-100',
             icon: <Navigation className="w-5 h-5 text-emerald-600" />,
             title: city ? `Available in ${city}` : 'Available',
-            subtitle: `Looking for jobs near you${availability?.last_location_at ? ` · location updated ${timeAgo(availability.last_location_at)}` : ''}`,
+            subtitle: activeCount > 0
+                ? `Carrying ${activeCount} of ${capacity} orders · still taking jobs nearby`
+                : `Looking for jobs near you${availability?.last_location_at ? ` · location updated ${timeAgo(availability.last_location_at)}` : ''}`,
         },
         on_trip: {
             ring: 'border-purple-200',
             bg: 'bg-gradient-to-br from-purple-50 to-white',
             iconBg: 'bg-purple-100',
             icon: <Truck className="w-5 h-5 text-purple-600" />,
-            title: `On a trip${activeTrip ? ` · ${activeTrip.tracking_code}` : ''}`,
-            subtitle: 'Your live location is being shared with the customer.',
+            title: capacity > 1
+                ? `Full · ${activeCount} of ${capacity} orders`
+                : `On a trip${activeTrip ? ` · ${activeTrip.tracking_code}` : ''}`,
+            subtitle: capacity > 1
+                ? 'New offers pause until you finish one. Live location is shared with customers.'
+                : 'Your live location is being shared with the customer.',
         },
         trip_done: {
             ring: 'border-amber-200',

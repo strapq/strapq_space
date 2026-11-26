@@ -65,7 +65,8 @@ async def _delivery_fixture(db, *, status="in_transit", wallet=1000.0, fee=10000
 async def _commission_tx_count(db, order_id):
     return (await db.execute(
         select(func.count()).select_from(WalletTransaction)
-        .where(WalletTransaction.reference == f"comm_{order_id}")
+        .where(WalletTransaction.transaction_type == "commission_deduct",
+               WalletTransaction.reference.like(f"comm_{order_id}%"))
     )).scalar_one()
 
 

@@ -83,7 +83,8 @@ def require_scopes(*required_scopes: str):
         db: AsyncSession = Depends(get_db),
     ) -> V1AuthContext:
 
-        if not x_api_key or not x_api_key.startswith("stpq_"):
+        # stpq_ = current keys; stq_ = keys created by the dashboard before Nov 2026
+        if not x_api_key or not x_api_key.startswith(("stpq_", "stq_")):
             raise HTTPException(
                 status_code=401,
                 detail=err_envelope("INVALID_API_KEY", "API key must start with 'stpq_'"),

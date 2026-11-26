@@ -25,7 +25,9 @@ def test_no_undefined_names_in_routers_or_services():
 def test_app_imports_and_registers_routes():
     from server import app
 
-    paths = {getattr(r, "path", "") for r in app.routes}
+    # Newer FastAPI keeps included routers nested (app.routes holds router objects), so read
+    # the registered paths from the OpenAPI schema — the same on every FastAPI version.
+    paths = set(app.openapi()["paths"])
     assert len(paths) > 150, f"Only {len(paths)} routes registered — a router failed to mount"
     for critical in (
         "/api/auth/switch-role",

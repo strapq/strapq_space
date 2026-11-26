@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { useAuth } from '@/contexts/AuthContext';
 import { DashboardLayout } from '@/components/layout/DashboardLayout';
 import { Button } from '@/components/ui/button';
@@ -9,16 +9,42 @@ import { Badge } from '@/components/ui/badge';
 import { toast } from 'sonner';
 import {
     Calendar, MapPin, Clock, Truck, Package, Search,
-    ArrowRight, ChevronDown, Loader2, X, Star, Building2
+    ArrowRight, ChevronDown, Loader2, X, Star, Building2, Wallet, ShieldCheck
 } from 'lucide-react';
 import axios from 'axios';
+import { loginTo } from '@/lib/nextPath';
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 
 const DAYS_MAP = { 1: 'Mon', 2: 'Tue', 3: 'Wed', 4: 'Thu', 5: 'Fri', 6: 'Sat', 7: 'Sun' };
 
+// Logged-out visitors get a light header instead of the dashboard chrome
+function PublicShell({ children }) {
+    return (
+        <div className="min-h-screen bg-background">
+            <nav className="sticky top-0 z-40 bg-background/80 backdrop-blur-sm border-b">
+                <div className="max-w-5xl mx-auto px-4 py-3 flex items-center justify-between">
+                    <Link to="/" className="flex items-center gap-2">
+                        <div className="w-8 h-8 bg-primary rounded-sm flex items-center justify-center">
+                            <Package className="w-4 h-4 text-primary-foreground" />
+                        </div>
+                        <span className="font-heading font-bold text-lg">strapQ</span>
+                    </Link>
+                    <div className="flex items-center gap-2">
+                        <Link to={loginTo('/schedules')}><Button size="sm" variant="ghost">Sign in</Button></Link>
+                        <Link to="/register"><Button size="sm">Join strapQ</Button></Link>
+                    </div>
+                </div>
+            </nav>
+            {children}
+        </div>
+    );
+}
+
 export default function SchedulesPage() {
-    const { user } = useAuth();
+    const { user, refreshUser } = useAuth();
+    const navigate = useNavigate();
+    const Shell = user ? DashboardLayout : PublicShell;
     const [schedules, setSchedules] = useState([]);
     const [myBookings, setMyBookings] = useState([]);
     const [loading, setLoading] = useState(true);
@@ -75,7 +101,9 @@ export default function SchedulesPage() {
         setBookingLoading(true);
         try {
             const res = await axios.post(`${API}/schedules/${bookingModal.id}/book`, bookingForm);
-            toast.success('Booking confirmed!');
+            toast.success(`Booked! ${formatPrice(res.data.booking?.total_price)} paid from your wallet`, {
+                description: 'Held safely until the carrier delivers.',
+            });
             setBookingModal(null);
             setBookingForm({
                 departure_date: '',
@@ -86,8 +114,15 @@ export default function SchedulesPage() {
                 pickup_address: '',
             });
             fetchBookings();
+            fetchSchedules();
+            refreshUser?.();
         } catch (error) {
-            toast.error(error.response?.data?.detail || 'Booking failed');
+            const detail = error.response?.data?.detail || 'Booking failed';
+            if (error.response?.status === 402) {
+                toast.error(detail, { action: { label: 'Top up', onClick: () => navigate('/wallet') } });
+            } else {
+                toast.error(detail);
+            }
         } finally {
             setBookingLoading(false);
         }
@@ -95,9 +130,10 @@ export default function SchedulesPage() {
 
     const handleCancelBooking = async (bookingId) => {
         try {
-            await axios.put(`${API}/schedule-bookings/${bookingId}/cancel`);
-            toast.success('Booking cancelled');
+            const res = await axios.put(`${API}/schedule-bookings/${bookingId}/cancel`);
+            toast.success(res.data.refunded ? `Cancelled — ${formatPrice(res.data.refunded)} refunded to your wallet` : 'Booking cancelled');
             fetchBookings();
+            refreshUser?.();
         } catch (error) {
             toast.error(error.response?.data?.detail || 'Cancel failed');
         }
@@ -106,7 +142,7 @@ export default function SchedulesPage() {
     const formatPrice = (price) => `₦${(price || 0).toLocaleString()}`;
 
     return (
-        <DashboardLayout>
+        <Shell>
             <div className="max-w-5xl mx-auto py-6 px-4">
                 {/* Header */}
                 <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 mb-8">
@@ -132,6 +168,7 @@ export default function SchedulesPage() {
                         <Search className="w-4 h-4 inline mr-1.5" />
                         Browse Schedules
                     </button>
+                    {user && (
                     <button
                         onClick={() => setTab('bookings')}
                         className={`px-4 py-2 rounded-md text-sm font-medium transition-all ${
@@ -144,6 +181,7 @@ export default function SchedulesPage() {
                             <Badge className="ml-1.5 text-[10px]" variant="secondary">{myBookings.length}</Badge>
                         )}
                     </button>
+                    )}
                 </div>
 
                 {/* Browse Tab */}
@@ -236,6 +274,11 @@ export default function SchedulesPage() {
                                                             {schedule.one_time_date}
                                                         </span>
                                                     )}
+                                                    {schedule.next_departure && (
+                                                        <span className="flex items-center gap-1 text-emerald-700 font-medium">
+                                                            Next: {new Date(`${schedule.next_departure}T00:00:00`).toLocaleDateString('en-NG', { weekday: 'short', day: 'numeric', month: 'short' })}
+                                                        </span>
+                                                    )}
                                                 </div>
 
                                                 {schedule.provider_name && (
@@ -264,20 +307,22 @@ export default function SchedulesPage() {
                                                     <p className="text-sm text-muted-foreground">
                                                         {schedule.total_slots} total slots
                                                         {schedule.available_slots !== undefined && (
-                                                            <span className="ml-1 text-green-600 font-medium">
-                                                                ({schedule.available_slots} available)
+                                                            <span className={`ml-1 font-medium ${schedule.available_slots > 0 ? 'text-green-600' : 'text-red-600'}`}>
+                                                                ({schedule.available_slots > 0 ? `${schedule.available_slots} left` : 'full'})
                                                             </span>
                                                         )}
                                                     </p>
                                                     <Button
                                                         size="sm"
                                                         className="mt-2"
+                                                        disabled={schedule.available_slots === 0}
                                                         onClick={() => {
+                                                            if (!user) { navigate(loginTo('/schedules')); return; }
                                                             setBookingModal(schedule);
-                                                            setBookingForm({ ...bookingForm, departure_date: filters.date || '' });
+                                                            setBookingForm({ ...bookingForm, departure_date: filters.date || schedule.next_departure || '' });
                                                         }}
                                                     >
-                                                        Book Now
+                                                        {user ? 'Book Now' : 'Sign in to book'}
                                                     </Button>
                                                 </div>
                                             </div>
@@ -330,8 +375,9 @@ export default function SchedulesPage() {
                                             )}
                                         </div>
                                         <div className="text-right">
-                                            <Badge variant={booking.status === 'confirmed' ? 'default' : 'secondary'}>
-                                                {booking.status}
+                                            <Badge variant={booking.status === 'confirmed' ? 'default' : 'secondary'}
+                                                className={booking.status === 'completed' ? 'bg-emerald-100 text-emerald-800' : ''}>
+                                                {booking.status === 'completed' ? 'delivered' : booking.status}
                                             </Badge>
                                             <p className="text-lg font-bold mt-1">{formatPrice(booking.total_price)}</p>
                                             {booking.status === 'confirmed' && (
@@ -430,11 +476,24 @@ export default function SchedulesPage() {
                                 </div>
 
                                 <div className="bg-primary/5 rounded-lg p-3 border border-primary/20">
-                                    <p className="text-sm font-medium">
-                                        Total: {formatPrice(bookingForm.slots_booked * bookingModal.price_per_slot)}
-                                    </p>
+                                    <div className="flex items-center justify-between">
+                                        <p className="text-sm font-medium">
+                                            Total: {formatPrice(bookingForm.slots_booked * bookingModal.price_per_slot)}
+                                        </p>
+                                        {user?.wallet_balance !== undefined && (
+                                            <span className={`text-xs flex items-center gap-1 ${
+                                                (user.wallet_balance || 0) < bookingForm.slots_booked * bookingModal.price_per_slot ? 'text-red-600' : 'text-muted-foreground'
+                                            }`}>
+                                                <Wallet className="w-3 h-3" /> {formatPrice(user.wallet_balance)}
+                                            </span>
+                                        )}
+                                    </div>
                                     <p className="text-xs text-muted-foreground">
                                         {bookingForm.slots_booked} slot(s) × {formatPrice(bookingModal.price_per_slot)}
+                                    </p>
+                                    <p className="text-xs text-muted-foreground mt-2 flex items-start gap-1.5">
+                                        <ShieldCheck className="w-3.5 h-3.5 text-emerald-600 shrink-0 mt-px" />
+                                        Paid from your wallet and held until delivered. Full refund if you cancel before departure.
                                     </p>
                                 </div>
 
@@ -454,6 +513,6 @@ export default function SchedulesPage() {
                     </div>
                 )}
             </div>
-        </DashboardLayout>
+        </Shell>
     );
 }

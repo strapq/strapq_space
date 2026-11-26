@@ -37,6 +37,9 @@ def append_timeline(order: Order, status: str, actor_id: str | None, note: str |
 
 
 async def lock_order(db: AsyncSession, order_id: str) -> Order | None:
+    # flush first: sessions use autoflush=False and populate_existing would discard
+    # any unsaved changes the caller already made to this order in the transaction
+    await db.flush()
     return (await db.execute(
         select(Order).where(Order.id == order_id)
         .with_for_update()
@@ -55,7 +58,10 @@ async def _close_driver_trip(order: Order, db: AsyncSession, now: datetime) -> N
         ))
     )).scalar_one_or_none()
     if trip:
-        duration = (now - trip.started_at).total_seconds() / 60 if trip.started_at else None
+        started = trip.started_at
+        if started is not None and started.tzinfo is None:
+            started = started.replace(tzinfo=timezone.utc)   # SQLite returns naive datetimes
+        duration = (now - started).total_seconds() / 60 if started else None
         distance = None
         if trip.pickup_lat and trip.pickup_lng and trip.dropoff_lat and trip.dropoff_lng:
             distance = calculate_distance(trip.pickup_lat, trip.pickup_lng, trip.dropoff_lat, trip.dropoff_lng)
@@ -131,6 +137,9 @@ async def run_delivery_side_effects(order: Order, db: AsyncSession, chat_message
         f"Your order {order.tracking_code} has been delivered!", "/orders", db)))
     steps.append(("shipment.delivered webhook", lambda: fire_shipment_event(
         db, user_id=order.merchant_id, event="shipment.delivered", order=order)))
+    if order.assigned_partner_id:
+        from services.fms import fire_job_event
+        steps.append(("job.completed webhook", lambda: fire_job_event(db, order, "job.completed")))
 
     for name, step in steps:
         try:

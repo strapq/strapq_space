@@ -89,11 +89,30 @@ async def admin_overview(
     debt_blocked_users = (await db.execute(
         select(func.count(User.id)).where(User.debt_blocked == True)
     )).scalar() or 0
+
+    # Work queues: KYC changes requested, open support issues, storage listings awaiting review
+    from models import SupportIssue, Asset
+    open_issues = (await db.execute(
+        select(func.count(SupportIssue.id)).where(SupportIssue.status.in_(["open", "in_progress", "waiting_on_user"]))
+    )).scalar() or 0
+    urgent_issues = (await db.execute(
+        select(func.count(SupportIssue.id)).where(and_(
+            SupportIssue.status.in_(["open", "in_progress"]), SupportIssue.priority.in_(["high", "urgent"])))
+    )).scalar() or 0
+    pending_listings = (await db.execute(
+        select(func.count(Asset.id)).where(Asset.vetting_status == "pending_review")
+    )).scalar() or 0
     
     return {
         "users": {
             "total": total_users,
             "pending_verifications": pending_verifications,
+        },
+        "queues": {
+            "pending_verifications": pending_verifications,
+            "open_issues": open_issues,
+            "urgent_issues": urgent_issues,
+            "pending_storage_listings": pending_listings,
         },
         "orders": {
             "total": total_orders,
@@ -217,7 +236,11 @@ async def admin_reconcile_order(
     order.reconciled_amount = body.adjusted_amount
     order.reconciled_by = user.id
     order.reconciled_at = datetime.now(timezone.utc)
-    
+    from services.audit import record
+    record(db, user, "order.reconcile", target_type="order", target_id=order.id,
+           summary=f"{user.email} reconciled settlement for {order.tracking_code}",
+           meta={"adjusted_amount": body.adjusted_amount, "notes": body.notes})
+
     await db.commit()
     
     return {

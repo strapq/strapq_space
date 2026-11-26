@@ -19,9 +19,13 @@ import {
     AlertCircle,
     MapPin,
     Star,
-    PackageCheck
+    PackageCheck,
+    Users,
+    Loader2
 } from 'lucide-react';
 import { toast } from 'sonner';
+import { apiError } from '@/lib/apiError';
+import { WhatsAppShareButton } from '@/components/orders/WhatsAppShareButton';
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 
@@ -42,13 +46,17 @@ const statusConfig = {
 };
 
 export default function OrdersPage() {
-    const { isMerchant } = useAuth();
+    const { user } = useAuth();
+    // Senders: businesses and individuals (personal accounts can send packages too)
+    const isMerchant = ['merchant', 'basic'].includes(user?.active_role);
+    const [cancellingId, setCancellingId] = useState(null);
     const [orders, setOrders] = useState([]);
     const [loading, setLoading] = useState(true);
     const [searchTerm, setSearchTerm] = useState('');
     const [statusFilter, setStatusFilter] = useState('');
     const [ratingDialogOpen, setRatingDialogOpen] = useState(false);
     const [orderToRate, setOrderToRate] = useState(null);
+    const [payingId, setPayingId] = useState(null);
 
     useEffect(() => {
         fetchOrders();
@@ -75,9 +83,46 @@ export default function OrdersPage() {
         setRatingDialogOpen(true);
     };
 
-    const filteredOrders = orders.filter(order => 
-        order.tracking_code.toLowerCase().includes(searchTerm.toLowerCase()) ||
-        order.pickup_location.city.toLowerCase().includes(searchTerm.toLowerCase())
+    const cancelOrder = async (order) => {
+        if (!window.confirm(`Cancel ${order.tracking_code}? Riders who were offered it will be told.`)) return;
+        setCancellingId(order.id);
+        try {
+            await axios.put(`${API}/orders/${order.id}/status`, null, { params: { new_status: 'cancelled' } });
+            toast.success('Order cancelled');
+            fetchOrders();
+        } catch (error) {
+            toast.error(apiError(error, 'Could not cancel this order'));
+        } finally {
+            setCancellingId(null);
+        }
+    };
+
+    // Sender picks how the rider is paid once the price is agreed: cash or bank transfer
+    const canChangePayment = (o) => o.order_type !== 'storage' && !['delivered', 'completed', 'cancelled'].includes(o.status);
+    const setPaymentMethod = async (order, method) => {
+        if (order.payment_method === method) return;
+        setPayingId(order.id);
+        try {
+            await axios.put(`${API}/orders/${order.id}/payment-method`, { payment_method: method });
+            setOrders((prev) => prev.map((o) => (o.id === order.id ? { ...o, payment_method: method } : o)));
+            toast.success(method === 'cash' ? 'Rider will be paid in cash' : 'Rider will be paid by bank transfer');
+        } catch (error) {
+            toast.error(apiError(error, 'Could not update the payment method'));
+        } finally {
+            setPayingId(null);
+        }
+    };
+
+    // Still waiting for a rider (no one has accepted yet)
+    const awaitingRider = (o) => ['pending', 'dispatched'].includes(o.status) && !o.assigned_driver_id && o.order_type !== 'storage';
+    const cancellable = (o) => ['pending', 'dispatched', 'matched'].includes(o.status) && !o.handover?.pickup_verified;
+
+    const term = searchTerm.toLowerCase();
+    const filteredOrders = orders.filter(order =>
+        (order.tracking_code || '').toLowerCase().includes(term) ||
+        (order.pickup_location?.city || '').toLowerCase().includes(term) ||
+        (order.delivery_location?.city || '').toLowerCase().includes(term) ||
+        (order.recipient_name || '').toLowerCase().includes(term)
     );
 
     return (
@@ -190,7 +235,7 @@ export default function OrdersPage() {
                                                 <div className="flex items-center gap-6 text-sm">
                                                     <div className="flex items-center gap-2">
                                                         <MapPin className="w-4 h-4 text-muted-foreground" />
-                                                        <span>{order.pickup_location.city}</span>
+                                                        <span>{order.pickup_location?.city || order.pickup_location?.address || 'Pickup'}</span>
                                                     </div>
                                                     {order.delivery_location && (
                                                         <>
@@ -202,7 +247,12 @@ export default function OrdersPage() {
 
                                                 <div className="flex flex-wrap gap-2">
                                                     {order.items.map((item, i) => (
-                                                        <span key={i} className="text-sm bg-secondary px-2 py-1 rounded">
+                                                        <span key={i} className="text-sm bg-secondary px-2 py-1 rounded inline-flex items-center gap-1.5">
+                                                            {item.image_url && (
+                                                                <a href={item.image_url} target="_blank" rel="noopener noreferrer">
+                                                                    <img src={item.image_url} alt={item.name || 'Item photo'} className="w-6 h-6 rounded-sm object-cover" loading="lazy" />
+                                                                </a>
+                                                            )}
                                                             {item.quantity} {item.unit} {item.name}
                                                         </span>
                                                     ))}
@@ -216,8 +266,59 @@ export default function OrdersPage() {
                                                     <div className="font-heading font-bold text-xl">
                                                         {formatNaira(order.total_price)}
                                                     </div>
+                                                    {order.order_type !== 'storage' && (
+                                                        isMerchant && canChangePayment(order) ? (
+                                                            <div className="mt-1 inline-flex rounded-sm border text-xs overflow-hidden" role="group" aria-label="Payment method" data-testid="payment-method-toggle">
+                                                                {['cash', 'transfer'].map((m) => (
+                                                                    <button
+                                                                        key={m}
+                                                                        type="button"
+                                                                        disabled={payingId === order.id}
+                                                                        onClick={() => setPaymentMethod(order, m)}
+                                                                        className={`px-2 py-0.5 ${(order.payment_method || 'cash') === m ? 'bg-primary text-primary-foreground' : 'bg-background hover:bg-muted'}`}
+                                                                        data-testid={`payment-${m}`}
+                                                                    >
+                                                                        {m === 'cash' ? 'Cash' : 'Transfer'}
+                                                                    </button>
+                                                                ))}
+                                                            </div>
+                                                        ) : (
+                                                            <div className="text-xs text-muted-foreground mt-1">
+                                                                Paid by {(order.payment_method || 'cash') === 'cash' ? 'cash' : 'transfer'}
+                                                            </div>
+                                                        )
+                                                    )}
                                                 </div>
-                                                <div className="flex gap-2">
+                                                <div className="flex flex-wrap gap-2 justify-end">
+                                                    {isMerchant && awaitingRider(order) && (
+                                                        <Link to={`/orders/${order.id}`}>
+                                                            <Button size="sm" className="rounded-sm" data-testid="find-riders-btn">
+                                                                <Users className="w-4 h-4 mr-1" />
+                                                                Find riders
+                                                            </Button>
+                                                        </Link>
+                                                    )}
+                                                    {isMerchant && cancellable(order) && (
+                                                        <Button
+                                                            variant="ghost"
+                                                            size="sm"
+                                                            className="rounded-sm text-destructive"
+                                                            onClick={() => cancelOrder(order)}
+                                                            disabled={cancellingId === order.id}
+                                                            data-testid="cancel-order-btn"
+                                                        >
+                                                            {cancellingId === order.id ? <Loader2 className="w-4 h-4 animate-spin" /> : 'Cancel'}
+                                                        </Button>
+                                                    )}
+                                                    {isMerchant && order.order_type !== 'storage' && !['delivered', 'completed', 'cancelled'].includes(order.status) && (
+                                                        <WhatsAppShareButton
+                                                            trackingCode={order.tracking_code}
+                                                            recipientPhone={order.recipient_phone}
+                                                            recipientName={order.recipient_name}
+                                                            orderId={order.assigned_driver_id && ['matched', 'in_transit'].includes(order.status) ? order.id : undefined}
+                                                            label={order.recipient_phone ? 'WhatsApp recipient' : 'Share on WhatsApp'}
+                                                        />
+                                                    )}
                                                     {/* Rating for delivered orders */}
                                                     {order.status === 'delivered' && isMerchant && !order.driver_rating && (
                                                         <Button 
@@ -238,6 +339,11 @@ export default function OrdersPage() {
                                                             <span>{order.driver_rating}/5</span>
                                                         </div>
                                                     )}
+                                                    {order.order_type !== 'storage' && (
+                                                        <Link to={`/support?order=${order.id}`} className="text-xs text-muted-foreground hover:text-foreground self-center" data-testid="report-problem-link">
+                                                            Report a problem
+                                                        </Link>
+                                                    )}
                                                     <Link to={`/track/${order.tracking_code}`}>
                                                         {order.handover?.awaiting_vendor_confirmation && isMerchant ? (
                                                             <Button size="sm" className="rounded-sm bg-amber-500 hover:bg-amber-600 text-white" data-testid="confirm-pickup-link">
@@ -246,7 +352,7 @@ export default function OrdersPage() {
                                                             </Button>
                                                         ) : (
                                                             <Button variant="outline" size="sm" className="rounded-sm">
-                                                                Track Order
+                                                                {order.assigned_driver_id && !['delivered', 'completed', 'cancelled'].includes(order.status) ? 'Track & chat' : 'Track Order'}
                                                             </Button>
                                                         )}
                                                     </Link>

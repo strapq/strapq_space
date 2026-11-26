@@ -1,0 +1,21 @@
+node_modules/
+.expo/
+dist/
+web-build/
+android/
+ios/
+
+# local env / secrets
+.env
+.env.local
+google-services.json
+GoogleService-Info.plist
+*.jks
+*.keystore
+*.p8
+*.p12
+*.mobileprovision
+
+npm-debug.*
+yarn-error.*
+.DS_Store

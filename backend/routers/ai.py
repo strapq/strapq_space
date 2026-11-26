@@ -3,7 +3,9 @@
 # Uses LiteLLM for model-agnostic inference with caching and token management.
 
 from fastapi import APIRouter, HTTPException, Depends, Query
-from typing import Optional
+from typing import Optional, List, Dict
+import json
+from pydantic import BaseModel, Field
 from sqlalchemy import select, and_, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -12,6 +14,7 @@ from models import User, Asset, Order, LogisticsPartner, PartnerConnection
 from dependencies import get_current_user
 from schemas import *
 from config import logger
+from services import partner_advisor
 from services.ai_service import (
     recommend_partners,
     analyze_delivery_route,
@@ -43,119 +46,73 @@ async def ai_recommend_partners(
     db: AsyncSession = Depends(get_db),
 ):
     """
-    AI-powered partner recommendations based on the user's business profile,
-    industry, location, and service level expectations.
-
-    Returns ranked list of logistics partners with match reasoning.
+    Partner recommendations from the user's profile (home state, industry, volume)
+    and recent delivery corridors. Same engine as the advisor, no inputs needed.
     """
-    # Build business profile from user data
-    business_profile = {
-        "business_name": user.business_name or user.full_name,
-        "industry": user.industry_vertical,
-        "city": user.city,
-        "state": user.state,
-        "employee_count": user.employee_count,
-        "service_level_expectation": user.service_level_expectation,
-        "needs_transportation": True,
-        "needs_warehousing": bool(user.active_role == "merchant"),
-        "certifications": user.certifications or [],
-        "operating_hours": user.operating_hours,
-    }
+    recent = (await db.execute(
+        select(Order.pickup_city, Order.delivery_city)
+        .where(and_(Order.merchant_id == user.id, Order.pickup_city.isnot(None), Order.delivery_city.isnot(None)))
+        .order_by(Order.created_at.desc()).limit(30)
+    )).all()
+    seen, corridors = set(), []
+    for a, b in recent:
+        key = (a.strip().lower(), b.strip().lower())
+        if key not in seen:
+            seen.add(key)
+            corridors.append({"from": a, "to": b})
+    result = await partner_advisor.advise(db, user, corridors=corridors[:3])
+    if not result["recommendations"]:
+        result["message"] = "No matching partners yet. Try the advisor with your main routes."
+    result["ai_powered"] = False
+    return result
 
-    # Get recent orders for context
-    orders_result = await db.execute(
-        select(Order)
-        .where(Order.merchant_id == user.id)
-        .order_by(Order.created_at.desc())
-        .limit(10)
+
+class PartnerAdvisorRequest(BaseModel):
+    corridors: List[Dict[str, str]] = Field(default_factory=list, max_length=5)  # [{"from": "Lagos", "to": "Ibadan"}]
+    priority: str = "reliability"            # cost | speed | cold_chain | reliability
+    industry: Optional[str] = None
+    monthly_volume: Optional[str] = None      # "1-50/month" | "50-200/month" | "200-1000/month" | "1000+/month"
+
+
+@router.post("/api/ai/partner-advisor")
+async def ai_partner_advisor(
+    body: PartnerAdvisorRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Strategic partner advisor: ranks carriers for the merchant's routes and priority,
+    with an explainable match score, reasons and negotiation tips. When AI is
+    configured it rewrites the rationale/summary; ranking never depends on it.
+    """
+    result = await partner_advisor.advise(
+        db, user, corridors=body.corridors, priority=body.priority,
+        industry=body.industry, monthly_volume=body.monthly_volume,
     )
-    recent_orders = orders_result.scalars().all()
-
-    order_summary = {
-        "total_orders": len(recent_orders),
-        "order_types": list(set(o.order_type for o in recent_orders)),
-        "avg_delivery_fee": (
-            sum(o.delivery_fee or 0 for o in recent_orders) / max(len(recent_orders), 1)
-        ),
-        "cities_served": list(set(o.delivery_city for o in recent_orders if o.delivery_city)),
-    }
-    business_profile["order_history_summary"] = order_summary
-
-    # Find available partners (not already connected)
-    connected_result = await db.execute(
-        select(PartnerConnection.partner_id).where(
-            and_(
-                PartnerConnection.merchant_id == user.id,
-                PartnerConnection.status == "approved",
-            )
+    result["ai_powered"] = False
+    top = result["recommendations"]
+    if top and get_ai_status().get("configured"):
+        compact = [{"partner_id": r["partner_id"], "name": r["business_name"], "score": r["match_score"],
+                    "reasons": r["reasons"], "fleet": r["fleet"], "states": r["coverage_states"][:8],
+                    "price": r["price_estimate"], "tier": r["trust_tier"]} for r in top]
+        ai = await complete_json(
+            prompt=(f"Merchant needs: {json.dumps(result['inputs'])}\nRanked carriers: {json.dumps(compact)}\n"
+                    "Keep the ranking. Return JSON {\"summary\": one sentence, "
+                    "\"rationale\": {partner_id: one or two sentences why it fits this merchant}, "
+                    "\"tips\": [up to 3 short negotiation or contract tips]}"),
+            system_prompt=SYSTEM_PROMPT_LOGISTICS, temperature=0.3, max_tokens=900,
         )
-    )
-    connected_ids = [r[0] for r in connected_result.fetchall()]
-
-    partners_query = select(LogisticsPartner).where(
-        LogisticsPartner.status == "active"
-    )
-    if connected_ids:
-        partners_query = partners_query.where(
-            LogisticsPartner.id.notin_(connected_ids)
-        )
-
-    partners_result = await db.execute(partners_query.limit(30))
-    partners = partners_result.scalars().all()
-
-    if not partners:
-        return {
-            "recommendations": [],
-            "message": "No new partners available. You may already be connected to all active partners.",
-        }
-
-    # Get partner owner info for richer context
-    available_partners = []
-    for p in partners:
-        owner_result = await db.execute(select(User).where(User.id == p.owner_id))
-        owner = owner_result.scalar_one_or_none()
-
-        available_partners.append({
-            "partner_id": p.id,
-            "company_name": p.company_name,
-            "coverage_areas": p.coverage_areas or [],
-            "vehicle_types": p.vehicle_types or [],
-            "rating": p.rating or 0,
-            "completed_jobs": p.completed_jobs or 0,
-            "pricing_model": p.pricing_model,
-            "trust_tier": owner.trust_tier if owner else "newbie",
-            "city": owner.city if owner else None,
-            "state": owner.state if owner else None,
-            "certifications": owner.certifications if owner else [],
-            "offers_transportation": owner.offers_transportation if owner else False,
-            "offers_warehousing": owner.offers_warehousing if owner else False,
-        })
-
-    # Call AI
-    result = await recommend_partners(business_profile, available_partners)
-
-    if result.get("error"):
-        # Graceful fallback: return partners sorted by rating
-        fallback = sorted(available_partners, key=lambda x: -x.get("rating", 0))[:5]
-        return {
-            "recommendations": [
-                {
-                    "partner_id": p["partner_id"],
-                    "company_name": p["company_name"],
-                    "rating": p["rating"],
-                    "match_score": 70,
-                    "reasoning": "Recommended based on rating and availability.",
-                }
-                for p in fallback
-            ],
-            "ai_powered": False,
-            "fallback_reason": result.get("error"),
-        }
-
-    return {
-        **result,
-        "ai_powered": True,
-    }
+        if not ai.get("error"):
+            rationale = ai.get("rationale") or {}
+            for r in top:
+                if isinstance(rationale.get(r["partner_id"]), str):
+                    r["rationale"] = rationale[r["partner_id"]]
+            if isinstance(ai.get("tips"), list) and ai["tips"]:
+                result["tips"] = [str(t) for t in ai["tips"][:3]] + result["tips"][:1]
+            if isinstance(ai.get("summary"), str):
+                result["summary"] = ai["summary"]
+            result["ai_powered"] = True
+    return result
 
 
 # ==================== ROUTE ANALYSIS ====================
@@ -226,8 +183,8 @@ async def ai_business_insights(
     business_data = {
         "business_name": user.business_name or user.full_name,
         "industry": user.industry_vertical,
-        "city": user.city,
-        "state": user.state,
+        "city": user.business_city,
+        "state": user.business_state,
         "trust_tier": user.trust_tier,
         "employee_count": user.employee_count,
         "member_since": user.created_at.isoformat() if user.created_at else None,
@@ -296,7 +253,7 @@ async def ai_ask(
     General-purpose AI assistant for logistics questions.
     Scoped to supply chain, logistics, and StrapQ platform topics.
     """
-    prompt = f"""The user ({user.full_name}, {user.active_role} role, based in {user.city or 'Nigeria'}) asks:
+    prompt = f"""The user ({user.full_name}, {user.active_role} role, based in {user.business_city or 'Nigeria'}) asks:
 
 "{question}"
 

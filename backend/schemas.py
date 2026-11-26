@@ -1,7 +1,7 @@
 # /app/backend/schemas.py
 # All Pydantic request/response models — shared across routers.
 
-from pydantic import BaseModel, Field, EmailStr
+from pydantic import BaseModel, Field, EmailStr, AliasChoices, field_validator
 from typing import List, Optional, Dict, Any
 
 
@@ -21,6 +21,9 @@ class UserRegister(BaseModel):
     business_state: Optional[str] = None
     offers_transportation: Optional[bool] = False
     offers_warehousing: Optional[bool] = False
+    # Businesses only: sole_proprietor (not registered) | business_name (BN) | limited_company (RC)
+    # | partnership | ngo — sets business_registered (which documents verification asks for)
+    business_structure: Optional[str] = Field(None, pattern="^(sole_proprietor|business_name|limited_company|partnership|ngo)$")
 
 class UserLogin(BaseModel):
     email: EmailStr
@@ -68,6 +71,7 @@ class UserResponse(BaseModel):
     vehicle_size_class: Optional[str] = None
     vehicle_wheels: Optional[int] = None
     vehicle_seats: Optional[int] = None
+    vehicle_fuel_type: Optional[str] = None
     vehicle_plate: Optional[str] = None
     vehicle_make: Optional[str] = None
     vehicle_model_name: Optional[str] = None
@@ -83,6 +87,8 @@ class TokenResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
     user: Optional[UserResponse] = None
+    # Registration only: the wallet virtual account couldn't be created yet (retry from Wallet)
+    dva_setup_deferred: Optional[bool] = None
 
 
 # ==================== ASSETS ====================
@@ -116,6 +122,7 @@ class AssetCreate(BaseModel):
     wheeler_type: Optional[int] = None
     size_class: Optional[str] = None      # micro|mini|medium|large|x_large|xx_large
     seat_count: Optional[int] = None      # required for buses
+    fuel_type: Optional[str] = None       # petrol | diesel | cng | electric | hybrid | other
     registration_number: Optional[str] = None
     vehicle_make: Optional[str] = None
     vehicle_model: Optional[str] = None
@@ -155,6 +162,7 @@ class AssetResponse(BaseModel):
     wheeler_type: Optional[int]
     size_class: Optional[str] = None
     seat_count: Optional[int] = None
+    fuel_type: Optional[str] = None
     registration_number: Optional[str]
     vehicle_make: Optional[str]
     vehicle_model: Optional[str]
@@ -176,6 +184,24 @@ class ItemModel(BaseModel):
     unit: Optional[str] = "piece"
     weight_kg: Optional[float] = None
     slots: Optional[int] = None
+    # Optional product photo (public upload URL from POST /api/uploads/image, category "photos").
+    image_url: Optional[str] = Field(default=None, max_length=1000)
+
+    @field_validator("image_url", mode="before")
+    @classmethod
+    def _validate_image_url(cls, v):
+        if v is None:
+            return None
+        if not isinstance(v, str):
+            raise ValueError("image_url must be a string")
+        v = v.strip()
+        if not v:
+            return None
+        # Public uploads are full http(s) URLs (R2 public base or /api/files/public/<key>).
+        # Private refs ("private:<key>") are rejected — drivers/recipients could not view them.
+        if not (v.lower().startswith(("http://", "https://")) or v.startswith("/api/files/public/")):
+            raise ValueError("image_url must be a public http(s) image URL")
+        return v
 
 class OrderCreate(BaseModel):
     order_type: str  # delivery | storage | bundled
@@ -196,10 +222,29 @@ class OrderCreate(BaseModel):
     # Optional vehicle requirements: vehicle must be at least this size / have this many seats
     vehicle_size: Optional[str] = Field(None, pattern="^(micro|mini|medium|large|x_large|xx_large)$")
     min_seats: Optional[int] = Field(None, ge=1, le=120)
+    # Optional exact vehicle type, e.g. "tricycle" (keke) or "van". Synonyms are matched (bike = motorcycle).
+    vehicle_type: Optional[str] = Field(None, max_length=50)
+    # Multi-select: riders with ANY of these vehicles can take the job, e.g. ["motorcycle", "tricycle"].
+    # Empty / omitted = any vehicle. Combined with vehicle_type when both are sent.
+    vehicle_types: Optional[List[str]] = Field(None, max_length=12)
     # Who receives the goods (gets the delivery code). Defaults to the merchant.
     recipient_email: Optional[EmailStr] = None
     recipient_name: Optional[str] = Field(None, max_length=255)
     recipient_phone: Optional[str] = Field(None, max_length=30)
+    # True = "I'm receiving it myself" (the sender gets the delivery code; no recipient details needed)
+    recipient_is_sender: Optional[bool] = None
+    # Pricing & logistics partner selection
+    pricing_mode: Optional[str] = "name_price"  # "name_price" | "logistics_company"
+    offered_price: Optional[float] = None
+    logistics_partner_id: Optional[str] = None
+    payment_bearer: Optional[str] = "sender"    # "sender" | "recipient"
+    payment_method: Optional[str] = "transfer"  # "transfer" | "cash" | "online"
+    # Keep offering to drivers automatically until one accepts.
+    # None = endpoint default (auto-dispatch endpoint: on, plain create: off)
+    auto_dispatch: Optional[bool] = None
+
+class AutoDispatchToggle(BaseModel):
+    enabled: bool
 
 class OrderResponse(BaseModel):
     id: str
@@ -230,8 +275,12 @@ class SlotReferenceResponse(BaseModel):
 # ==================== API KEYS ====================
 
 class APIKeyCreate(BaseModel):
-    name: str
-    platform: str  # shopify, woocommerce, custom
+    name: str = Field(..., min_length=1, max_length=255)
+    platform: str = "custom"  # shopify, woocommerce, custom, marketplace
+    # Carrier routing (used once logistics providers are live)
+    trusted_partners_only: bool = False
+    routing_priority: str = Field("cheapest_first", pattern="^(cheapest_first|preferred_sequence)$")
+    delivery_cost_bearer: str = Field("customer", pattern="^(customer|business)$")
 
 class APIKeyResponse(BaseModel):
     id: str
@@ -247,18 +296,52 @@ class APIKeyResponse(BaseModel):
 # ==================== PARTNERS ====================
 
 class CoverageZone(BaseModel):
-    origin: List[str]
-    destination: List[str]
+    # Every reader (matching, rates, external, roster UI) uses *_cities keys.
+    # Legacy "origin"/"destination" payloads are still accepted.
+    origin_cities: List[str] = Field(default_factory=list, validation_alias=AliasChoices("origin_cities", "origin"))
+    destination_cities: List[str] = Field(default_factory=list, validation_alias=AliasChoices("destination_cities", "destination"))
+
+def _canonical_states(v):
+    if v is None:
+        return v
+    from services.coverage import normalize_states
+    return normalize_states(v)  # ValueError → 422 with the unknown names
+
+
+class LogisticsPartnerUpdate(BaseModel):
+    """Edit an existing carrier listing — only provided fields change."""
+    business_name: Optional[str] = None
+    description: Optional[str] = None
+    coverage_states: Optional[List[str]] = None
+    coverage_zones: Optional[List[CoverageZone]] = None
+    pricing_model: Optional[str] = Field(None, pattern="^(static|dynamic)$")
+    static_rates: Optional[Dict[str, float]] = None
+    base_drop_fee: Optional[float] = Field(None, ge=0)
+    price_per_km: Optional[float] = Field(None, ge=0)
+    price_per_slot: Optional[float] = Field(None, ge=0)
+    is_active: Optional[bool] = None
+
+    @field_validator("coverage_states")
+    @classmethod
+    def _states(cls, v):
+        return _canonical_states(v)
 
 class LogisticsPartnerCreate(BaseModel):
+    business_name: Optional[str] = None  # defaults to the user's business name
     description: Optional[str] = None
-    coverage_zones: Optional[List[CoverageZone]] = []
+    coverage_states: Optional[List[str]] = []   # states you deliver in (primary)
+    coverage_zones: Optional[List[CoverageZone]] = []  # optional specific city routes
     pricing_model: Optional[str] = "static"
     static_rates: Optional[Dict[str, float]] = {}
     base_drop_fee: Optional[float] = 0
     price_per_km: Optional[float] = 0
     price_per_slot: Optional[float] = 0
     max_concurrent_jobs: Optional[int] = 10
+
+    @field_validator("coverage_states")
+    @classmethod
+    def _states(cls, v):
+        return _canonical_states(v)
 
 
 # ==================== WALLET ====================
@@ -282,9 +365,12 @@ class PushUnsubscribeRequest(BaseModel):
 class ExternalOrderRequest(BaseModel):
     pickup_address: str
     pickup_city: str
+    pickup_state: Optional[str] = None      # used for state-based carrier coverage
     delivery_address: str
     delivery_city: str
+    delivery_state: Optional[str] = None
     items: Optional[List[dict]] = []
+    slots_needed: Optional[int] = None
     recipient_name: Optional[str] = None
     recipient_phone: Optional[str] = None
     delivery_fee: Optional[float] = None
@@ -334,6 +420,9 @@ class DriverAvailabilityRequest(BaseModel):
     lat: Optional[float] = Field(None, ge=-90, le=90)
     lng: Optional[float] = Field(None, ge=-180, le=180)
 
+class DriverPreferencesRequest(BaseModel):
+    max_active_orders: int = Field(..., ge=1, le=5)  # concurrent orders the driver will carry
+
 class RatingRequest(BaseModel):
     rating: int = Field(..., ge=1, le=5)
     review: Optional[str] = None
@@ -350,12 +439,15 @@ class DriverVehicleRequest(BaseModel):
     vehicle_size_class: Optional[str] = None   # micro|mini|medium|large|x_large|xx_large
     vehicle_wheels: Optional[int] = None
     vehicle_seats: Optional[int] = None        # required for buses
+    vehicle_fuel_type: Optional[str] = None    # petrol | diesel | cng | electric | hybrid | other (bicycles: none)
 
 
 # ==================== NEGOTIATION ====================
 
 class NegotiationOfferRequest(BaseModel):
     price: float
+    # Merchant counters: which driver's negotiation (several drivers may negotiate at once)
+    negotiation_id: Optional[str] = None
 
 
 # ==================== ADMIN ====================
@@ -365,8 +457,10 @@ class AdminVerificationAction(BaseModel):
     reject_reason: Optional[str] = None
 
 class ReconcileRequest(BaseModel):
-    reconciled_amount: float
-    notes: Optional[str] = None
+    # The admin UI sends `adjusted_amount`; `reconciled_amount` kept as an alias.
+    adjusted_amount: Optional[float] = Field(
+        None, validation_alias=AliasChoices("adjusted_amount", "reconciled_amount"))
+    notes: str = Field(..., min_length=1)
 
 
 # ==================== FLEET ====================
@@ -375,6 +469,11 @@ class InviteDriverRequest(BaseModel):
     email: str
     full_name: str
     phone: str
+
+class PartnerDispatchSettings(BaseModel):
+    allow_driver_negotiation: Optional[bool] = None
+    negotiation_max_markup_pct: Optional[int] = Field(None, ge=0, le=100)
+    max_orders_per_driver: Optional[int] = Field(None, ge=1, le=5)
 
 class AcceptInvitationRequest(BaseModel):
     email: str
@@ -420,6 +519,8 @@ class VerificationSubmitRequest(BaseModel):
     nin_doc_url: Optional[str] = None
     cac_number: Optional[str] = None
     selfie_photo_url: Optional[str] = None
+    licence_number: Optional[str] = Field(None, max_length=100)   # drivers
+    selfie_liveness_passed: Optional[bool] = None                # on-device camera capture
 
 class DriverProofRequest(BaseModel):
     photo_url: str  # URL to uploaded proof photo

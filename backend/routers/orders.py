@@ -47,13 +47,30 @@ from services.matching import (
     public_driver_view, OFFER_TARGET,
 )
 from services.geo_city import match_city_keys
+from services.coverage import coverage_check, static_price
 from services import order_state
 from config import REQUIRE_DELIVERY_CODE
 from services.delivery_completion import (
     complete_delivery, run_delivery_side_effects, lock_order, append_timeline,
 )
 from models import OrderOffer
+from services.job_claim import close_negotiations
+# Order creation lives in one service shared by web, bulk, /v1 and legacy endpoints.
+# Re-exported here for existing callers/tests.
+from services.shipment_service import (
+    create_shipment, calculate_delivery_price,
+    apply_recipient as _apply_recipient, notify_recipient as _notify_recipient,
+    _phone_key, _account_by_phone,
+    _geocode as geocode_location, is_placeholder_coord, normalize_vehicle_type,
+)
+from services.vehicle_class import compatible_types
+from services.driver_location import tracking_poll_seconds
+from services.commission import required_wallet_balance
+from dependencies import ensure_feature
+from dependencies import Actor, as_actor, require_permission, resolve_actor
 
+
+from pydantic import BaseModel
 
 router = APIRouter(tags=['Orders'])
 
@@ -64,9 +81,10 @@ from routers.handover import handover_summary
 
 @router.get("/api/orders")
 async def get_orders(
-    user: User = Depends(get_current_user),
+    actor: Actor = Depends(require_permission("orders:view")),
     db: AsyncSession = Depends(get_db)
 ):
+    user = as_actor(actor).owner  # team members see the business's orders
     result = await db.execute(
         select(Order).where(Order.merchant_id == user.id).order_by(Order.created_at.desc())
     )
@@ -103,6 +121,8 @@ async def get_orders(
         "notes": o.notes,
         "preferred_date": o.preferred_date,
         "paid": o.paid,
+        "payment_method": o.payment_method,
+        "vehicle_types": o.vehicle_types or ([o.vehicle_type] if o.vehicle_type else []),
         "assigned_driver_id": o.assigned_driver_id,
         "recipient_name": o.off_platform_recipient_name,
         "recipient_phone": o.off_platform_recipient_phone,
@@ -112,73 +132,32 @@ async def get_orders(
     } for o in orders]
 
 
-async def _apply_recipient(order: Order, order_data: OrderCreate, db: AsyncSession) -> None:
-    """Copy recipient details; link a strapQ account when the email matches one."""
-    if order_data.recipient_name:
-        order.off_platform_recipient_name = order_data.recipient_name
-    if order_data.recipient_phone:
-        order.off_platform_recipient_phone = order_data.recipient_phone
-    if order_data.recipient_email:
-        email = str(order_data.recipient_email).strip().lower()
-        order.recipient_email = email
-        account = (await db.execute(select(User.id).where(func.lower(User.email) == email).limit(1))).scalars().first()
-        if account and account != order.merchant_id:
-            order.recipient_user_id = account
-
-
 @router.post("/api/orders")
 async def create_order(
     order_data: OrderCreate,
-    user: User = Depends(get_current_user),
+    actor: Actor = Depends(require_permission("orders:create")),
     db: AsyncSession = Depends(get_db)
 ):
-    tracking_code = generate_tracking_code()
-    
-    # Calculate price
-    total_price = 0
-    if order_data.order_type == "storage" and order_data.slots_needed:
-        # Default rate: 500 per slot per day
-        total_price = order_data.slots_needed * 500 * (order_data.storage_duration_days or 1)
-    
-    order = Order(
-        merchant_id=user.id,
-        order_type=order_data.order_type,
-        tracking_code=tracking_code,
-        items=[item.dict() for item in order_data.items],
-        pickup_address=order_data.pickup_location.address if order_data.pickup_location else None,
-        pickup_city=order_data.pickup_location.city if order_data.pickup_location else None,
-        pickup_state=order_data.pickup_location.state if order_data.pickup_location else None,
-        pickup_lat=order_data.pickup_location.lat if order_data.pickup_location else None,
-        pickup_lng=order_data.pickup_location.lng if order_data.pickup_location else None,
-        delivery_address=order_data.delivery_location.address if order_data.delivery_location else None,
-        delivery_city=order_data.delivery_location.city if order_data.delivery_location else None,
-        delivery_state=order_data.delivery_location.state if order_data.delivery_location else None,
-        delivery_lat=order_data.delivery_location.lat if order_data.delivery_location else None,
-        delivery_lng=order_data.delivery_location.lng if order_data.delivery_location else None,
-        storage_duration_days=order_data.storage_duration_days,
-        slots_booked=order_data.slots_needed,
-        total_price=total_price,
-        notes=order_data.notes,
-        preferred_date=order_data.preferred_date
-    )
-    await _apply_recipient(order, order_data, db)
-    
-    db.add(order)
-    await db.commit()
-    await db.refresh(order)
-    
+    """Create an order. Delivery orders need geocodable pickup/drop locations.
+    Set auto_dispatch=true to start offering it to drivers immediately."""
+    actor = as_actor(actor)
+    dispatch = bool(order_data.auto_dispatch)
+    order, result = await create_shipment(db, actor.owner, order_data, source="web", dispatch=dispatch,
+                                          meta=actor.audit_meta())
     return {
         "id": order.id,
         "tracking_code": order.tracking_code,
         "status": order.status,
         "total_price": order.total_price,
+        "delivery_fee": order.delivery_fee,
+        "dispatched_to": len(result["new"]) if result else 0,
         "message": "Order created successfully"
     }
 
 @router.post("/api/orders/match")
 async def match_order(
     order_data: OrderCreate,
-    user: User = Depends(get_current_user),
+    actor: Actor = Depends(require_permission("orders:create")),
     db: AsyncSession = Depends(get_db)
 ):
     """
@@ -186,46 +165,74 @@ async def match_order(
 
     For delivery orders: uses proximity-based driver matching with scoring
     (proximity 40%, rating 25%, trust tier 20%, completion rate 15%).
-    Only returns verified, online, onboarded drivers within 50km.
+    Expanding radius around the pickup: 100 m → 500 m → 1 km → 5 km (nearest ring first).
+    `vehicle_types` is a multi-select: riders with ANY of the chosen vehicles qualify.
 
     For storage orders: uses existing asset-based matching (4-quadrant filter).
     """
 
+    if order_data.logistics_partner_id or (order_data.pricing_mode or "") == "logistics_company":
+        ensure_feature("providers")
+    from services.shipment_service import ensure_sender_verified
+    ensure_sender_verified(as_actor(actor).owner)
+
     # ── DELIVERY ORDERS: top-3 drivers in the pickup city ──
     if order_data.order_type in ("delivery", "logistics"):
+        await geocode_location(order_data.pickup_location)
         pickup_lat = order_data.pickup_location.lat if order_data.pickup_location else None
         pickup_lng = order_data.pickup_location.lng if order_data.pickup_location else None
 
-        if pickup_lat is None or pickup_lng is None:
+        if pickup_lat is None or pickup_lng is None or is_placeholder_coord(pickup_lat, pickup_lng):
             raise HTTPException(
-                status_code=400,
-                detail="Pickup coordinates (lat, lng) are required for delivery matching"
+                status_code=422,
+                detail="Could not locate the pickup address. Pick it on the map or add the street, area and city."
             )
 
         typed_city = order_data.pickup_location.city if order_data.pickup_location else None
         city_keys, city = await match_city_keys(pickup_lat, pickup_lng, typed_city)
 
-        drivers = await find_eligible_drivers(
+        delivery_fee, partner_id, partner = await calculate_delivery_price(order_data, db)
+
+        from services.matching import search_drivers
+        from services.shipment_service import normalize_vehicle_types
+        from services.vehicle_class import compatible_types_for
+        wanted = normalize_vehicle_types(order_data.vehicle_type, order_data.vehicle_types)
+        search = await search_drivers(
             pickup_lat=pickup_lat,
             pickup_lng=pickup_lng,
             order_type=order_data.order_type,
             is_instant=order_data.is_instant if order_data.is_instant is not None else True,
-            state=order_data.pickup_location.state if order_data.pickup_location else None,
-            city_keys=city_keys or None,
             exclude_driver_ids=order_data.exclude_driver_ids or [],
             limit=OFFER_TARGET,
             db=db,
+            # Logistics company chosen: only its own drivers
+            company_user_id=partner.user_id if partner else None,
+            vehicle_types=compatible_types_for(wanted),
+            min_vehicle_size=order_data.vehicle_size,
+            min_seats=order_data.min_seats,
+            # Same wallet rule as fill_offers: hide independent drivers who couldn't accept
+            min_wallet_balance=required_wallet_balance(delivery_fee) if delivery_fee and float(delivery_fee) > 0 else None,
         )
+        drivers = search["drivers"]
 
         return {
             "matches": [public_driver_view(d) for d in drivers],
             "count": len(drivers),
             "target": OFFER_TARGET,
             "city": city,
+            "vehicle_types": wanted or [],                 # [] = any vehicle
+            "search_radius_km": search["radius_km"],       # ring the drivers were found in (None = nobody)
+            "searched_radii_km": search["searched_km"],    # rings tried, smallest first
+            "max_radius_km": search["rings_km"][-1],
             "match_type": "driver_scored",
+            "estimated_delivery_fee": delivery_fee,
+            "assigned_partner_id": partner_id,
+            "partner_name": partner.business_name if partner else None,
+            "partner_allows_negotiation": bool(partner.allow_driver_negotiation) if partner else True,
         }
 
     # ── STORAGE ORDERS: asset-based matching (existing logic) ──
+    ensure_feature("storage")
     query = select(Asset).where(Asset.status == "available")
 
     if order_data.order_type == "storage":
@@ -238,7 +245,8 @@ async def match_order(
         if order_data.slots_needed:
             query = query.where(Asset.available_slots >= order_data.slots_needed)
     else:
-        query = query.where(Asset.asset_type.in_(["truck", "minivan", "bike", "drone", "tanker"]))
+        from services.vehicle_class import VEHICLE_TYPES as _VEHICLE_TYPES
+        query = query.where(Asset.asset_type.in_(_VEHICLE_TYPES))
 
     if order_data.pickup_location and order_data.pickup_location.city:
         query = query.where(Asset.city == order_data.pickup_location.city)
@@ -282,7 +290,7 @@ async def match_order(
 @router.post("/api/orders/auto-dispatch")
 async def auto_dispatch(
     order_data: OrderCreate,
-    user: User = Depends(get_current_user),
+    actor: Actor = Depends(require_permission("orders:create")),
     db: AsyncSession = Depends(get_db)
 ):
     """
@@ -293,43 +301,13 @@ async def auto_dispatch(
 
     Returns the order + list of notified drivers.
     """
-    tracking_code = generate_tracking_code()
-
-    # Calculate price
-    total_price = 0
-    if order_data.order_type == "storage" and order_data.slots_needed:
-        total_price = order_data.slots_needed * 500 * (order_data.storage_duration_days or 1)
-
-    order = Order(
-        merchant_id=user.id,
-        order_type=order_data.order_type,
-        tracking_code=tracking_code,
-        items=[item.dict() for item in order_data.items],
-        pickup_address=order_data.pickup_location.address if order_data.pickup_location else None,
-        pickup_city=order_data.pickup_location.city if order_data.pickup_location else None,
-        pickup_state=order_data.pickup_location.state if order_data.pickup_location else None,
-        pickup_lat=order_data.pickup_location.lat if order_data.pickup_location else None,
-        pickup_lng=order_data.pickup_location.lng if order_data.pickup_location else None,
-        delivery_address=order_data.delivery_location.address if order_data.delivery_location else None,
-        delivery_city=order_data.delivery_location.city if order_data.delivery_location else None,
-        delivery_state=order_data.delivery_location.state if order_data.delivery_location else None,
-        delivery_lat=order_data.delivery_location.lat if order_data.delivery_location else None,
-        delivery_lng=order_data.delivery_location.lng if order_data.delivery_location else None,
-        storage_duration_days=order_data.storage_duration_days,
-        slots_booked=order_data.slots_needed,
-        total_price=total_price,
-        notes=order_data.notes,
-        preferred_date=order_data.preferred_date,
-        is_instant=order_data.is_instant if order_data.is_instant is not None else True,
-    )
-    await _apply_recipient(order, order_data, db)
-
-    db.add(order)
-    await db.commit()
-    await db.refresh(order)
-
-    # Offer to the top 3 drivers in the pickup city, skipping any the merchant removed
-    result = await fill_offers(order, db, exclude_driver_ids=order_data.exclude_driver_ids or [])
+    if order_data.auto_dispatch is None:
+        # The wizard's one-click dispatch keeps searching unless the merchant opts out
+        order_data.auto_dispatch = True
+    actor = as_actor(actor)
+    order, result = await create_shipment(db, actor.owner, order_data, source="web", dispatch=True,
+                                          meta=actor.audit_meta())
+    result = result or {"new": [], "city": order.pickup_city}
     drivers = result["new"]
 
     return {
@@ -337,7 +315,9 @@ async def auto_dispatch(
         "tracking_code": order.tracking_code,
         "status": order.status,
         "total_price": order.total_price,
+        "delivery_fee": order.delivery_fee,
         "city": result["city"],
+        "auto_dispatch": bool(order.auto_dispatch),
         "dispatched_to": len(drivers),
         "drivers": [{
             "driver_id": d["driver_id"],
@@ -354,11 +334,13 @@ async def auto_dispatch(
 
 # ==================== DRIVER OFFERS (merchant view) ====================
 
-async def _merchant_order(order_id: str, user: User, db: AsyncSession) -> Order:
+async def _merchant_order(order_id: str, actor, db: AsyncSession) -> Order:
+    """The order, if `actor` (an Actor, or a bare User) acts for its merchant (or is admin)."""
+    actor = as_actor(actor)
     order = (await db.execute(select(Order).where(Order.id == order_id))).scalar_one_or_none()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
-    if order.merchant_id != user.id and "admin" not in (user.roles or []):
+    if order.merchant_id != actor.owner.id and "admin" not in (actor.user.roles or []):
         raise HTTPException(status_code=403, detail="Not authorized for this order")
     return order
 
@@ -366,11 +348,11 @@ async def _merchant_order(order_id: str, user: User, db: AsyncSession) -> Order:
 @router.get("/api/orders/{order_id}/offers")
 async def get_order_offers(
     order_id: str,
-    user: User = Depends(get_current_user),
+    actor: Actor = Depends(require_permission("orders:dispatch")),
     db: AsyncSession = Depends(get_db)
 ):
     """Live driver recommendations (up to 3), the accepted driver, and offer history."""
-    order = await _merchant_order(order_id, user, db)
+    order = await _merchant_order(order_id, actor, db)
     return await serialize_order_offers(order, db)
 
 
@@ -378,11 +360,11 @@ async def get_order_offers(
 async def remove_order_offer(
     order_id: str,
     offer_id: str,
-    user: User = Depends(get_current_user),
+    actor: Actor = Depends(require_permission("orders:dispatch")),
     db: AsyncSession = Depends(get_db)
 ):
     """Merchant rejects a recommended driver. The next-best driver in the city fills the slot."""
-    order = await _merchant_order(order_id, user, db)
+    order = await _merchant_order(order_id, actor, db)
     if order.job_accepted_at:
         raise HTTPException(status_code=409, detail="A driver has already accepted this job")
 
@@ -397,6 +379,7 @@ async def remove_order_offer(
     offer.status = "removed"
     offer.reason = "removed_by_merchant"
     offer.responded_at = datetime.now(timezone.utc)
+    await close_negotiations(db, order_id, driver_id=offer.driver_id, status="declined")
     await db.commit()
 
     result = await fill_offers(order, db)
@@ -408,22 +391,72 @@ async def remove_order_offer(
 @router.post("/api/orders/{order_id}/offers/refill")
 async def refill_order_offers(
     order_id: str,
-    user: User = Depends(get_current_user),
+    actor: Actor = Depends(require_permission("orders:dispatch")),
     db: AsyncSession = Depends(get_db)
 ):
     """'Search again': top the order back up to 3 live offers (e.g. after drivers come online)."""
-    order = await _merchant_order(order_id, user, db)
+    order = await _merchant_order(order_id, actor, db)
     result = await fill_offers(order, db)
     payload = await serialize_order_offers(order, db)
     payload["replacements_offered"] = len(result["new"])
     return payload
+
+
+@router.put("/api/orders/{order_id}/auto-dispatch")
+async def set_order_auto_dispatch(
+    order_id: str,
+    body: AutoDispatchToggle,
+    actor: Actor = Depends(require_permission("orders:dispatch")),
+    db: AsyncSession = Depends(get_db)
+):
+    """Turn automatic driver search on/off for an order still waiting for a driver."""
+    order = await _merchant_order(order_id, actor, db)
+    if order.job_accepted_at:
+        raise HTTPException(status_code=409, detail="A driver has already accepted this job")
+    order.auto_dispatch = body.enabled
+    await db.commit()
+    new = 0
+    if body.enabled and order.order_type == "delivery":
+        new = len((await fill_offers(order, db))["new"])
+    payload = await serialize_order_offers(order, db)
+    payload["replacements_offered"] = new
+    return payload
+
+class PaymentMethodUpdate(BaseModel):
+    payment_method: str
+
+
+@router.put("/api/orders/{order_id}/payment-method")
+async def set_order_payment_method(
+    order_id: str,
+    body: PaymentMethodUpdate,
+    actor: Actor = Depends(require_permission("orders:create")),
+    db: AsyncSession = Depends(get_db)
+):
+    """Sender chooses how the driver is paid — cash or bank transfer — e.g. once a
+    negotiated price is agreed. Allowed until the order is delivered. The driver is notified."""
+    from services.shipment_service import normalize_payment_method
+    order = await _merchant_order(order_id, actor, db)
+    if order.status in ("delivered", "completed", "cancelled"):
+        raise HTTPException(status_code=409, detail=f"Order is already {order.status}")
+    method = normalize_payment_method(body.payment_method)
+    changed = method != order.payment_method
+    order.payment_method = method
+    await db.commit()
+    if changed and order.assigned_driver_id:
+        label = "cash" if method == "cash" else "bank transfer"
+        await notify_user(order.assigned_driver_id, "Payment method updated",
+                          f"{order.tracking_code}: the sender will pay by {label}.", "/driver", db)
+    return {"id": order.id, "payment_method": order.payment_method}
+
 
 @router.put("/api/orders/{order_id}/status")
 async def update_order_status(
     order_id: str,
     new_status: str,
     user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db)
+    db: AsyncSession = Depends(get_db),
+    x_act_as: Optional[str] = Header(None, alias="X-Act-As"),
 ):
     new_status = (new_status or "").strip().lower()
     result = await db.execute(select(Order).where(Order.id == order_id))
@@ -434,6 +467,12 @@ async def update_order_status(
     # Who is asking?
     is_admin = "admin" in (user.roles or [])
     is_merchant = order.merchant_id == user.id
+    member = None  # team member acting for the order's merchant (X-Act-As)
+    if not is_merchant and isinstance(x_act_as, str) and x_act_as and x_act_as == order.merchant_id:
+        try:
+            member = await resolve_actor(user, x_act_as, db)
+        except HTTPException:
+            member = None
     is_carrier = order.assigned_driver_id == user.id
     if not is_carrier and order.assigned_assets:
         provider_check = await db.execute(
@@ -444,7 +483,14 @@ async def update_order_status(
         )
         is_carrier = provider_check.scalar_one_or_none() is not None
 
-    if not (is_admin or is_merchant or is_carrier):
+    member_allowed = set()
+    if member is not None:
+        if member.can("orders:cancel"):
+            member_allowed.add(order_state.CANCELLED)
+        if member.can("orders:dispatch"):
+            member_allowed.add(order_state.COMPLETED)
+
+    if not (is_admin or is_merchant or is_carrier or member_allowed):
         raise HTTPException(status_code=403, detail="Not authorized")
 
     # What may each party set? (admin: any legal transition)
@@ -453,6 +499,7 @@ async def update_order_status(
         allowed_for_role |= {order_state.CANCELLED, order_state.COMPLETED}
     if is_carrier:
         allowed_for_role |= {order_state.IN_TRANSIT, order_state.DELIVERED}
+    allowed_for_role |= member_allowed
     if not is_admin and new_status not in allowed_for_role:
         raise HTTPException(status_code=403, detail=f"You cannot set status '{new_status}' on this order")
 
@@ -480,6 +527,9 @@ async def update_order_status(
     order.status = new_status
     append_timeline(order, new_status, user.id)
     if new_status == order_state.CANCELLED:
+        if order.commission_deducted and not order.pickup_verified:
+            from services.commission import refund_commission
+            await refund_commission(order, db, reason="order cancelled before pickup")
         # Withdraw any live driver offers
         await db.execute(
             update(OrderOffer)
@@ -489,6 +539,10 @@ async def update_order_status(
         )
     await db.commit()
 
+    if new_status == order_state.CANCELLED and order.assigned_partner_id:
+        from services.fms import fire_job_event
+        await fire_job_event(db, order, "job.cancelled")
+
     # Send notification
     if new_status == order_state.IN_TRANSIT:
         await notify_user(order.merchant_id, "Delivery Started",
@@ -497,41 +551,9 @@ async def update_order_status(
     return {"message": "Status updated", "status": new_status}
 
 
-@router.put("/api/orders/{order_id}/assign")
-async def assign_order(
-    order_id: str,
-    asset_id: str,
-    user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db)
-):
-    result = await db.execute(select(Order).where(Order.id == order_id))
-    order = result.scalar_one_or_none()
-    if not order:
-        raise HTTPException(status_code=404, detail="Order not found")
-    
-    if order.merchant_id != user.id:
-        raise HTTPException(status_code=403, detail="Only merchant can assign")
-    order_state.assert_transition(order.status, order_state.MATCHED)
-    
-    asset_result = await db.execute(
-        select(Asset).where(and_(Asset.id == asset_id, Asset.status == "available"))
-    )
-    asset = asset_result.scalar_one_or_none()
-    if not asset:
-        raise HTTPException(status_code=404, detail="Asset not found or not available")
-    
-    # Assign
-    await db.execute(update(Order).where(Order.id == order_id).values(
-        assigned_assets=[asset_id], status="matched"
-    ))
-    await db.execute(update(Asset).where(Asset.id == asset_id).values(status="busy"))
-    await db.commit()
-    
-    # Notify provider
-    await notify_user(asset.owner_id, "New Job Assigned!",
-        f"You have a new {order.order_type} job: {order.tracking_code}", "/driver", db)
-    
-    return {"message": "Order assigned", "asset_id": asset_id, "status": "matched"}
+# PUT /api/orders/{order_id}/assign was removed: it set status 'matched' without a
+# driver claim (no assigned_driver_id / delivery code), leaving a dead-end job.
+# Drivers claim jobs via services.job_claim.claim_order (accept / negotiate / v1 dispatch).
 
 @router.get("/api/track/{tracking_code}")
 async def track_order(tracking_code: str, db: AsyncSession = Depends(get_db)):
@@ -547,10 +569,10 @@ async def track_order(tracking_code: str, db: AsyncSession = Depends(get_db)):
     )
     location = loc_result.scalar_one_or_none()
     
-    # Phase names/poll cadence used by the web tracking page
+    # Phase names used by the web tracking page; poll cadence is near real-time
+    # (15s near pickup/drop-off, 25s en route, 30s otherwise — see driver_location)
     phase_map = {"nearby": "arriving", "approaching": "close", "en_route": "medium",
                  "far": "far", "very_far": "very_far"}
-    poll_seconds = {"arriving": 30, "close": 60, "medium": 120, "far": 300, "very_far": 600}
     phase = phase_map.get(location.phase) if location else None
 
     driver_info = None
@@ -574,18 +596,16 @@ async def track_order(tracking_code: str, db: AsyncSession = Depends(get_db)):
         "pickup_state": order.pickup_state,
         "delivery_city": order.delivery_city,
         "delivery_state": order.delivery_state,
+        # Public page: progress only — exact GPS is for the sender / driver / recipient
+        # (GET /api/orders/{id}/live, GET /api/track/{id}/location)
         "current_location": {
-            "lat": location.lat,
-            "lng": location.lng,
-            "speed": location.speed,
-            "heading": location.heading,
             "distance_km": location.distance_to_destination,
             "eta_minutes": location.eta_minutes
         } if location else None,
         "distance_km": round(location.distance_to_destination, 1) if location and location.distance_to_destination is not None else None,
         "eta_minutes": location.eta_minutes if location else None,
         "phase": phase,
-        "poll_interval": poll_seconds.get(phase, 60),
+        "poll_interval": tracking_poll_seconds(order, location),
         "asset": driver_info,
         "pickup_verified": bool(order.pickup_verified),
         "delivered_at": order.delivery_verified_at.isoformat() if order.delivery_verified_at else None,

@@ -102,14 +102,28 @@ async def unsubscribe_push(
     
     return {"success": True, "message": "Unsubscribed from push notifications"}
 
+class RegisterDeviceRequest(BaseModel):
+    token: str
+    platform: str = "unknown"
+
+
 @router.post("/api/push/register-device")
 async def register_mobile_device(
-    token: str,
-    platform: str,
+    body: Optional[RegisterDeviceRequest] = None,
+    token: Optional[str] = Query(None),
+    platform: Optional[str] = Query(None),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    """Register mobile device for push notifications"""
+    """Register mobile device for push notifications.
+
+    Accepts a JSON body {token, platform} (mobile app) or legacy query params.
+    """
+    if body is not None:
+        token, platform = body.token, body.platform
+    if not token:
+        raise HTTPException(status_code=422, detail="token is required")
+    platform = (platform or "unknown")[:20]
     
     device = MobileDevice(
         user_id=user.id,

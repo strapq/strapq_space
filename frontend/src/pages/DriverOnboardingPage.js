@@ -12,18 +12,27 @@ import {
     Loader2, Upload, Camera, FileText
 } from 'lucide-react';
 import axios from 'axios';
+import FileUpload from '@/components/FileUpload';
+import { VehicleTypePicker, vehicleImage } from '@/components/VehicleTypePicker';
+import { usePublicConfig, useVehicleOptions } from '@/hooks/usePublicConfig';
+import { apiError } from '@/lib/apiError';
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 
-const VEHICLE_TYPES = [
-    { id: 'bicycle', label: 'Bicycle', icon: '🚲', description: 'Pedal-powered delivery' },
-    { id: 'motorcycle', label: 'Motorcycle', icon: '🏍️', description: 'Bike / okada' },
-    { id: 'car', label: 'Car / Sedan', icon: '🚗', description: 'Standard car delivery' },
-    { id: 'minivan', label: 'Minivan', icon: '🚐', description: 'Small van / Sienna' },
-    { id: 'van', label: 'Van', icon: '🚛', description: 'Delivery / panel van' },
-    { id: 'bus', label: 'Bus', icon: '🚌', description: 'Bus / coaster' },
-    { id: 'truck', label: 'Truck', icon: '🚚', description: 'Heavy-duty truck' },
-];
+// Presentation only — the list of types (and their labels) comes from the backend
+// vehicle catalogue (GET /api/config/public → vehicles), so web, mobile and the API agree.
+const VEHICLE_META = {
+    bicycle: { icon: '🚲', description: 'Pedal-powered delivery' },
+    motorcycle: { icon: '🏍️', description: 'Bike / okada' },
+    tricycle: { icon: '🛺', description: 'Keke / tuk-tuk' },
+    car: { icon: '🚗', description: 'Standard car delivery' },
+    minivan: { icon: '🚐', description: 'Small van / Sienna' },
+    van: { icon: '🚛', description: 'Delivery / panel van' },
+    bus: { icon: '🚌', description: 'Bus / coaster — needs seat count' },
+    truck: { icon: '🚚', description: 'Heavy-duty truck' },
+    reefer_truck: { icon: '🧊', description: 'Refrigerated / cold-chain truck' },
+    tanker: { icon: '🛢️', description: 'Liquid / fuel tanker' },
+};
 
 const VEHICLE_MAKES = [
     'Toyota', 'Honda', 'Bajaj', 'Hyundai', 'Kia', 'Suzuki', 'Nissan',
@@ -37,6 +46,11 @@ const YEARS = Array.from({ length: 30 }, (_, i) => CURRENT_YEAR - i);
 export default function DriverOnboardingPage() {
     const { user, refreshUser } = useAuth();
     const navigate = useNavigate();
+    const { vehicles } = usePublicConfig();
+    const vehicleOptions = useVehicleOptions();
+    const VEHICLE_TYPES = vehicleOptions.map((v) => ({
+        id: v.value, label: v.label, ...(VEHICLE_META[v.value] || { icon: '🚗', description: '' }),
+    }));
     const [step, setStep] = useState(1);
     const [loading, setLoading] = useState(false);
     const [existingVehicle, setExistingVehicle] = useState(null);
@@ -50,19 +64,31 @@ export default function DriverOnboardingPage() {
         vehicle_color: '',
         vehicle_photo_url: '',
         driver_licence_url: '',
+        vehicle_seats: '',
+        vehicle_fuel_type: '',
     });
+    const needsSeats = (vehicles.seated_types || ['bus']).includes(formData.vehicle_type);
+    const isPedal = (vehicles.pedal_types || ['bicycle']).includes(formData.vehicle_type);
+    const fuelOptions = vehicles.fuel_types || [];
+    const fuelLabel = (v) => (v === 'none' ? 'No engine (pedal)' : fuelOptions.find((f) => f.value === v)?.label || v);
 
     useEffect(() => {
         // Check if user already completed onboarding
         if (user?.driver_onboarding_complete) {
-            setExistingVehicle({
-                vehicle_type: user.vehicle_type,
-                vehicle_plate: user.vehicle_plate,
-                vehicle_make: user.vehicle_make,
-                vehicle_model_name: user.vehicle_model_name,
-                vehicle_year: user.vehicle_year,
-                vehicle_color: user.vehicle_color,
-            });
+            const current = {
+                vehicle_type: user.vehicle_type === 'bike' ? 'motorcycle' : (user.vehicle_type || ''),
+                vehicle_plate: user.vehicle_plate || '',
+                vehicle_make: user.vehicle_make || '',
+                vehicle_model_name: user.vehicle_model_name || '',
+                vehicle_year: user.vehicle_year || '',
+                vehicle_color: user.vehicle_color || '',
+                vehicle_photo_url: user.vehicle_photo_url || '',
+                vehicle_seats: user.vehicle_seats || '',
+                vehicle_fuel_type: user.vehicle_fuel_type || '',
+            };
+            setExistingVehicle(current);
+            // Edit form starts from what's on file
+            setFormData((prev) => ({ ...prev, ...current }));
         }
     }, [user]);
 
@@ -75,12 +101,28 @@ export default function DriverOnboardingPage() {
             toast.error('Please fill in all required vehicle details');
             return;
         }
+        if (!formData.vehicle_photo_url) {
+            toast.error('Add a photo of your vehicle (front view, plate visible)');
+            return;
+        }
+        if (needsSeats && !(parseInt(formData.vehicle_seats) > 0)) {
+            toast.error('Enter the number of passenger seats');
+            return;
+        }
+        if (!isPedal && !formData.vehicle_fuel_type) {
+            toast.error('Choose what powers your vehicle (petrol, diesel, CNG, electric…)');
+            return;
+        }
 
         setLoading(true);
         try {
             const payload = {
                 ...formData,
                 vehicle_year: formData.vehicle_year ? parseInt(formData.vehicle_year) : null,
+                vehicle_seats: needsSeats ? parseInt(formData.vehicle_seats) : null,
+                vehicle_fuel_type: isPedal ? 'none' : formData.vehicle_fuel_type,
+                vehicle_photo_url: formData.vehicle_photo_url || null,
+                driver_licence_url: formData.driver_licence_url || null,
             };
 
             if (existingVehicle) {
@@ -88,13 +130,15 @@ export default function DriverOnboardingPage() {
                 toast.success('Vehicle details updated!');
             } else {
                 await axios.post(`${API}/driver/vehicle`, payload);
-                toast.success('Vehicle registered! You can now accept delivery jobs.');
+                toast.success(user?.verification_status === 'verified'
+                    ? 'Vehicle registered! Go online to start receiving jobs.'
+                    : 'Vehicle registered! Finish ID verification to start receiving jobs.');
             }
 
             if (refreshUser) await refreshUser();
-            navigate('/driver');
+            navigate(user?.verification_status === 'verified' ? '/driver' : '/verification');
         } catch (error) {
-            toast.error(error.response?.data?.detail || 'Failed to save vehicle info');
+            toast.error(apiError(error, 'Failed to save vehicle info'));
         } finally {
             setLoading(false);
         }
@@ -150,32 +194,10 @@ export default function DriverOnboardingPage() {
                 {step === 1 && (
                     <div className="space-y-4">
                         <h2 className="font-semibold text-lg mb-4">What do you drive?</h2>
-                        <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-                            {VEHICLE_TYPES.map((vt) => {
-                                const isSelected = formData.vehicle_type === vt.id;
-                                return (
-                                    <button
-                                        key={vt.id}
-                                        type="button"
-                                        onClick={() => setFormData({ ...formData, vehicle_type: vt.id })}
-                                        className={`p-4 rounded-xl border-2 transition-all duration-200 text-center group
-                                            ${isSelected 
-                                                ? 'border-violet-500 bg-violet-50 dark:bg-violet-950/30 shadow-md shadow-violet-500/10' 
-                                                : 'border-border hover:border-violet-300 hover:bg-muted/50'
-                                            }`}
-                                    >
-                                        <span className="text-3xl block mb-2">{vt.icon}</span>
-                                        <span className={`text-sm font-semibold block ${isSelected ? 'text-violet-700 dark:text-violet-400' : ''}`}>
-                                            {vt.label}
-                                        </span>
-                                        <span className="text-xs text-muted-foreground">{vt.description}</span>
-                                        {isSelected && (
-                                            <CheckCircle2 className="w-4 h-4 text-violet-600 mx-auto mt-2" />
-                                        )}
-                                    </button>
-                                );
-                            })}
-                        </div>
+                        <VehicleTypePicker
+                            value={formData.vehicle_type}
+                            onChange={(v) => v && setFormData({ ...formData, vehicle_type: v })}
+                        />
 
                         <div className="flex justify-end mt-6">
                             <Button
@@ -270,35 +292,71 @@ export default function DriverOnboardingPage() {
                             </div>
                         </div>
 
-                        {/* Photo uploads — URL-based for now */}
-                        <div className="space-y-2">
-                            <Label htmlFor="vehicle_photo_url" className="flex items-center gap-1.5">
-                                <Camera className="w-4 h-4" />
-                                Vehicle Photo URL
-                            </Label>
-                            <Input
-                                id="vehicle_photo_url"
-                                name="vehicle_photo_url"
-                                placeholder="https://... (front view of your vehicle)"
-                                value={formData.vehicle_photo_url}
-                                onChange={handleChange}
-                                className="rounded-sm h-11"
-                            />
-                        </div>
+                        {!isPedal && (
+                            <div className="space-y-2">
+                                <Label>What powers it? *</Label>
+                                <div className="flex flex-wrap gap-2" role="radiogroup" aria-label="Fuel type" data-testid="fuel-type">
+                                    {fuelOptions.map((f) => (
+                                        <button
+                                            key={f.value}
+                                            type="button"
+                                            role="radio"
+                                            aria-checked={formData.vehicle_fuel_type === f.value}
+                                            onClick={() => setFormData((p) => ({ ...p, vehicle_fuel_type: f.value }))}
+                                            className={`rounded-full border-2 px-3 py-1.5 text-sm ${formData.vehicle_fuel_type === f.value ? 'border-violet-600 bg-violet-50 font-medium' : 'border-border hover:border-violet-300'}`}
+                                            data-testid={`fuel-${f.value}`}
+                                        >
+                                            {f.label}
+                                        </button>
+                                    ))}
+                                </div>
+                            </div>
+                        )}
 
-                        <div className="space-y-2">
-                            <Label htmlFor="driver_licence_url" className="flex items-center gap-1.5">
-                                <FileText className="w-4 h-4" />
-                                Driver's Licence Photo URL
-                            </Label>
-                            <Input
-                                id="driver_licence_url"
-                                name="driver_licence_url"
-                                placeholder="https://... (photo of your licence)"
-                                value={formData.driver_licence_url}
-                                onChange={handleChange}
-                                className="rounded-sm h-11"
-                            />
+                        {needsSeats && (
+                            <div className="space-y-2">
+                                <Label htmlFor="vehicle_seats">Passenger seats *</Label>
+                                <Input
+                                    id="vehicle_seats"
+                                    name="vehicle_seats"
+                                    type="number"
+                                    min="1"
+                                    max="120"
+                                    placeholder="e.g. 14"
+                                    value={formData.vehicle_seats}
+                                    onChange={handleChange}
+                                    className="rounded-sm h-11"
+                                    data-testid="vehicle-seats"
+                                />
+                            </div>
+                        )}
+
+                        {/* Photos (optional) — uploaded to strapQ storage */}
+                        <div className="grid sm:grid-cols-2 gap-4">
+                            <div className="space-y-2">
+                                <Label className="flex items-center gap-1.5">
+                                    <Camera className="w-4 h-4" />
+                                    Vehicle photo <span className="text-destructive">*</span>
+                                </Label>
+                                <FileUpload
+                                    type="image"
+                                    category="vehicles"
+                                    compact
+                                    existingUrl={formData.vehicle_photo_url || undefined}
+                                    label="Front view, number plate visible"
+                                    onUploadComplete={(d) => setFormData((f) => ({ ...f, vehicle_photo_url: d.url }))}
+                                />
+                            </div>
+                            <div className="space-y-2">
+                                <Label className="flex items-center gap-1.5">
+                                    <FileText className="w-4 h-4" />
+                                    Driver's licence & vehicle papers
+                                </Label>
+                                <p className="text-xs text-muted-foreground rounded-sm border p-3 bg-muted/30">
+                                    You'll photograph your licence, NIN and (optionally) vehicle registration with your camera in the
+                                    Verification step right after this — uploads from the gallery aren't accepted.
+                                </p>
+                            </div>
                         </div>
 
                         <div className="flex justify-between mt-6">
@@ -310,6 +368,10 @@ export default function DriverOnboardingPage() {
                                 onClick={() => {
                                     if (!formData.vehicle_plate || !formData.vehicle_make || !formData.vehicle_model_name) {
                                         toast.error('Please fill in plate, make, and model');
+                                        return;
+                                    }
+                                    if (!isPedal && !formData.vehicle_fuel_type) {
+                                        toast.error('Choose what powers your vehicle');
                                         return;
                                     }
                                     setStep(3);
@@ -331,7 +393,7 @@ export default function DriverOnboardingPage() {
                         <div className="bg-muted/50 rounded-xl p-6 border space-y-4">
                             <div className="flex items-center gap-4">
                                 <span className="text-4xl">
-                                    {VEHICLE_TYPES.find(vt => vt.id === formData.vehicle_type)?.icon || '🚗'}
+                                    {formData.vehicle_type ? <img src={vehicleImage(formData.vehicle_type)} alt="" className="w-14 h-14 object-contain inline-block" /> : '🚗'}
                                 </span>
                                 <div>
                                     <h3 className="font-semibold text-lg">
@@ -341,6 +403,7 @@ export default function DriverOnboardingPage() {
                                         {VEHICLE_TYPES.find(vt => vt.id === formData.vehicle_type)?.label}
                                         {formData.vehicle_year && ` • ${formData.vehicle_year}`}
                                         {formData.vehicle_color && ` • ${formData.vehicle_color}`}
+                                        {(isPedal || formData.vehicle_fuel_type) && ` • ${fuelLabel(isPedal ? 'none' : formData.vehicle_fuel_type)}`}
                                     </p>
                                 </div>
                             </div>

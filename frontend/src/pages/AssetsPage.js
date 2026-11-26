@@ -1,4 +1,4 @@
-﻿import { useState, useEffect } from "react";
+import { useState, useEffect } from "react";
 import axios from "axios";
 import { DashboardLayout } from "@/components/layout/DashboardLayout";
 import { useAuth } from "@/contexts/AuthContext";
@@ -38,6 +38,7 @@ const assetTypeConfig = {
   tanker:             { label:"Tanker",                       icon:Truck,       isStorage:false, hasColdTemp:false },
   reefer_truck:       { label:"Reefer Truck (Refrigerated)",  icon:Thermometer, isStorage:false, hasColdTemp:false },
   bike:               { label:"Motorbike",                    icon:Bike,        isStorage:false, hasColdTemp:false },
+  tricycle:           { label:"Tricycle (Keke)",              icon:Bike,        isStorage:false, hasColdTemp:false },
   bicycle:            { label:"Bicycle",                      icon:Bike,        isStorage:false, hasColdTemp:false },
   drone:              { label:"Drone",                        icon:Package,     isStorage:false, hasColdTemp:false },
 };
@@ -177,6 +178,7 @@ export default function AssetsPage() {
                       <SelectItem value="tanker">Tanker</SelectItem>
                       <SelectItem value="reefer_truck">Reefer Truck (Refrigerated)</SelectItem>
                       <SelectItem value="bike">Motorbike</SelectItem>
+                      <SelectItem value="tricycle">Tricycle (Keke)</SelectItem>
                       <SelectItem value="bicycle">Bicycle</SelectItem>
                       <SelectItem value="drone">Drone</SelectItem>
                     </SelectContent>

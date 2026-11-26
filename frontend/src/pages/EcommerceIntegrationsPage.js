@@ -16,12 +16,14 @@ import {
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 
+// Jumia / Konga-style marketplaces are multi-vendor (legacy 'jumia' integrations included)
+const isMarketplace = (type) => ['multi_vendor', 'jumia', 'marketplace'].includes(type);
+
 const PLATFORM_TYPES = [
     { id: 'single_vendor', label: 'Single Vendor Store', icon: Store, description: 'Your own e-commerce store (e.g., WordPress + WooCommerce)' },
-    { id: 'multi_vendor', label: 'Multi-Vendor Marketplace', icon: Users, description: 'Marketplace with multiple sellers (e.g., Jumia-style)' },
+    { id: 'multi_vendor', label: 'Multi-Vendor Marketplace', icon: Users, description: 'Many sellers, one checkout — Jumia / Konga style. Each vendor ships from their own store.' },
     { id: 'shopify', label: 'Shopify', icon: Globe, description: 'Connect your Shopify store' },
     { id: 'woocommerce', label: 'WooCommerce', icon: Globe, description: 'Connect your WooCommerce store' },
-    { id: 'jumia', label: 'Jumia / Konga', icon: Globe, description: 'Nigerian marketplace integration' },
 ];
 
 const ROUTING_OPTIONS = [
@@ -141,7 +143,7 @@ export default function EcommerceIntegrationsPage() {
             setExpandedId(null);
         } else {
             setExpandedId(id);
-            if (platformType === 'multi_vendor') {
+            if (isMarketplace(platformType)) {
                 fetchVendors(id);
             }
         }
@@ -150,6 +152,16 @@ export default function EcommerceIntegrationsPage() {
     return (
         <DashboardLayout>
             <div className="space-y-6">
+                {/* Recommended integration path (one API for single-vendor and marketplaces) */}
+                <div className="rounded-lg border border-primary/20 bg-primary/5 p-4 text-sm" data-testid="ecommerce-recommended-path">
+                    <p className="font-medium mb-1">Three ways to send orders to riders</p>
+                    <ul className="list-disc pl-5 space-y-1 text-muted-foreground">
+                        <li><strong>No code:</strong> paste or upload your orders in <a href="/orders/bulk" className="text-primary underline">Bulk Dispatch</a>.</li>
+                        <li><strong>Developers:</strong> create an <a href="/api-keys" className="text-primary underline">API key</a> and call <code>POST /v1/shipments</code> — same API for single stores and marketplaces (<a href="/developers" className="text-primary underline">docs</a>).</li>
+                        <li><strong>Marketplaces (Jumia / Konga style):</strong> add each vendor under <a href="/stores" className="text-primary underline">Stores &amp; Pickups</a> (or sync them via <code>PUT /v1/stores/by-external/&#123;vendor_id&#125;</code>) so every shipment is collected from the right seller.</li>
+                    </ul>
+                    <p className="text-xs text-muted-foreground mt-2">The integrations below use the older <code>/api/ecommerce</code> endpoints, which still work but won't get new features.</p>
+                </div>
                 {/* Header */}
                 <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
                     <div>
@@ -510,7 +522,7 @@ Header: X-Api-Key: your_api_key`}</code>
                                             )}
 
                                             {/* Vendors (multi-vendor only) */}
-                                            {integ.platform_type === 'multi_vendor' && (
+                                            {isMarketplace(integ.platform_type) && (
                                                 <div className="space-y-3">
                                                     <div className="flex items-center justify-between">
                                                         <h4 className="font-medium text-sm flex items-center gap-2">

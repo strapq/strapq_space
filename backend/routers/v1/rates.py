@@ -14,6 +14,7 @@ from models import (
     LogisticsPartner, PartnerConnection, Asset,
 )
 from services.v1.auth import require_scopes, V1AuthContext
+from services.coverage import coverage_check, static_price
 from services.v1.envelope import success, error
 
 router = APIRouter(prefix="/v1", tags=["Rates"])
@@ -76,24 +77,20 @@ async def get_delivery_rates(
     total_weight = sum((item.weight_kg or 1) * item.quantity for item in data.items)
     total_items = sum(item.quantity for item in data.items) or 1
 
+    route = dict(
+        pickup_city=data.pickup_city, pickup_state=data.pickup_state,
+        delivery_city=data.delivery_city, delivery_state=data.delivery_state,
+    )
     quotes = []
     for conn, partner in connections:
-        # Check coverage zones
-        covers_route = False
-        for zone in (partner.coverage_zones or []):
-            origin_cities = zone.get("origin_cities") or zone.get("origin") or []
-            dest_cities = zone.get("destination_cities") or zone.get("destination") or []
-            if data.pickup_city in origin_cities and data.delivery_city in dest_cities:
-                covers_route = True
-                break
-
+        # Coverage: states the carrier serves (or a specific city route)
+        covers_route, _ = coverage_check(partner, strict=True, **route)
         if not covers_route:
             continue
 
         # Calculate price based on partner's pricing model
         if partner.pricing_model == "static":
-            route_key = f"{data.pickup_city}->{data.delivery_city}"
-            price = (partner.static_rates or {}).get(route_key, 2000)
+            price = static_price(partner, **route)
         else:
             base_fee = partner.base_drop_fee or 1000
             per_item = (partner.price_per_slot or 50) * total_items

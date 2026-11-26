@@ -273,7 +273,7 @@ export default function LandingPage() {
                                 ))}
                             </ul>
                             <div className="mt-8 pt-6 border-t">
-                                <Link to="/register?role=provider">
+                                <Link to="/register?role=driver">
                                     <Button variant="outline" className="w-full rounded-sm h-11 border-emerald-600/30 text-emerald-700 hover:bg-emerald-50 dark:text-emerald-400 dark:hover:bg-emerald-950/30" data-testid="cta-driver-register">
                                         Start Earning <ArrowRight className="w-4 h-4 ml-2" />
                                     </Button>

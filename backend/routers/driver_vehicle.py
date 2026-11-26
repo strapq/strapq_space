@@ -43,7 +43,9 @@ from services.commission import (
 )
 
 
-from services.vehicle_class import VEHICLE_TYPES as ALL_VEHICLE_TYPES, normalize_vehicle_spec, size_label
+from services.vehicle_class import (
+    VEHICLE_TYPES as ALL_VEHICLE_TYPES, normalize_vehicle_spec, size_label, normalize_fuel_type, FUEL_LABELS,
+)
 from services.driver_asset import sync_driver_asset
 
 
@@ -53,12 +55,15 @@ router = APIRouter(tags=['Driver Vehicle'])
 DRIVER_VEHICLE_TYPES = [t for t in ALL_VEHICLE_TYPES if t != "drone"]
 
 
-def _validated_spec(body: DriverVehicleRequest) -> dict:
+def _validated_spec(body: DriverVehicleRequest, current_fuel: str | None = None) -> dict:
     vtype = body.vehicle_type.lower().strip()
     if vtype not in DRIVER_VEHICLE_TYPES:
         raise HTTPException(status_code=400, detail=f"Invalid vehicle type. Must be one of: {DRIVER_VEHICLE_TYPES}")
     try:
-        return normalize_vehicle_spec(vtype, body.vehicle_size_class, body.vehicle_wheels, body.vehicle_seats)
+        spec = normalize_vehicle_spec(vtype, body.vehicle_size_class, body.vehicle_wheels, body.vehicle_seats)
+        # an edit that doesn't resend the fuel type keeps the one on file
+        spec["fuel_type"] = normalize_fuel_type(vtype, body.vehicle_fuel_type or current_fuel)
+        return spec
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -70,6 +75,8 @@ def _vehicle_view(u: User) -> dict:
         "vehicle_size_label": size_label(u.vehicle_size_class),
         "vehicle_wheels": u.vehicle_wheels,
         "vehicle_seats": u.vehicle_seats,
+        "vehicle_fuel_type": u.vehicle_fuel_type,
+        "vehicle_fuel_label": FUEL_LABELS.get(u.vehicle_fuel_type) if u.vehicle_fuel_type else None,
         "vehicle_plate": u.vehicle_plate,
         "vehicle_make": u.vehicle_make,
         "vehicle_model_name": u.vehicle_model_name,
@@ -97,6 +104,17 @@ async def get_driver_vehicle(
     }
 
 
+def _required_photo(body, user) -> str:
+    """Every vehicle needs a photo (senders and admins see what will arrive).
+    An edit without a new photo keeps the one already on file."""
+    photo = (body.vehicle_photo_url or "").strip() or (user.vehicle_photo_url or "").strip()
+    if not photo:
+        raise HTTPException(status_code=422, detail="Add a clear photo of your vehicle (front view, plate visible).")
+    if len(photo) > 500:
+        raise HTTPException(status_code=422, detail="Vehicle photo URL is too long")
+    return photo
+
+
 @router.post("/api/driver/vehicle")
 async def submit_driver_vehicle(
     body: DriverVehicleRequest,
@@ -109,6 +127,7 @@ async def submit_driver_vehicle(
     
     spec = _validated_spec(body)
     previous_plate = user.vehicle_plate
+    photo = _required_photo(body, user)
     
     await db.execute(
         update(User).where(User.id == user.id).values(
@@ -116,13 +135,15 @@ async def submit_driver_vehicle(
             vehicle_size_class=spec["size_class"],
             vehicle_wheels=spec["wheels"],
             vehicle_seats=spec["seats"],
+            vehicle_fuel_type=spec["fuel_type"],
             vehicle_plate=body.vehicle_plate.upper().strip(),
             vehicle_make=(body.vehicle_make or "").strip(),
             vehicle_model_name=(body.vehicle_model_name or "").strip(),
             vehicle_year=body.vehicle_year,
             vehicle_color=body.vehicle_color,
-            vehicle_photo_url=body.vehicle_photo_url,
-            driver_licence_url=body.driver_licence_url,
+            vehicle_photo_url=photo,
+            # an edit that doesn't resend the licence keeps the one on file
+            driver_licence_url=body.driver_licence_url or user.driver_licence_url,
             driver_onboarding_complete=True,
         )
     )
@@ -154,8 +175,9 @@ async def update_driver_vehicle(
     if user.active_role not in ("driver",):
         raise HTTPException(status_code=403, detail="Only drivers can update vehicle info")
     
-    spec = _validated_spec(body)
+    spec = _validated_spec(body, current_fuel=user.vehicle_fuel_type)
     previous_plate = user.vehicle_plate
+    photo = _required_photo(body, user)
     
     await db.execute(
         update(User).where(User.id == user.id).values(
@@ -163,13 +185,15 @@ async def update_driver_vehicle(
             vehicle_size_class=spec["size_class"],
             vehicle_wheels=spec["wheels"],
             vehicle_seats=spec["seats"],
+            vehicle_fuel_type=spec["fuel_type"],
             vehicle_plate=body.vehicle_plate.upper().strip(),
             vehicle_make=(body.vehicle_make or "").strip(),
             vehicle_model_name=(body.vehicle_model_name or "").strip(),
             vehicle_year=body.vehicle_year,
             vehicle_color=body.vehicle_color,
-            vehicle_photo_url=body.vehicle_photo_url,
-            driver_licence_url=body.driver_licence_url,
+            vehicle_photo_url=photo,
+            # an edit that doesn't resend the licence keeps the one on file
+            driver_licence_url=body.driver_licence_url or user.driver_licence_url,
         )
     )
     # P0-6: keep the driver's delivery Asset in step with the vehicle details
@@ -185,6 +209,8 @@ async def update_driver_vehicle(
         "vehicle_size_label": size_label(spec["size_class"]),
         "vehicle_wheels": spec["wheels"],
         "vehicle_seats": spec["seats"],
+        "vehicle_fuel_type": spec["fuel_type"],
+        "vehicle_fuel_label": FUEL_LABELS.get(spec["fuel_type"]),
     }}
 
 

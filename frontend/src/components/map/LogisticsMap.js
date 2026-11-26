@@ -41,6 +41,7 @@ export const assetIcons = {
     tanker: createCustomIcon('#EA580C'),         // Orange
     reefer_truck: createCustomIcon('#0284C7'),   // Sky blue
     bike: createCustomIcon('#F59E0B'),           // Amber
+    tricycle: createCustomIcon('#EAB308'),       // Yellow (keke)
     bicycle: createCustomIcon('#84CC16'),        // Lime
     drone: createCustomIcon('#EC4899'),          // Pink
     default: createCustomIcon('#64748B'),        // Gray
@@ -97,6 +98,7 @@ export const LogisticsMap = ({
             tanker: 'Tanker',
             reefer_truck: 'Reefer Truck',
             bike: 'Motorbike',
+            tricycle: 'Tricycle',
             bicycle: 'Bicycle',
             drone: 'Drone'
         };

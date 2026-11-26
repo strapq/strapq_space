@@ -84,8 +84,11 @@ async def _world(status="matched", accepted=True, pickup_verified=False):
 
 def test_public_config_exposes_flags():
     res = run(handover.public_config())
-    assert set(res) == {"require_delivery_code", "delivery_code_ttl_hours", "delivery_code_max_attempts"}
+    assert {"require_delivery_code", "delivery_code_ttl_hours", "delivery_code_max_attempts",
+            "features", "vehicles"} <= set(res)
     assert isinstance(res["require_delivery_code"], bool)
+    assert {"providers", "storage", "fleet", "iot", "storage_listings"} <= set(res["features"])
+    assert "tricycle" in res["vehicles"]["vehicle_types"]
 
 
 # ── /api/orders/{id}/handover ─────────────────────────────────────────────────
@@ -189,7 +192,8 @@ def test_public_track_shape_has_no_addresses():
         return res
 
     res = run(scenario())
-    assert res["phase"] == "close" and res["poll_interval"] == 60
+    # Near real-time: in transit and approaching the drop-off → 15s
+    assert res["phase"] == "close" and res["poll_interval"] == 15
     assert res["distance_km"] == 4.3 and res["eta_minutes"] == 12
     assert res["asset"] == {"driver_name": "Ada", "name": "Honda Ace", "type": "motorcycle"}
     assert res["pickup_city"] == "Ikeja" and res["pickup_verified"] is True

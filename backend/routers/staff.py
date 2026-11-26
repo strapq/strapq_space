@@ -407,8 +407,8 @@ async def my_assets_overview(
     A single operator with warehouses + vehicles gets one unified view.
     """
     STORAGE_TYPES = {"warehouse", "dark_store", "cold_storage", "fulfillment_centre", "mini_storage"}
-    VEHICLE_TYPES = {"truck", "minivan", "van", "bike", "drone", "tanker", "bicycle",
-                     "reefer_truck", "motorcycle", "car", "bus"}
+    from services.vehicle_class import VEHICLE_TYPES as _ALL_VEHICLES
+    VEHICLE_TYPES = set(_ALL_VEHICLES)
 
     result = await db.execute(select(Asset).where(Asset.owner_id == user.id))
     all_owned = result.scalars().all()

@@ -1,317 +1,204 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import {
-  View,
-  Text,
-  ScrollView,
-  RefreshControl,
-  StyleSheet,
-  ActivityIndicator,
-} from 'react-native';
+// Earnings: lifetime stats from GET /driver/stats (completion_rate, total_earnings…), wallet from /auth/me,
+// and per-job payouts (driver_payout = delivery fee minus strapQ's 2% commission) from the shared jobs list.
+import React, { useCallback, useMemo, useState } from 'react';
+import { RefreshControl, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { useFocusEffect } from '@react-navigation/native';
+import { Ionicons } from '@expo/vector-icons';
 import api from '../services/api';
+import { useAuth } from '../hooks/useAuth';
+import { useDriver } from '../hooks/useDriver';
+import { Banner, Button, Card, SectionTitle, StatBox, colors } from '../components/ui';
+import { errorText, naira, openWeb, timeAgo } from '../utils/format';
 
-export default function EarningsScreen() {
+const TIER_COLORS = { bronze: '#b45309', silver: '#64748b', gold: '#ca8a04', platinum: '#0e7490' };
+
+export default function EarningsScreen({ navigation }) {
+  const { user, refreshUser } = useAuth();
+  const { jobs, refreshJobs, FOCUS_MAX_AGE_MS } = useDriver();
   const [stats, setStats] = useState(null);
-  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
   const [refreshing, setRefreshing] = useState(false);
 
-  const fetchStats = useCallback(async () => {
+  const loadStats = useCallback(async () => {
     try {
-      const data = await api.getProviderStats();
-      setStats(data);
-    } catch (error) {
-      console.error('Error fetching stats:', error);
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
+      setStats(await api.getDriverStats());
+      setError(null);
+    } catch (e) {
+      if (e?.response?.status !== 401) setError(errorText(e, 'Could not load your earnings'));
     }
   }, []);
 
-  useEffect(() => {
-    fetchStats();
-  }, [fetchStats]);
+  // Refresh on every focus: stats + wallet change after each delivery
+  useFocusEffect(
+    useCallback(() => {
+      loadStats();
+      refreshUser();
+      refreshJobs({ maxAge: FOCUS_MAX_AGE_MS });
+    }, [loadStats, refreshUser, refreshJobs, FOCUS_MAX_AGE_MS])
+  );
 
-  const onRefresh = useCallback(() => {
+  const onRefresh = async () => {
     setRefreshing(true);
-    fetchStats();
-  }, [fetchStats]);
+    await Promise.all([loadStats(), refreshUser(), refreshJobs()]);
+    setRefreshing(false);
+  };
 
-  if (loading) {
-    return (
-      <View style={styles.centered}>
-        <ActivityIndicator size="large" color="#059669" />
-        <Text style={styles.loadingText}>Loading earnings...</Text>
-      </View>
-    );
-  }
+  const delivered = useMemo(() => jobs.filter((j) => j.status === 'delivered'), [jobs]);
+  const recent = delivered.slice(0, 10);
+  const deliveredPayout = useMemo(() => delivered.reduce((sum, j) => sum + (Number(j.driver_payout) || 0), 0), [delivered]);
+  const deliveredCommission = useMemo(() => delivered.reduce((sum, j) => sum + (Number(j.commission) || 0), 0), [delivered]);
+
+  const completed = stats?.completed_jobs ?? 0;
+  const cancelled = stats?.cancelled_jobs ?? 0;
+  const rate = stats?.completion_rate; // 0..1
+  const ratePct = rate != null && completed + cancelled > 0 ? `${Math.round(Number(rate) * 100)}%` : '—';
+  // /driver/stats total_earnings sums gross delivery fees from the trip log; the driver's take-home is
+  // driver_payout (fee minus strapQ's commission) as returned per job by /driver/jobs.
+  const grossFees = Number(stats?.total_earnings) || 0;
+  const avg = delivered.length > 0 ? naira(deliveredPayout / delivered.length) : '—';
+  const tier = String(stats?.trust_tier || user?.trust_tier || 'bronze').toLowerCase();
+  const wallet = Number(user?.wallet_balance) || 0;
+  const debt = Number(user?.current_debt) || 0;
 
   return (
     <ScrollView
       style={styles.container}
-      refreshControl={
-        <RefreshControl
-          refreshing={refreshing}
-          onRefresh={onRefresh}
-          tintColor="#059669"
-          colors={['#059669']}
-        />
-      }
+      refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={colors.emerald} colors={[colors.emerald]} />}
     >
-      {/* Main Earnings Card */}
-      <View style={styles.earningsCard}>
-        <Text style={styles.earningsLabel}>Total Earnings</Text>
-        <Text style={styles.earningsValue}>
-          {'\u20A6'}{(stats?.total_earnings || 0).toLocaleString()}
+      <View style={styles.hero}>
+        <Text style={styles.heroLabel}>Your earnings</Text>
+        <Text style={styles.heroValue}>{naira(deliveredPayout)}</Text>
+        <Text style={styles.heroSub}>
+          {`Net payout on ${delivered.length} deliver${delivered.length === 1 ? 'y' : 'ies'} · fees minus 2% commission`}
         </Text>
-        <View style={styles.tierBadge}>
-          <Text style={styles.tierText}>
-            {(stats?.trust_tier || 'bronze').toUpperCase()} TIER
-          </Text>
+        <View style={[styles.tier, { borderColor: TIER_COLORS[tier] || colors.faint }]}>
+          <Ionicons name="ribbon-outline" size={12} color={TIER_COLORS[tier] || colors.faint} />
+          <Text style={[styles.tierText, { color: TIER_COLORS[tier] || colors.faint }]}>{tier.toUpperCase()} TIER</Text>
         </View>
       </View>
 
-      {/* Stats Grid */}
-      <View style={styles.statsGrid}>
-        <View style={styles.statCard}>
-          <Text style={styles.statValue}>{stats?.total_assets || 0}</Text>
-          <Text style={styles.statLabel}>Total Assets</Text>
-        </View>
-        <View style={styles.statCard}>
-          <Text style={[styles.statValue, { color: '#059669' }]}>
-            {stats?.active_assets || 0}
-          </Text>
-          <Text style={styles.statLabel}>Active Assets</Text>
-        </View>
-        <View style={styles.statCard}>
-          <Text style={[styles.statValue, { color: '#3b82f6' }]}>
-            {stats?.completed_jobs || 0}
-          </Text>
-          <Text style={styles.statLabel}>Jobs Done</Text>
-        </View>
-        <View style={styles.statCard}>
-          <View style={styles.ratingContainer}>
-            <Text style={[styles.statValue, { color: '#f59e0b' }]}>
-              {(stats?.rating || 0).toFixed(1)}
-            </Text>
-            <Text style={styles.starIcon}> ★</Text>
-          </View>
-          <Text style={styles.statLabel}>Rating</Text>
-        </View>
-      </View>
+      {error ? <Banner type="error" style={styles.banner}>{error}</Banner> : null}
 
-      {/* Performance Summary */}
-      <View style={styles.card}>
-        <Text style={styles.cardTitle}>Performance Summary</Text>
-        
-        <View style={styles.performanceRow}>
-          <Text style={styles.performanceLabel}>Completion Rate</Text>
-          <Text style={styles.performanceValue}>
-            {stats?.completed_jobs > 0 ? '100%' : '-'}
-          </Text>
+      <Card>
+        <View style={styles.statsRow}>
+          <StatBox value={completed} label="Completed" color={colors.emerald} />
+          <StatBox value={ratePct} label="Completion" color={colors.blue} />
+          <StatBox
+            value={stats?.rating != null ? Number(stats.rating).toFixed(1) : '—'}
+            label={stats?.total_ratings ? `Rating (${stats.total_ratings})` : 'Rating'}
+            color={colors.amber}
+          />
         </View>
-        
-        <View style={styles.performanceRow}>
-          <Text style={styles.performanceLabel}>Average Earnings/Job</Text>
-          <Text style={styles.performanceValue}>
-            {stats?.completed_jobs > 0 
-              ? `\u20A6${Math.round((stats?.total_earnings || 0) / stats.completed_jobs).toLocaleString()}`
-              : '-'
-            }
-          </Text>
-        </View>
+      </Card>
 
-        <View style={styles.performanceRow}>
-          <Text style={styles.performanceLabel}>Trust Tier</Text>
-          <View style={[
-            styles.tierIndicator,
-            stats?.trust_tier === 'gold' && styles.tierGold,
-            stats?.trust_tier === 'silver' && styles.tierSilver,
-          ]}>
-            <Text style={styles.tierIndicatorText}>
-              {(stats?.trust_tier || 'bronze').toUpperCase()}
-            </Text>
+      <Card>
+        <SectionTitle>Performance</SectionTitle>
+        <Row label="Average payout per delivery" value={avg} />
+        <Row label="Gross delivery fees (trip log)" value={stats ? naira(grossFees) : '—'} />
+        <Row label="Cancelled trips" value={String(cancelled)} />
+        <Row label="Distance driven" value={stats?.total_distance_km != null ? `${Number(stats.total_distance_km).toLocaleString()} km` : '—'} />
+        <Row label="Current city" value={stats?.current_city || '—'} last />
+      </Card>
+
+      {/* Wallet: commission is charged to it when a job is accepted */}
+      <Card>
+        <SectionTitle>Wallet</SectionTitle>
+        <View style={styles.walletRow}>
+          <View style={styles.flex}>
+            <Text style={styles.walletValue}>{naira(wallet)}</Text>
+            <Text style={styles.walletSub}>Covers strapQ’s 2% commission when you accept jobs</Text>
           </View>
         </View>
-      </View>
+        {debt > 0 ? (
+          <Banner type={user?.debt_blocked ? 'error' : 'warning'} style={styles.mt}>
+            {`Outstanding commission: ${naira(debt)}.${user?.debt_blocked ? ' You can’t accept jobs until it’s paid.' : ''}`}
+          </Banner>
+        ) : null}
+        {user?.dva_account_number ? (
+          <Text style={styles.dva}>
+            Top up by transfer: {user.dva_bank_name || 'Bank'} · {user.dva_account_number}
+            {user.dva_account_name ? ` (${user.dva_account_name})` : ''}
+          </Text>
+        ) : null}
+        <Button variant="outline" icon="open-outline" title="Top up / withdraw on web" onPress={() => openWeb('wallet')} style={styles.mt} />
+      </Card>
 
-      {/* Tips Card */}
-      <View style={styles.tipsCard}>
-        <Text style={styles.tipsTitle}>Tips to Earn More</Text>
-        <View style={styles.tipItem}>
-          <Text style={styles.tipIcon}>📍</Text>
-          <Text style={styles.tipText}>Keep your location tracking on for better job matching</Text>
-        </View>
-        <View style={styles.tipItem}>
-          <Text style={styles.tipIcon}>⭐</Text>
-          <Text style={styles.tipText}>Complete deliveries on time to improve your rating</Text>
-        </View>
-        <View style={styles.tipItem}>
-          <Text style={styles.tipIcon}>🏆</Text>
-          <Text style={styles.tipText}>Upgrade to Gold tier for 20% more job visibility</Text>
-        </View>
-      </View>
+      <Card>
+        <SectionTitle>Recent deliveries</SectionTitle>
+        {recent.length === 0 ? (
+          <Text style={styles.empty}>No completed deliveries yet. Payouts show here after each delivery.</Text>
+        ) : (
+          <>
+            {recent.map((job) => (
+              <TouchableOpacity
+                key={job.id}
+                style={styles.jobRow}
+                onPress={() => navigation.navigate('JobDetail', { jobId: job.id, job })}
+              >
+                <View style={styles.flex}>
+                  <Text style={styles.jobCode}>{job.tracking_code}</Text>
+                  <Text style={styles.jobSub} numberOfLines={1}>
+                    {job.delivery_location?.city || 'Delivered'}
+                    {job.accepted_at ? ` · ${timeAgo(job.accepted_at)}` : ''}
+                  </Text>
+                </View>
+                <View style={styles.jobRight}>
+                  <Text style={styles.jobPay}>{naira(job.driver_payout)}</Text>
+                  {job.commission != null ? <Text style={styles.jobFee}>−{naira(job.commission)} fee</Text> : null}
+                </View>
+              </TouchableOpacity>
+            ))}
+            <View style={styles.totalRow}>
+              <Text style={styles.totalLabel}>{`${delivered.length} deliveries · ${naira(deliveredCommission)} commission`}</Text>
+              <Text style={styles.totalValue}>{naira(deliveredPayout)}</Text>
+            </View>
+          </>
+        )}
+      </Card>
 
-      <View style={styles.bottomPadding} />
+      <View style={styles.bottom} />
     </ScrollView>
   );
 }
 
+function Row({ label, value, last }) {
+  return (
+    <View style={[styles.row, last ? null : styles.rowBorder]}>
+      <Text style={styles.rowLabel}>{label}</Text>
+      <Text style={styles.rowValue}>{value}</Text>
+    </View>
+  );
+}
+
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#f1f5f9',
-  },
-  centered: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    backgroundColor: '#f1f5f9',
-  },
-  loadingText: {
-    marginTop: 12,
-    color: '#64748b',
-    fontSize: 16,
-  },
-  earningsCard: {
-    backgroundColor: '#0f172a',
-    margin: 16,
-    padding: 24,
-    borderRadius: 16,
-    alignItems: 'center',
-  },
-  earningsLabel: {
-    fontSize: 14,
-    color: '#94a3b8',
-    marginBottom: 8,
-  },
-  earningsValue: {
-    fontSize: 40,
-    fontWeight: 'bold',
-    color: '#10b981',
-    marginBottom: 12,
-  },
-  tierBadge: {
-    backgroundColor: 'rgba(16, 185, 129, 0.2)',
-    paddingHorizontal: 16,
-    paddingVertical: 6,
-    borderRadius: 20,
-  },
-  tierText: {
-    color: '#10b981',
-    fontWeight: '600',
-    fontSize: 12,
-  },
-  statsGrid: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    paddingHorizontal: 12,
-  },
-  statCard: {
-    width: '50%',
-    padding: 4,
-  },
-  statCardInner: {
-    backgroundColor: '#ffffff',
-    padding: 16,
-    borderRadius: 12,
-    alignItems: 'center',
-  },
-  statValue: {
-    fontSize: 28,
-    fontWeight: 'bold',
-    color: '#0f172a',
-  },
-  statLabel: {
-    fontSize: 13,
-    color: '#64748b',
-    marginTop: 4,
-  },
-  ratingContainer: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  starIcon: {
-    fontSize: 24,
-    color: '#f59e0b',
-  },
-  card: {
-    backgroundColor: '#ffffff',
-    marginHorizontal: 16,
-    marginTop: 8,
-    padding: 16,
-    borderRadius: 12,
-  },
-  cardTitle: {
-    fontSize: 14,
-    fontWeight: '600',
-    color: '#64748b',
-    marginBottom: 16,
-    textTransform: 'uppercase',
-    letterSpacing: 0.5,
-  },
-  performanceRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    paddingVertical: 12,
-    borderBottomWidth: 1,
-    borderBottomColor: '#f1f5f9',
-  },
-  performanceLabel: {
-    fontSize: 15,
-    color: '#475569',
-  },
-  performanceValue: {
-    fontSize: 15,
-    fontWeight: '600',
-    color: '#0f172a',
-  },
-  tierIndicator: {
-    backgroundColor: '#fef3c7',
-    paddingHorizontal: 12,
-    paddingVertical: 4,
-    borderRadius: 12,
-  },
-  tierSilver: {
-    backgroundColor: '#e2e8f0',
-  },
-  tierGold: {
-    backgroundColor: '#fef3c7',
-  },
-  tierIndicatorText: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: '#0f172a',
-  },
-  tipsCard: {
-    backgroundColor: '#ecfdf5',
-    margin: 16,
-    padding: 16,
-    borderRadius: 12,
-    borderWidth: 1,
-    borderColor: '#a7f3d0',
-  },
-  tipsTitle: {
-    fontSize: 16,
-    fontWeight: '600',
-    color: '#065f46',
-    marginBottom: 12,
-  },
-  tipItem: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    marginBottom: 10,
-  },
-  tipIcon: {
-    fontSize: 16,
-    marginRight: 10,
-  },
-  tipText: {
-    flex: 1,
-    fontSize: 14,
-    color: '#047857',
-    lineHeight: 20,
-  },
-  bottomPadding: {
-    height: 50,
-  },
+  container: { flex: 1, backgroundColor: colors.bg },
+  flex: { flex: 1 },
+  mt: { marginTop: 12 },
+  hero: { backgroundColor: colors.navy, alignItems: 'center', paddingVertical: 28, paddingHorizontal: 20 },
+  heroLabel: { color: colors.faint, fontSize: 14 },
+  heroValue: { color: '#34d399', fontSize: 38, fontWeight: '800', marginTop: 4 },
+  heroSub: { color: colors.faint, fontSize: 12, marginTop: 2 },
+  tier: { flexDirection: 'row', alignItems: 'center', borderWidth: 1, borderRadius: 999, paddingHorizontal: 10, paddingVertical: 3, marginTop: 12, backgroundColor: '#fff' },
+  tierText: { fontSize: 11, fontWeight: '700', marginLeft: 4 },
+  banner: { marginHorizontal: 16, marginTop: 12 },
+  statsRow: { flexDirection: 'row' },
+  row: { flexDirection: 'row', justifyContent: 'space-between', paddingVertical: 10 },
+  rowBorder: { borderBottomWidth: 1, borderBottomColor: colors.bg },
+  rowLabel: { fontSize: 14, color: colors.muted },
+  rowValue: { fontSize: 14, fontWeight: '600', color: colors.text },
+  walletRow: { flexDirection: 'row', alignItems: 'center' },
+  walletValue: { fontSize: 24, fontWeight: '800', color: colors.text },
+  walletSub: { fontSize: 12, color: colors.muted, marginTop: 2 },
+  dva: { fontSize: 13, color: colors.text, marginTop: 12 },
+  empty: { fontSize: 14, color: colors.muted, lineHeight: 20 },
+  jobRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: colors.bg },
+  jobCode: { fontSize: 14, fontWeight: '600', color: colors.text },
+  jobSub: { fontSize: 12, color: colors.muted, marginTop: 2 },
+  jobRight: { alignItems: 'flex-end', marginLeft: 8 },
+  jobPay: { fontSize: 15, fontWeight: '700', color: colors.emerald },
+  jobFee: { fontSize: 11, color: colors.faint },
+  totalRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingTop: 12 },
+  totalLabel: { fontSize: 12, color: colors.muted, flex: 1 },
+  totalValue: { fontSize: 16, fontWeight: '800', color: colors.emerald },
+  bottom: { height: 32 },
 });

@@ -24,7 +24,7 @@ TIER_COLOURS = {
 
 VEHICLE_TYPES = {
     "truck", "minivan", "van", "bike", "bicycle", "car", "bus",
-    "tanker", "reefer_truck", "motorcycle"
+    "tanker", "reefer_truck", "motorcycle", "tricycle"
 }
 
 
@@ -61,7 +61,10 @@ async def get_user_stats(user_id: str, db: AsyncSession) -> dict:
 
     # Account age in days
     user = await db.get(User, user_id)
-    account_age_days = (datetime.now(timezone.utc) - user.created_at).days if user and user.created_at else 0
+    created = user.created_at if user else None
+    if created is not None and created.tzinfo is None:   # SQLite returns naive datetimes
+        created = created.replace(tzinfo=timezone.utc)
+    account_age_days = (datetime.now(timezone.utc) - created).days if created else 0
 
     # Assets owned
     assets_result = await db.execute(

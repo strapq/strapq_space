@@ -179,9 +179,29 @@ async def verify_and_consume(db: AsyncSession, order_id: str, code: str) -> Deli
     raise HTTPException(status_code=400, detail=f"Wrong code. {remaining} attempt(s) left.")
 
 
-async def send_code_emails(order: Order, issued: list[tuple[DeliveryCode, str]]) -> None:
-    """Best-effort email of freshly issued codes (after commit)."""
+async def send_code_emails(order: Order, issued: list[tuple[DeliveryCode, str]], db: AsyncSession | None = None) -> None:
+    """Best-effort email of freshly issued codes (after commit).
+
+    With `db`, on-platform recipients also get an in-app notification pointing to
+    where the code is shown. The code itself is never put in a notification.
+    """
     from notifications import send_email, email_template_wrapper
+
+    if db is not None:
+        from dependencies import notify_user
+        for dc, _ in issued:
+            if not dc.recipient_user_id:
+                continue
+            is_sender = dc.recipient_user_id == order.merchant_id
+            try:
+                await notify_user(
+                    dc.recipient_user_id, "Your delivery code is ready",
+                    f"A driver is on the way with {order.tracking_code}. Open strapQ to see your code - "
+                    f"only give it to the driver after you have your items.",
+                    f"/orders/{order.id}" if is_sender else "/dashboard", db,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(f"Delivery code in-app notify failed for order {order.id}: {exc}")
 
     for dc, code in issued:
         if not dc.recipient_email:

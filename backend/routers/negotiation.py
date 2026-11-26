@@ -17,7 +17,8 @@ from models import (
     PriceAlert, EcommerceIntegration, EcommerceVendor, EcommerceOrder,
     ChatMessage, DeliveryConfirmToken, AssetDocument, IoTSensorReading,
     AssetStaff, PriceNegotiation,
-    DeliverySchedule, ScheduleBooking
+    DeliverySchedule, ScheduleBooking,
+    OrderOffer,
 )
 from dependencies import (
     get_current_user, verify_api_key, build_user_response,
@@ -32,6 +33,7 @@ from config import (
     SECRET_KEY, ALGORITHM, ACCESS_TOKEN_EXPIRE_HOURS,
     PAYSTACK_SECRET_KEY, PAYSTACK_PUBLIC_KEY,
     VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, VAPID_SUBJECT,
+    NEGOTIATION_TTL_MINUTES, NEGOTIATION_MAX_ROUNDS,
     logger
 )
 from services.trust_tier import (
@@ -41,11 +43,50 @@ from services.trust_tier import (
 from services.commission import (
     create_dva_for_user, check_wallet_for_job, deduct_commission
 )
+from services.money import money
+from services.job_claim import claim_order, ACTIVE_NEGOTIATION_STATUSES
+from services.negotiation import driver_policy, active_negotiation, is_live, serialize, MIN_PRICE
+from services.matching import fill_offers
 
 
 router = APIRouter(tags=['Negotiation'])
 
-# ==================== PRICE NEGOTIATION (Independent Drivers) ====================
+# ==================== PRICE NEGOTIATION (on top of driver offers) ====================
+# Flow: a driver holding a live offer counters the offered fee → merchant accepts,
+# counters or declines → … up to NEGOTIATION_MAX_ROUNDS. Accepting runs the same
+# claim path as "Accept" (services/job_claim.py). Declining frees the driver's slot
+# and the next-best driver is offered. Rules live in services/negotiation.py.
+
+
+def _ttl() -> datetime:
+    return datetime.now(timezone.utc) + timedelta(minutes=NEGOTIATION_TTL_MINUTES)
+
+
+async def _live_offer(db: AsyncSession, order_id: str, driver_id: str) -> OrderOffer | None:
+    return (await db.execute(
+        select(OrderOffer).where(and_(
+            OrderOffer.order_id == order_id,
+            OrderOffer.driver_id == driver_id,
+            OrderOffer.status == "offered",
+        ))
+    )).scalar_one_or_none()
+
+
+async def _ensure_open(db: AsyncSession, negotiation: PriceNegotiation) -> None:
+    """409 if the negotiation is closed or has run past its expiry (and mark it expired)."""
+    if negotiation.status not in ACTIVE_NEGOTIATION_STATUSES:
+        raise HTTPException(status_code=409, detail=f"Negotiation already {negotiation.status}")
+    if not is_live(negotiation):
+        negotiation.status = "expired"
+        await db.commit()
+        raise HTTPException(status_code=409, detail="This negotiation has expired")
+
+
+def _validate_price(price: float) -> float:
+    price = money(price)
+    if price < MIN_PRICE:
+        raise HTTPException(status_code=400, detail=f"Minimum delivery price is ₦{MIN_PRICE:,.0f}")
+    return price
 
 
 @router.post("/api/orders/{order_id}/negotiate")
@@ -57,123 +98,126 @@ async def start_or_counter_negotiation(
 ):
     """
     Start or counter a price negotiation for an order.
-    
-    - If driver: creates a new negotiation or sends counter-offer
-    - If merchant: sends counter-offer to driver's price
-    - Max 3 rounds, expires after 30 minutes of inactivity
+
+    - Driver (must hold a live offer): opens a negotiation or counters the merchant
+    - Merchant: counters a driver's price (pass negotiation_id when several drivers are negotiating)
+    - Max 3 rounds; each round expires after NEGOTIATION_TTL_MINUTES of inactivity
     """
-    order_result = await db.execute(select(Order).where(Order.id == order_id))
-    order = order_result.scalar_one_or_none()
+    order = await db.get(Order, order_id)
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
-    
+    if order.job_accepted_at or order.status in ("delivered", "cancelled", "completed"):
+        raise HTTPException(status_code=409, detail="This order has already been taken")
+
+    price = _validate_price(body.price)
     is_merchant = (order.merchant_id == user.id)
-    is_driver = (user.active_role == "driver" and user.driver_type == "independent")
-    
-    if not is_merchant and not is_driver:
-        raise HTTPException(status_code=403, detail="Only merchants and independent drivers can negotiate")
-    
-    if is_driver:
-        # Check for existing negotiation by this driver on this order
-        existing = await db.execute(
-            select(PriceNegotiation).where(
-                PriceNegotiation.order_id == order_id,
-                PriceNegotiation.driver_id == user.id,
-                PriceNegotiation.status.in_(["pending", "driver_countered", "merchant_countered"])
+
+    if not is_merchant:
+        # ── Driver ──
+        if not await _live_offer(db, order_id, user.id):
+            raise HTTPException(status_code=403, detail="You can only negotiate on jobs offered to you")
+        policy = await driver_policy(db, order, user)
+        if not policy["allowed"]:
+            raise HTTPException(status_code=403, detail=policy["reason"] or "Negotiation is not allowed for this job")
+        if policy["max_price"] is not None and price > policy["max_price"]:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Maximum you can ask for this job is ₦{policy['max_price']:,.0f}",
             )
-        )
-        negotiation = existing.scalar_one_or_none()
-        
+
+        negotiation = await active_negotiation(db, order_id, user.id)
+        if negotiation:
+            await _ensure_open(db, negotiation)
+
         if not negotiation:
-            # New negotiation from driver
             negotiation = PriceNegotiation(
                 order_id=order_id,
                 driver_id=user.id,
                 merchant_price=order.delivery_fee or order.total_price or 0,
-                driver_price=body.price,
-                latest_price=body.price,
+                driver_price=price,
+                latest_price=price,
                 latest_by="driver",
                 status="driver_countered",
                 round_count=1,
-                expires_at=datetime.now(timezone.utc) + timedelta(minutes=30),
+                expires_at=_ttl(),
             )
             db.add(negotiation)
             await db.commit()
-            
-            # Notify merchant
+
             await notify_user(order.merchant_id, "Price Counter-Offer 💬",
-                f"A driver offered ₦{body.price:,.0f} for delivery {order.tracking_code}",
+                f"{user.full_name or 'A driver'} asked ₦{price:,.0f} for delivery {order.tracking_code}",
                 f"/orders/{order_id}", db)
-            
+
             return {
                 "negotiation_id": negotiation.id,
                 "status": "driver_countered",
-                "your_price": body.price,
-                "merchant_price": negotiation.merchant_price,
-                "round": 1
+                "your_price": price,
+                "merchant_price": float(negotiation.merchant_price or 0),
+                "round": 1,
+                "negotiation": serialize(negotiation, "driver"),
             }
-        else:
-            # Counter-offer from driver
-            if negotiation.status != "merchant_countered":
-                raise HTTPException(status_code=400, detail="Waiting for merchant response")
-            if negotiation.round_count >= 3:
-                raise HTTPException(status_code=400, detail="Maximum 3 negotiation rounds reached")
-            
-            negotiation.driver_price = body.price
-            negotiation.latest_price = body.price
-            negotiation.latest_by = "driver"
-            negotiation.status = "driver_countered"
-            negotiation.round_count += 1
-            negotiation.expires_at = datetime.now(timezone.utc) + timedelta(minutes=30)
-            
-            await db.commit()
-            
-            await notify_user(order.merchant_id, "Counter-Offer Updated 💬",
-                f"Driver countered with ₦{body.price:,.0f} (round {negotiation.round_count})",
-                f"/orders/{order_id}", db)
-            
-            return {
-                "negotiation_id": negotiation.id,
-                "status": "driver_countered",
-                "your_price": body.price,
-                "round": negotiation.round_count
-            }
-    
-    else:  # Merchant
-        # Find active negotiation for this order
-        neg_result = await db.execute(
-            select(PriceNegotiation).where(
-                PriceNegotiation.order_id == order_id,
-                PriceNegotiation.status == "driver_countered"
-            ).order_by(PriceNegotiation.updated_at.desc())
-        )
-        negotiation = neg_result.scalar_one_or_none()
-        
-        if not negotiation:
-            raise HTTPException(status_code=404, detail="No active negotiation to counter")
-        
-        if negotiation.round_count >= 3:
-            raise HTTPException(status_code=400, detail="Maximum 3 negotiation rounds reached")
-        
-        negotiation.merchant_price = body.price
-        negotiation.latest_price = body.price
-        negotiation.latest_by = "merchant"
-        negotiation.status = "merchant_countered"
-        negotiation.round_count += 1
-        negotiation.expires_at = datetime.now(timezone.utc) + timedelta(minutes=30)
-        
+
+        if negotiation.status != "merchant_countered":
+            raise HTTPException(status_code=400, detail="Waiting for merchant response")
+        if (negotiation.round_count or 0) >= NEGOTIATION_MAX_ROUNDS:
+            raise HTTPException(status_code=400, detail="Maximum 3 negotiation rounds reached — accept or decline")
+
+        negotiation.driver_price = price
+        negotiation.latest_price = price
+        negotiation.latest_by = "driver"
+        negotiation.status = "driver_countered"
+        negotiation.round_count = (negotiation.round_count or 0) + 1
+        negotiation.expires_at = _ttl()
         await db.commit()
-        
-        await notify_user(negotiation.driver_id, "Merchant Counter-Offer 💬",
-            f"Merchant offered ₦{body.price:,.0f} for {order.tracking_code} (round {negotiation.round_count})",
-            f"/driver", db)
-        
+
+        await notify_user(order.merchant_id, "Counter-Offer Updated 💬",
+            f"Driver countered with ₦{price:,.0f} (round {negotiation.round_count})",
+            f"/orders/{order_id}", db)
+
         return {
             "negotiation_id": negotiation.id,
-            "status": "merchant_countered",
-            "your_price": body.price,
-            "round": negotiation.round_count
+            "status": "driver_countered",
+            "your_price": price,
+            "round": negotiation.round_count,
+            "negotiation": serialize(negotiation, "driver"),
         }
+
+    # ── Merchant ──
+    query = select(PriceNegotiation).where(
+        PriceNegotiation.order_id == order_id,
+        PriceNegotiation.status == "driver_countered",
+    )
+    if body.negotiation_id:
+        query = query.where(PriceNegotiation.id == body.negotiation_id)
+    negotiation = (await db.execute(
+        query.order_by(PriceNegotiation.updated_at.desc()).limit(1)
+    )).scalars().first()
+
+    if not negotiation:
+        raise HTTPException(status_code=404, detail="No active negotiation to counter")
+    await _ensure_open(db, negotiation)
+    if (negotiation.round_count or 0) >= NEGOTIATION_MAX_ROUNDS:
+        raise HTTPException(status_code=400, detail="Maximum 3 negotiation rounds reached — accept or decline")
+
+    negotiation.merchant_price = price
+    negotiation.latest_price = price
+    negotiation.latest_by = "merchant"
+    negotiation.status = "merchant_countered"
+    negotiation.round_count = (negotiation.round_count or 0) + 1
+    negotiation.expires_at = _ttl()
+    await db.commit()
+
+    await notify_user(negotiation.driver_id, "Merchant Counter-Offer 💬",
+        f"Merchant offered ₦{price:,.0f} for {order.tracking_code} (round {negotiation.round_count})",
+        f"/driver", db)
+
+    return {
+        "negotiation_id": negotiation.id,
+        "status": "merchant_countered",
+        "your_price": price,
+        "round": negotiation.round_count,
+        "negotiation": serialize(negotiation, "merchant"),
+    }
 
 
 @router.post("/api/orders/{order_id}/negotiate/{negotiation_id}/accept")
@@ -183,48 +227,48 @@ async def accept_negotiation(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    """Accept the latest price in a negotiation. Both parties can accept."""
+    """Accept the other party's latest price. The driver gets the job at that price."""
     negotiation = await db.get(PriceNegotiation, negotiation_id)
     if not negotiation or negotiation.order_id != order_id:
         raise HTTPException(status_code=404, detail="Negotiation not found")
-    
-    if negotiation.status in ("accepted", "declined", "expired"):
-        raise HTTPException(status_code=400, detail=f"Negotiation already {negotiation.status}")
-    
+
     order = await db.get(Order, order_id)
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
-    
+
     is_merchant = (order.merchant_id == user.id)
     is_driver = (negotiation.driver_id == user.id)
-    
     if not is_merchant and not is_driver:
         raise HTTPException(status_code=403, detail="Not a party to this negotiation")
-    
-    # Accept the latest price
-    from services.order_state import assert_transition, MATCHED
-    if order.job_accepted_at or (order.assigned_driver_id and order.assigned_driver_id != negotiation.driver_id):
-        raise HTTPException(status_code=409, detail="Another driver has already been assigned to this order")
-    assert_transition(order.status, MATCHED)
 
-    agreed_price = negotiation.latest_price
+    await _ensure_open(db, negotiation)
+    if (is_merchant and negotiation.latest_by != "driver") or (is_driver and negotiation.latest_by != "merchant"):
+        raise HTTPException(status_code=400, detail="Waiting for the other party to respond to your price")
+
+    driver = user if is_driver else await db.get(User, negotiation.driver_id)
+    if not driver:
+        raise HTTPException(status_code=404, detail="Driver not found")
+
+    agreed_price = float(negotiation.latest_price)
+    try:
+        await claim_order(db, order_id=order_id, driver=driver,
+                          agreed_price=agreed_price, negotiation_id=negotiation.id)
+    except HTTPException as e:
+        if is_merchant and e.status_code in (402, 403, 409) and "already accepted" not in str(e.detail):
+            raise HTTPException(status_code=409, detail="This driver can't take the job right now. Try another driver.")
+        raise
+
+    negotiation = await db.get(PriceNegotiation, negotiation_id)
     negotiation.agreed_price = agreed_price
     negotiation.status = "accepted"
-    
-    # Update order with agreed price and assign driver
-    order.delivery_fee = agreed_price
-    order.assigned_driver_id = negotiation.driver_id
-    order.status = "matched"
-    order.job_offered_at = datetime.now(timezone.utc)
-    
     await db.commit()
-    
+
     # Notify the other party
     other_id = negotiation.driver_id if is_merchant else order.merchant_id
     await notify_user(other_id, "Price Agreed! ✅",
         f"₦{agreed_price:,.0f} agreed for {order.tracking_code}",
-        f"/orders/{order_id}" if is_merchant else "/driver", db)
-    
+        "/driver" if is_merchant else f"/orders/{order_id}", db)
+
     return {
         "status": "accepted",
         "agreed_price": agreed_price,
@@ -240,28 +284,41 @@ async def decline_negotiation(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    """Decline/walk away from a negotiation."""
+    """Walk away from a negotiation. The driver's slot is freed and the next-best driver is offered."""
     negotiation = await db.get(PriceNegotiation, negotiation_id)
     if not negotiation or negotiation.order_id != order_id:
         raise HTTPException(status_code=404, detail="Negotiation not found")
-    
+
     order = await db.get(Order, order_id)
     is_merchant = (order.merchant_id == user.id) if order else False
     is_driver = (negotiation.driver_id == user.id)
-    
+
     if not is_merchant and not is_driver:
         raise HTTPException(status_code=403, detail="Not a party to this negotiation")
-    
+    if negotiation.status not in ACTIVE_NEGOTIATION_STATUSES:
+        raise HTTPException(status_code=409, detail=f"Negotiation already {negotiation.status}")
+
+    now = datetime.now(timezone.utc)
     negotiation.status = "declined"
+    offer = await _live_offer(db, order_id, negotiation.driver_id)
+    if offer:
+        offer.status = "removed" if is_merchant else "rejected"
+        offer.reason = "price_declined"
+        offer.responded_at = now
     await db.commit()
-    
+
+    replacements = 0
+    if order and offer and not order.job_accepted_at:
+        result = await fill_offers(order, db)
+        replacements = len(result["new"])
+
     other_id = negotiation.driver_id if is_merchant else (order.merchant_id if order else None)
-    if other_id:
+    if other_id and order:
         await notify_user(other_id, "Negotiation Declined",
-            f"The negotiation for {order.tracking_code} was declined.",
-            f"/orders/{order_id}", db)
-    
-    return {"status": "declined", "negotiation_id": negotiation_id}
+            f"The price negotiation for {order.tracking_code} was declined.",
+            "/driver" if is_merchant else f"/orders/{order_id}", db)
+
+    return {"status": "declined", "negotiation_id": negotiation_id, "replacements_offered": replacements}
 
 
 @router.get("/api/orders/{order_id}/negotiations")
@@ -270,13 +327,17 @@ async def get_order_negotiations(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    """Get all negotiations for an order."""
-    result = await db.execute(
-        select(PriceNegotiation).where(PriceNegotiation.order_id == order_id)
-        .order_by(PriceNegotiation.created_at.desc())
-    )
+    """All negotiations for an order (merchant), or the caller's own (driver)."""
+    order = await db.get(Order, order_id)
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+
+    query = select(PriceNegotiation).where(PriceNegotiation.order_id == order_id)
+    if order.merchant_id != user.id and "admin" not in (user.roles or []):
+        query = query.where(PriceNegotiation.driver_id == user.id)
+    result = await db.execute(query.order_by(PriceNegotiation.created_at.desc()))
     negotiations = result.scalars().all()
-    
+
     return {"negotiations": [{
         "id": n.id,
         "driver_id": n.driver_id,
@@ -290,5 +351,3 @@ async def get_order_negotiations(
         "expires_at": n.expires_at.isoformat() if n.expires_at else None,
         "created_at": n.created_at.isoformat() if n.created_at else None,
     } for n in negotiations]}
-
-

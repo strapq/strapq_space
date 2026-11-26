@@ -20,6 +20,8 @@ import {
     UserX,
 } from 'lucide-react';
 import { toast } from 'sonner';
+import { Switch } from '@/components/ui/switch';
+import { MerchantNegotiationBubble } from '@/components/orders/NegotiationBubble';
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 
@@ -70,7 +72,7 @@ const normalise = (rec) => {
     };
 };
 
-export function DriverRecommendationCard({ rec, rank, onRemove, removing, removeLabel = 'Not this driver', statusNote }) {
+export function DriverRecommendationCard({ rec, rank, onRemove, removing, removeLabel = 'Not this driver', statusNote, children }) {
     const r = normalise(rec);
     const vehicle = [r.vehicle.color, r.vehicle.make, r.vehicle.model].filter(Boolean).join(' ');
     const matchPct = r.score != null ? Math.round(Math.min(1, r.score) * 100) : null;
@@ -113,6 +115,11 @@ export function DriverRecommendationCard({ rec, rank, onRemove, removing, remove
                                     <Truck className="w-3.5 h-3.5" />
                                     <span className="capitalize">{vehicle || r.vehicle.type}</span>
                                     {r.vehicle.plate && <code className="bg-muted px-1.5 rounded">{r.vehicle.plate}</code>}
+                            {['electric', 'cng', 'hybrid'].includes(r.vehicle.fuel_type) && (
+                                <span className="text-[10px] uppercase tracking-wide rounded px-1.5 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                    {r.vehicle.fuel_type === 'cng' ? 'CNG' : r.vehicle.fuel_type}
+                                </span>
+                            )}
                                 </div>
                             )}
                         </div>
@@ -146,6 +153,8 @@ export function DriverRecommendationCard({ rec, rank, onRemove, removing, remove
                         </div>
                     )}
 
+                    {children}
+
                     {(onRemove || statusNote) && (
                         <div className="mt-3 pt-3 border-t flex items-center justify-between gap-2">
                             <span className="text-xs text-muted-foreground flex items-center gap-1.5">
@@ -172,13 +181,13 @@ export function DriverRecommendationCard({ rec, rank, onRemove, removing, remove
     );
 }
 
-export function EmptyDriverSlot({ city, onSearchAgain, searching }) {
+export function EmptyDriverSlot({ city, onSearchAgain, searching, partnerName }) {
     return (
         <motion.div layout initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
             <div className="rounded-sm border-2 border-dashed border-muted-foreground/20 p-4 flex items-center justify-between gap-3 text-sm text-muted-foreground">
                 <span className="flex items-center gap-2">
                     <Radar className="w-4 h-4 animate-pulse" />
-                    No other available drivers in {city || 'this city'} right now
+                    No other available {partnerName ? `${partnerName} ` : ''}drivers in {city || 'this city'} right now
                 </span>
                 {onSearchAgain && (
                     <Button variant="outline" size="sm" className="rounded-sm h-8" onClick={onSearchAgain} disabled={searching}>
@@ -225,6 +234,7 @@ export function DriverOffersPanel({ orderId }) {
     const [data, setData] = useState(null);
     const [removingId, setRemovingId] = useState(null);
     const [refilling, setRefilling] = useState(false);
+    const [togglingAuto, setTogglingAuto] = useState(false);
     const acceptedNotified = useRef(false);
 
     const load = useCallback(async () => {
@@ -254,6 +264,8 @@ export function DriverOffersPanel({ orderId }) {
 
     const accepted = data?.accepted;
     const underTarget = data && !accepted && data.active_count < data.target;
+    const autoSearch = !!data?.auto_dispatch;
+    const partnerName = data?.partner?.name;
 
     // Poll for accept / decline updates until a driver accepts
     useEffect(() => {
@@ -263,12 +275,25 @@ export function DriverOffersPanel({ orderId }) {
         return () => clearInterval(t);
     }, [load, accepted]);
 
-    // Quietly keep looking while there are empty slots (drivers come online)
+    // Quietly keep looking while there are empty slots — only when auto-search is on
     useEffect(() => {
-        if (!underTarget) return undefined;
+        if (!underTarget || !autoSearch) return undefined;
         const t = setInterval(() => refill(true), 20000);
         return () => clearInterval(t);
-    }, [underTarget, refill]);
+    }, [underTarget, autoSearch, refill]);
+
+    const toggleAutoSearch = async (enabled) => {
+        setTogglingAuto(true);
+        try {
+            const response = await axios.put(`${API}/orders/${orderId}/auto-dispatch`, { enabled });
+            setData(response.data);
+            toast.success(enabled ? 'Auto-search on — we’ll keep finding drivers for you' : 'Auto-search off — you pick when to search');
+        } catch (error) {
+            toast.error(error.response?.data?.detail || 'Could not update auto-search');
+        } finally {
+            setTogglingAuto(false);
+        }
+    };
 
     useEffect(() => {
         if (accepted && !acceptedNotified.current) {
@@ -343,12 +368,17 @@ export function DriverOffersPanel({ orderId }) {
                             <Radar className="w-6 h-6 text-primary" />
                         </span>
                     </div>
-                    <div className="min-w-0">
+                    <div className="min-w-0 flex-1">
                         <div className="font-semibold">Waiting for a driver to accept</div>
                         <div className="text-sm text-muted-foreground">
-                            Offered to {data.active_count} of {data.target} top drivers in {data.city || 'your city'} · first to accept gets the job
+                            Offered to {data.active_count} of {data.target} top {partnerName ? `${partnerName} ` : ''}drivers in {data.city || 'your city'} · first to accept gets the job
+                            {data.partner && !data.partner.allow_driver_negotiation && ' · fixed rate'}
                         </div>
                     </div>
+                    <label className="flex flex-col items-center gap-1 shrink-0 cursor-pointer" title="Keep offering to new drivers automatically">
+                        <Switch checked={autoSearch} onCheckedChange={toggleAutoSearch} disabled={togglingAuto} data-testid="auto-search-switch" />
+                        <span className="text-[11px] text-muted-foreground">Auto-search</span>
+                    </label>
                 </CardContent>
             </Card>
 
@@ -362,13 +392,24 @@ export function DriverOffersPanel({ orderId }) {
                             onRemove={removeOffer}
                             removing={removingId === offer.offer_id}
                             removeLabel="Remove"
-                            statusNote={<><Loader2 className="w-3.5 h-3.5 animate-spin" /> Awaiting response</>}
-                        />
+                            statusNote={offer.negotiation
+                                ? <>Negotiating price</>
+                                : <><Loader2 className="w-3.5 h-3.5 animate-spin" /> Awaiting response</>}
+                        >
+                            <MerchantNegotiationBubble
+                                orderId={orderId}
+                                negotiation={offer.negotiation}
+                                offeredPrice={data.delivery_fee}
+                                driverName={offer.driver?.full_name}
+                                onChanged={load}
+                            />
+                        </DriverRecommendationCard>
                     ))}
-                    {Array.from({ length: empty }).map((_, i) => (
+                    {Array.from({ length: Math.min(empty, 1) }).map((_, i) => (
                         <EmptyDriverSlot
                             key={`empty-${i}`}
                             city={data.city}
+                            partnerName={partnerName}
                             onSearchAgain={i === 0 ? () => refill(false) : undefined}
                             searching={refilling}
                         />
@@ -386,7 +427,7 @@ export function DriverOffersPanel({ orderId }) {
                                     <UserX className="w-3.5 h-3.5" />
                                     {h.driver.full_name}
                                 </span>
-                                <span className="text-xs text-muted-foreground">{OFFER_STATUS_LABEL[h.status] || h.status}</span>
+                                <span className="text-xs text-muted-foreground">{h.status === 'expired' && h.reason === 'timeout' ? 'No response' : (OFFER_STATUS_LABEL[h.status] || h.status)}</span>
                             </div>
                         ))}
                     </div>

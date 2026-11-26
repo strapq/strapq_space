@@ -79,10 +79,14 @@ def handover_summary(order: Order) -> dict:
 @router.get("/api/config/public")
 async def public_config():
     """Feature flags the web and mobile clients need before rendering a flow."""
+    from config import feature_flags
+    from services.vehicle_class import catalog as vehicle_catalog
     return {
         "require_delivery_code": REQUIRE_DELIVERY_CODE,
         "delivery_code_ttl_hours": DELIVERY_CODE_TTL_HOURS,
         "delivery_code_max_attempts": DELIVERY_CODE_MAX_ATTEMPTS,
+        "features": feature_flags(),
+        "vehicles": vehicle_catalog(),
     }
 
 
@@ -121,6 +125,9 @@ async def get_handover_state(
         "can_reissue_code": role in ("merchant", "admin") and open_ and bool(order.assigned_driver_id),
         "can_release": role == "driver" and open_ and not order.pickup_verified
             and order.status in (order_state.MATCHED, order_state.IN_TRANSIT),
+        # Sender-side only: lets the merchant share tracking + code with an off-platform recipient
+        "recipient_name": order.off_platform_recipient_name if role in ("merchant", "admin") else None,
+        "recipient_phone": order.off_platform_recipient_phone if role in ("merchant", "admin") else None,
     }
 
 
@@ -196,7 +203,7 @@ async def vendor_confirm_pickup(
     issued = await issue_codes_for_order(db, order)
     await db.commit()
 
-    await send_code_emails(order, issued)
+    await send_code_emails(order, issued, db=db)
     await _fire(db, order, "shipment.picked_up")
     if moved:
         await _fire(db, order, "shipment.in_transit")
@@ -228,7 +235,7 @@ async def get_delivery_code(
     if not codes and order.assigned_driver_id:
         issued = await issue_codes_for_order(db, order)  # lazy issue for orders assigned via other paths
         await db.commit()
-        await send_code_emails(order, issued)
+        await send_code_emails(order, issued, db=db)
         codes = [dc for dc, _ in issued]
     if not codes:
         return {"status": "not_issued", "code": None, "detail": "A code is issued once a driver is assigned."}
@@ -260,7 +267,7 @@ async def reissue_delivery_code(
 
     issued = await issue_codes_for_order(db, order, reissue=True)
     await db.commit()
-    await send_code_emails(order, issued)
+    await send_code_emails(order, issued, db=db)
     return {"status": "reissued", "recipients": len(issued)}
 
 

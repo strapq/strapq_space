@@ -19,6 +19,8 @@ router = APIRouter(prefix="/v1", tags=["Webhooks"])
 # Valid event types
 VALID_EVENTS = {
     "shipment.created",
+    "shipment.dispatched",   # offered to drivers
+    "shipment.accepted",     # a driver accepted
     "shipment.matched",
     "shipment.picked_up",
     "shipment.in_transit",
@@ -29,6 +31,11 @@ VALID_EVENTS = {
     "tracking.location_update",
     "iot.alert",
     "payment.received",
+    # Carrier fleet-system (FMS) events — see services/fms.py
+    "job.offered",
+    "job.assigned",
+    "job.cancelled",
+    "job.completed",
 }
 
 

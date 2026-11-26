@@ -8,7 +8,9 @@
 #   PUBLIC (logos, vehicle/asset photos, videos): stored in R2_PUBLIC_BUCKET and served from
 #       R2_PUBLIC_BASE_URL. The DB stores the full public URL.
 #
-# Object keys: "<user_id>/<category>/<uuid><ext>"  — the leading user_id is used for ownership checks.
+# Object keys: "<user_id>/<category>/<cam|up>_<uuid><ext>" — the leading user_id is used for
+# ownership checks; the cam_/up_ prefix records at upload time whether the file came from the
+# in-app live camera or a file picker (camera-only KYC / storage photos are checked against it).
 
 import asyncio
 import mimetypes
@@ -67,13 +69,42 @@ def owner_id_from_ref(value: str) -> Optional[str]:
     return key.split("/", 1)[0] if key else None
 
 
-def build_key(user_id: str, category: str, filename: str = "", content_type: str = "") -> str:
+CAPTURE_SOURCES = ("camera", "upload")
+_CAPTURE_PREFIX = {"camera": "cam_", "upload": "up_"}
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+
+
+def build_key(user_id: str, category: str, filename: str = "", content_type: str = "",
+              capture: str = "upload") -> str:
     ext = ""
     if filename and "." in filename:
         ext = "." + filename.rsplit(".", 1)[1].lower()[:5]
     if not ext or not ext[1:].isalnum():
         ext = _EXT_BY_TYPE.get(content_type) or mimetypes.guess_extension(content_type or "") or ""
-    return f"{user_id}/{category}/{uuid.uuid4().hex}{ext}"
+    prefix = _CAPTURE_PREFIX.get(capture, "up_")
+    return f"{user_id}/{category}/{prefix}{uuid.uuid4().hex}{ext}"
+
+
+def capture_source(value: Optional[str]) -> Optional[str]:
+    """'camera' | 'upload' as recorded in the object key at upload time (None = not our file)."""
+    key = key_from_ref(value or "")
+    if not key:
+        return None
+    name = key.rsplit("/", 1)[-1]
+    if name.startswith("cam_"):
+        return "camera"
+    return "upload"
+
+
+def category_of(value: Optional[str]) -> Optional[str]:
+    key = key_from_ref(value or "")
+    parts = key.split("/") if key else []
+    return parts[1] if len(parts) >= 3 else None
+
+
+def is_image_ref(value: Optional[str]) -> bool:
+    key = key_from_ref(value or "") or ""
+    return key.lower().endswith(IMAGE_EXTS)
 
 
 def _ref_for(key: str, private: bool) -> str:
@@ -136,10 +167,11 @@ def _bucket(private: bool) -> str:
 
 async def upload_bytes(
     data: bytes, user_id: str, category: str, filename: str = "", content_type: str = "application/octet-stream",
+    capture: str = "upload",
 ) -> dict:
-    """Store a file server-side. Returns {url, ref, key, access, bytes, content_type}."""
+    """Store a file server-side. Returns {url, ref, key, access, bytes, content_type, capture}."""
     private = is_private_category(category)
-    key = build_key(user_id, category, filename, content_type)
+    key = build_key(user_id, category, filename, content_type, capture)
 
     if STORAGE_BACKEND == "r2":
         await asyncio.to_thread(
@@ -160,13 +192,15 @@ async def upload_bytes(
         "access": "private" if private else "public",
         "bytes": len(data),
         "content_type": content_type,
+        "capture": capture_source(ref),
     }
 
 
-def presign_upload(user_id: str, category: str, filename: str, content_type: str, ttl_seconds: int = 900) -> dict:
+def presign_upload(user_id: str, category: str, filename: str, content_type: str, ttl_seconds: int = 900,
+                   capture: str = "upload") -> dict:
     """Direct browser upload: client PUTs the raw file to `upload_url` with the given headers."""
     private = is_private_category(category)
-    key = build_key(user_id, category, filename, content_type)
+    key = build_key(user_id, category, filename, content_type, capture)
 
     if STORAGE_BACKEND == "r2":
         upload_url = _s3().generate_presigned_url(

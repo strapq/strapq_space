@@ -178,7 +178,7 @@ export default function AdminFinancePage() {
                                 </div>
                                 <h4 className="font-semibold text-sm">Deduction Window</h4>
                                 <p className="font-heading font-bold text-3xl text-foreground mt-1">24h</p>
-                                <p className="text-xs text-muted-foreground mt-2">StrapQ deducts commission within 24 hours of delivery</p>
+                                <p className="text-xs text-muted-foreground mt-2">strapQ deducts its commission from the driver's wallet when the job is accepted (refunded if released before pickup)</p>
                             </div>
                             <div className="bg-muted/50 rounded-xl p-5">
                                 <div className="w-10 h-10 bg-primary/10 rounded-lg flex items-center justify-center mb-3">

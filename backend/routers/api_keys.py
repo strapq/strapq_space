@@ -1,3 +1,4 @@
+import hashlib
 # /app/backend/routers/api_keys.py
 # Auto-extracted from server.py — API Keys endpoints
 
@@ -27,6 +28,7 @@ from dependencies import (
     get_slot_reference, notify_user,
     SLOT_MATRIX, VISUAL_PROXY_OPTIONS
 )
+from dependencies import Actor, as_actor, require_permission
 from schemas import *
 from config import (
     SECRET_KEY, ALGORITHM, ACCESS_TOKEN_EXPIRE_HOURS,
@@ -49,9 +51,10 @@ router = APIRouter(tags=['API Keys'])
 
 @router.get("/api/api-keys")
 async def get_api_keys(
-    user: User = Depends(get_current_user),
+    actor: Actor = Depends(require_permission("api_keys:manage")),
     db: AsyncSession = Depends(get_db)
 ):
+    user = as_actor(actor).owner
     result = await db.execute(select(APIKey).where(APIKey.user_id == user.id))
     keys = result.scalars().all()
     
@@ -70,14 +73,17 @@ async def get_api_keys(
 @router.post("/api/api-keys")
 async def create_api_key(
     key_data: APIKeyCreate,
-    user: User = Depends(get_current_user),
+    actor: Actor = Depends(require_permission("api_keys:manage")),
     db: AsyncSession = Depends(get_db)
 ):
+    user = as_actor(actor).owner
+    raw_key = generate_api_key_value()
     api_key = APIKey(
         user_id=user.id,
         name=key_data.name,
         platform=key_data.platform,
-        key=generate_api_key_value(),
+        key=raw_key,
+        key_hash=hashlib.sha256(raw_key.encode()).hexdigest(),   # /v1 looks keys up by hash
         trusted_partners_only=key_data.trusted_partners_only,
         routing_priority=key_data.routing_priority,
         delivery_cost_bearer=key_data.delivery_cost_bearer
@@ -92,9 +98,10 @@ async def create_api_key(
 @router.delete("/api/api-keys/{key_id}")
 async def delete_api_key(
     key_id: str,
-    user: User = Depends(get_current_user),
+    actor: Actor = Depends(require_permission("api_keys:manage")),
     db: AsyncSession = Depends(get_db)
 ):
+    user = as_actor(actor).owner
     result = await db.execute(
         select(APIKey).where(and_(APIKey.id == key_id, APIKey.user_id == user.id))
     )

@@ -75,6 +75,89 @@ VEHICLE_TYPES = [
     "bus", "truck", "reefer_truck", "tanker", "drone",
 ]
 
+# Human labels for clients (keke is the Nigerian name for a tricycle)
+VEHICLE_LABELS: dict[str, str] = {
+    "bicycle": "Bicycle",
+    "bike": "Motorbike (Okada)",
+    "motorcycle": "Motorbike (Okada)",
+    "tricycle": "Tricycle (Keke)",
+    "car": "Car",
+    "minivan": "Minivan",
+    "van": "Van",
+    "bus": "Bus",
+    "truck": "Truck",
+    "reefer_truck": "Refrigerated truck",
+    "tanker": "Tanker",
+    "drone": "Drone",
+}
+
+# What powers the vehicle (asked at vehicle registration; bicycles are pedal-powered).
+FUEL_TYPES: dict[str, str] = {
+    "petrol": "Petrol",
+    "diesel": "Diesel",
+    "cng": "CNG (gas)",
+    "electric": "Electric",
+    "hybrid": "Hybrid (petrol + electric)",
+    "other": "Other",
+}
+PEDAL_TYPES = {"bicycle"}          # no engine → fuel type "none"
+FUEL_LABELS = {**FUEL_TYPES, "none": "No engine (pedal)"}
+
+
+def normalize_fuel_type(vehicle_type: str | None, fuel_type: str | None, *, required: bool = True) -> str | None:
+    """Validate the fuel / power source for a vehicle. Bicycles are always 'none'.
+    Raises ValueError with a user-facing message."""
+    vtype = (vehicle_type or "").lower().strip()
+    if vtype in PEDAL_TYPES:
+        return "none"
+    fuel = (fuel_type or "").lower().strip().replace(" ", "_")
+    fuel = {"gas": "cng", "ev": "electric", "battery": "electric", "gasoline": "petrol", "pms": "petrol",
+            "ago": "diesel"}.get(fuel, fuel)
+    if not fuel:
+        if required:
+            raise ValueError("Choose what powers the vehicle: petrol, diesel, CNG, electric, hybrid or other")
+        return None
+    if fuel not in FUEL_TYPES:
+        raise ValueError(f"Fuel type must be one of: {', '.join(FUEL_TYPES)}")
+    return fuel
+
+
+# Synonyms: a job asking for one may be served by the other.
+_EQUIVALENT_GROUPS = [{"bike", "motorcycle"}]
+
+
+def compatible_types(vehicle_type: str | None) -> list[str] | None:
+    """Vehicle types that satisfy a request for `vehicle_type` (None = any)."""
+    vtype = (vehicle_type or "").lower().strip()
+    if not vtype:
+        return None
+    for group in _EQUIVALENT_GROUPS:
+        if vtype in group:
+            return sorted(group)
+    return [vtype]
+
+
+def compatible_types_for(vehicle_types) -> list[str] | None:
+    """Union of compatible types for a multi-select request (None / empty = any vehicle).
+
+    e.g. ["tricycle", "bike"] -> ["bike", "motorcycle", "tricycle"]
+    """
+    if isinstance(vehicle_types, str):
+        vehicle_types = [vehicle_types]
+    out: set[str] = set()
+    for v in vehicle_types or []:
+        out.update(compatible_types(v) or [])
+    return sorted(out) or None
+
+
+def order_vehicle_types(order) -> list[str] | None:
+    """The vehicle types an order (or order payload) accepts — None means any vehicle."""
+    types = getattr(order, "vehicle_types", None)
+    if types:
+        return list(types)
+    single = getattr(order, "vehicle_type", None)
+    return [single] if single else None
+
 
 def size_label(size_class: str | None) -> str | None:
     return SIZE_CLASSES.get(size_class, {}).get("label") if size_class else None
@@ -163,6 +246,9 @@ def catalog() -> dict:
         "size_classes": [{"id": k, **v} for k, v in SIZE_CLASSES.items()],
         "wheel_options": WHEEL_OPTIONS,
         "vehicle_types": VEHICLE_TYPES,
+        "vehicle_labels": VEHICLE_LABELS,
         "type_defaults": {k: {"size_class": c, "wheels": w} for k, (c, w) in TYPE_DEFAULTS.items()},
         "seated_types": sorted(SEATED_TYPES),
+        "fuel_types": [{"value": k, "label": v} for k, v in FUEL_TYPES.items()],
+        "pedal_types": sorted(PEDAL_TYPES),
     }

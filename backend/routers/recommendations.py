@@ -173,9 +173,10 @@ async def get_transport_recommendations(
     """Get smart transport recommendations based on route and vehicle needs"""
     
     # Build query
+    from services.vehicle_class import VEHICLE_TYPES as _VEHICLE_TYPES
     query = select(Asset).where(
         and_(
-            Asset.asset_type.in_(["truck", "minivan", "bike", "drone", "tanker", "reefer_truck"]),
+            Asset.asset_type.in_(_VEHICLE_TYPES),
             Asset.status == "available"
         )
     )

@@ -1,0 +1,9 @@
+# Local development & tests only (not installed in the production image).
+#   python -m venv venv
+#   venv\Scripts\activate            (Windows)   |   source venv/bin/activate   (macOS / Linux)
+#   pip install -r requirements.txt -r requirements-dev.txt
+-r requirements.txt
+
+aiosqlite>=0.20.0      # async SQLite driver — local DATABASE_URL=sqlite:///./strapq.db
+pytest>=8.0.0
+

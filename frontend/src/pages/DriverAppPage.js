@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { Link } from 'react-router-dom';
 import axios from 'axios';
+import { LiveOrderPanel } from '@/components/orders/LiveOrderPanel';
 import { useAuth } from '@/contexts/AuthContext';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -9,8 +10,10 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, Di
 import { Textarea } from '@/components/ui/textarea';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { AvailabilityCard } from '@/components/driver/AvailabilityCard';
+import { JobNegotiation, OrderCapacityStepper } from '@/components/driver/JobNegotiation';
 import { DriverHandoverActions } from '@/components/handover/DriverHandoverActions';
 import { usePublicConfig } from '@/hooks/usePublicConfig';
+import { NotificationBell } from '@/components/NotificationBell';
 import { 
     Package, 
     MapPin, 
@@ -52,7 +55,36 @@ const statusConfig = {
     cancelled: { color: 'bg-red-100 text-red-700', label: 'Cancelled' }
 };
 
-const HEARTBEAT_MS = 60000;      // GPS heartbeat while on shift
+const HEARTBEAT_MS = 45000;      // GPS heartbeat while on shift (merely available)
+const ACTIVE_HEARTBEAT_MS = 15000; // GPS heartbeat while carrying a job (near real-time tracking)
+const ACTIVE_JOB_STATUSES = ['matched', 'in_transit'];
+
+// Small product-photo thumbnails for items that carry an optional image_url
+const ItemThumbs = ({ items, size = 'w-10 h-10', className = 'mb-3' }) => {
+    const withImages = (items || []).filter((it) => it && it.image_url);
+    if (!withImages.length) return null;
+    return (
+        <div className={`flex flex-wrap gap-2 ${className}`} data-testid="item-thumbs">
+            {withImages.slice(0, 4).map((it, i) => (
+                <a key={i} href={it.image_url} target="_blank" rel="noopener noreferrer" onClick={(e) => e.stopPropagation()}>
+                    <img
+                        src={it.image_url}
+                        alt={it.name || 'Item photo'}
+                        title={it.name}
+                        className={`${size} rounded-sm object-cover border bg-white`}
+                        loading="lazy"
+                    />
+                </a>
+            ))}
+            {withImages.length > 4 && (
+                <span className="text-xs text-muted-foreground self-center">+{withImages.length - 4} more</span>
+            )}
+        </div>
+    );
+};
+
+// Driver's net for a job: backend sends driver_payout (fee minus strapQ's commission)
+const payoutOf = (job) => job?.driver_payout ?? ((job?.delivery_fee || job?.total_price || 0) * 0.98);
 const OFFER_POLL_MS = 15000;     // Check for new job offers while available
 
 // One-shot GPS fix as a promise (used for every "go available" action)
@@ -93,11 +125,12 @@ export default function DriverAppPage() {
     const [rejectReason, setRejectReason] = useState('');
     const [jobToReject, setJobToReject] = useState(null);
     const [submitting, setSubmitting] = useState(false);
+    const [prefs, setPrefs] = useState(null);
     const locationRef = useRef(null);
 
     const driverStatus = availability?.status || 'offline';
     const onShift = driverStatus !== 'offline';
-    const activeTripId = availability?.active_trip?.order_id || null;
+    const hasActiveJob = activeJobs.some((j) => ACTIVE_JOB_STATUSES.includes(j.status));
 
     const fetchAvailability = useCallback(async () => {
         try {
@@ -105,6 +138,16 @@ export default function DriverAppPage() {
             setAvailability(response.data);
         } catch (error) {
             console.error('Error fetching availability:', error);
+        }
+    }, []);
+
+    // Multi-order preference (how many jobs the driver carries at once)
+    const fetchPrefs = useCallback(async () => {
+        try {
+            const response = await axios.get(`${API}/driver/preferences`);
+            setPrefs(response.data);
+        } catch (error) {
+            console.error('Error fetching driver preferences:', error);
         }
     }, []);
 
@@ -137,8 +180,16 @@ export default function DriverAppPage() {
     }, []);
 
     useEffect(() => {
-        Promise.all([fetchAvailability(), fetchPendingJobs(), fetchJobs()]);
-    }, [fetchAvailability, fetchPendingJobs, fetchJobs]);
+        Promise.all([fetchAvailability(), fetchPendingJobs(), fetchJobs(), fetchPrefs()]);
+    }, [fetchAvailability, fetchPendingJobs, fetchJobs, fetchPrefs]);
+
+    // After a negotiation step the job may now be ours — refresh everything
+    const refreshOffers = useCallback(() => {
+        fetchPendingJobs();
+        fetchJobs();
+        fetchAvailability();
+        fetchPrefs();
+    }, [fetchPendingJobs, fetchJobs, fetchAvailability, fetchPrefs]);
 
     // Keep the open job card in sync with the latest list (released jobs disappear)
     useEffect(() => {
@@ -175,28 +226,24 @@ export default function DriverAppPage() {
         }
     };
 
-    // Push the latest GPS point: driver heartbeat (+ order tracking when on a trip)
-    const sendLocationUpdate = useCallback(async (orderId) => {
+    // Push the latest GPS point. POST /api/driver/location updates the driver's
+    // position for matching and adds a tracking point to every active order.
+    const sendLocationUpdate = useCallback(async () => {
         const loc = locationRef.current;
         if (!loc) return;
         try {
-            await axios.post(`${API}/driver/location`, null, { params: { lat: loc.lat, lng: loc.lng } });
-            if (orderId) {
-                await axios.post(`${API}/track/${orderId}/location`, null, {
-                    params: {
-                        lat: loc.lat,
-                        lng: loc.lng,
-                        ...(loc.speed != null ? { speed: loc.speed } : {}),
-                        ...(loc.heading != null ? { heading: loc.heading } : {}),
-                    },
-                });
-            }
+            await axios.post(`${API}/driver/location`, {
+                lat: loc.lat,
+                lng: loc.lng,
+                ...(loc.speed != null ? { speed: loc.speed } : {}),
+                ...(loc.heading != null ? { heading: loc.heading } : {}),
+            });
         } catch (error) {
             console.error('Failed to update location:', error);
         }
     }, []);
 
-    // While on shift: watch GPS and send a heartbeat every 60s
+    // While on shift: watch GPS and send a heartbeat
     useEffect(() => {
         if (!onShift || !navigator.geolocation) return undefined;
 
@@ -215,13 +262,14 @@ export default function DriverAppPage() {
             (error) => setLocationError(error.message),
             { enableHighAccuracy: true, timeout: 15000, maximumAge: 10000 }
         );
-        const heartbeat = setInterval(() => sendLocationUpdate(activeTripId), HEARTBEAT_MS);
+        // Tighter heartbeat while carrying a job so recipients see near real-time movement
+        const heartbeat = setInterval(sendLocationUpdate, hasActiveJob ? ACTIVE_HEARTBEAT_MS : HEARTBEAT_MS);
 
         return () => {
             navigator.geolocation.clearWatch(watchId);
             clearInterval(heartbeat);
         };
-    }, [onShift, activeTripId, sendLocationUpdate]);
+    }, [onShift, hasActiveJob, sendLocationUpdate]);
 
     // While available: poll for new offers (refills arrive when others reject)
     useEffect(() => {
@@ -313,6 +361,7 @@ export default function DriverAppPage() {
                         </div>
                     </div>
                     <div className="flex items-center gap-2">
+                        <span className="text-white [&_button]:text-white"><NotificationBell size="sm" /></span>
                         {pendingJobs.length > 0 && (
                             <div className="relative">
                                 <Bell className="w-5 h-5" />
@@ -367,6 +416,9 @@ export default function DriverAppPage() {
                     locationError={locationError}
                     onChange={changeAvailability}
                 />
+                <div className="mt-2">
+                    <OrderCapacityStepper prefs={prefs} onSaved={(data) => { setPrefs(data); fetchAvailability(); }} />
+                </div>
             </div>
 
             {/* Tabs for Pending / Active Jobs */}
@@ -409,7 +461,12 @@ export default function DriverAppPage() {
                                                 <Clock className="w-3 h-3 mr-1" />
                                                 Awaiting Response
                                             </Badge>
-                                            <span className="text-xs text-muted-foreground">
+                                            <span className="text-xs text-muted-foreground flex items-center gap-2">
+                                                {job.carrier && (
+                                                    <Badge variant="outline" className="border-violet-200 text-violet-700 bg-white" data-testid="job-carrier-badge">
+                                                        {job.carrier}
+                                                    </Badge>
+                                                )}
                                                 {job.tracking_code}
                                             </span>
                                         </div>
@@ -430,14 +487,28 @@ export default function DriverAppPage() {
                                                 <span className="ml-1">• {job.distance_km} km to pickup • ~{job.eta_minutes} min</span>
                                             )}
                                         </div>
+                                        <ItemThumbs items={job.items} />
 
                                         {/* Earnings */}
-                                        <div className="flex items-center justify-between py-2 border-t border-b mb-4">
-                                            <span className="text-muted-foreground">Your Earnings</span>
+                                        <div className="flex items-center justify-between py-2 border-t border-b mb-3">
+                                            <span className="text-muted-foreground">
+                                                Your Earnings
+                                                {job.payment_method && (
+                                                    <Badge variant="outline" className="ml-2 text-[10px]" data-testid="job-payment-method">
+                                                        {job.payment_method === 'cash' ? 'Paid in cash' : 'Paid by transfer'}
+                                                    </Badge>
+                                                )}
+                                            </span>
                                             <span className="font-heading font-bold text-lg text-emerald-600">
-                                                {formatNaira((job.delivery_fee || job.total_price) * 0.85)}
+                                                {formatNaira(payoutOf(job))}
                                             </span>
                                         </div>
+                                        <p className="text-[11px] text-muted-foreground -mt-2 mb-3">
+                                            strapQ's 2% ({formatNaira(job.commission ?? 0)}) is taken from your wallet when you accept — refunded if the job is cancelled before pickup.
+                                        </p>
+
+                                        {/* Name your price / merchant reply */}
+                                        <JobNegotiation job={job} onChanged={refreshOffers} />
 
                                         {/* Action Buttons */}
                                         <div className="grid grid-cols-2 gap-3">
@@ -531,9 +602,16 @@ export default function DriverAppPage() {
                                     <div className="bg-secondary p-3 rounded-sm">
                                         <div className="text-xs text-muted-foreground mb-1">ITEMS</div>
                                         {selectedJob.items.map((item, i) => (
-                                            <div key={i} className="text-sm">
-                                                {item.quantity} {item.unit} {item.name}
-                                                {item.requires_refrigeration && ' (Cold)'}
+                                            <div key={i} className="text-sm flex items-center gap-2 py-0.5">
+                                                {item.image_url && (
+                                                    <a href={item.image_url} target="_blank" rel="noopener noreferrer">
+                                                        <img src={item.image_url} alt={item.name || 'Item photo'} className="w-12 h-12 rounded-sm object-cover border bg-white" loading="lazy" />
+                                                    </a>
+                                                )}
+                                                <span>
+                                                    {item.quantity} {item.unit} {item.name}
+                                                    {item.requires_refrigeration && ' (Cold)'}
+                                                </span>
                                             </div>
                                         ))}
                                     </div>
@@ -542,7 +620,7 @@ export default function DriverAppPage() {
                                     <div className="flex justify-between items-center py-2 border-t">
                                         <span className="text-muted-foreground">Earnings</span>
                                         <span className="font-heading font-bold text-lg text-emerald-600">
-                                            {formatNaira((selectedJob.delivery_fee || selectedJob.total_price) * 0.85)}
+                                            {formatNaira(payoutOf(selectedJob))}
                                         </span>
                                     </div>
 
@@ -560,7 +638,7 @@ export default function DriverAppPage() {
                                             <Button 
                                                 variant="outline"
                                                 className="rounded-sm col-span-2"
-                                                onClick={() => sendLocationUpdate(selectedJob.id)}
+                                                onClick={() => sendLocationUpdate()}
                                             >
                                                 <RefreshCw className="w-4 h-4 mr-2" />
                                                 Update Location
@@ -633,6 +711,7 @@ export default function DriverAppPage() {
                                             <ArrowRight className="w-4 h-4 text-muted-foreground" />
                                             <span>{job.delivery_location?.city || 'Storage'}</span>
                                         </div>
+                                        <ItemThumbs items={job.items} size="w-8 h-8" className="mt-2" />
                                         <div className="flex items-center justify-between mt-3 pt-3 border-t">
                                             <span className="text-sm text-muted-foreground">
                                                 {job.items.length} item(s)
@@ -644,9 +723,15 @@ export default function DriverAppPage() {
                                                 )}
                                             </span>
                                             <span className="font-semibold text-emerald-600">
-                                                {formatNaira((job.delivery_fee || job.total_price) * 0.85)}
+                                                {formatNaira(payoutOf(job))}
                                             </span>
                                         </div>
+                                        {/* Selected active job: map, sender contact, how you're paid, chat */}
+                                        {selectedJob?.id === job.id && ACTIVE_JOB_STATUSES.includes(job.status) && (
+                                            <div className="mt-3 pt-3 border-t" onClick={(e) => e.stopPropagation()}>
+                                                <LiveOrderPanel orderId={job.id} />
+                                            </div>
+                                        )}
                                     </CardContent>
                                 </Card>
                             ))
@@ -697,11 +782,11 @@ export default function DriverAppPage() {
                     <Truck className="w-5 h-5" />
                     <span className="text-xs mt-1">Jobs</span>
                 </Link>
-                <Link to="/assets" className="flex flex-col items-center p-2 text-muted-foreground">
+                <Link to="/driver/onboarding" className="flex flex-col items-center p-2 text-muted-foreground">
                     <Package className="w-5 h-5" />
-                    <span className="text-xs mt-1">Assets</span>
+                    <span className="text-xs mt-1">My Vehicle</span>
                 </Link>
-                <Link to="/dashboard" className="flex flex-col items-center p-2 text-muted-foreground">
+                <Link to="/wallet" className="flex flex-col items-center p-2 text-muted-foreground">
                     <DollarSign className="w-5 h-5" />
                     <span className="text-xs mt-1">Earnings</span>
                 </Link>

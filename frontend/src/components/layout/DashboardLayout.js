@@ -1,16 +1,23 @@
 import { useState, useEffect } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
-import { useAuth } from '@/contexts/AuthContext';
+import { useAuth, ROLE_LABELS } from '@/contexts/AuthContext';
+import { useFeatures } from '@/hooks/usePublicConfig';
+import { usePermissionsSafe, BusinessSwitcherSlot } from '@/components/layout/permissionsBridge';
+import { apiError } from '@/lib/apiError';
+import {
+    DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel,
+    DropdownMenuSeparator, DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
 import { usePushNotifications } from '@/hooks/usePushNotifications';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
+import { NotificationBell } from '@/components/NotificationBell';
 import { 
     Package, 
     LayoutDashboard, 
     Truck, 
     ShoppingCart, 
     Key, 
-    Settings,
     LogOut,
     Menu,
     X,
@@ -19,8 +26,6 @@ import {
     Warehouse,
     Users,
     Map,
-    Bell,
-    BellOff,
     BellRing,
     Building2,
     TrendingDown,
@@ -31,59 +36,95 @@ import {
     Calendar,
     Bike,
     DollarSign,
-    AlertCircle
+    AlertCircle,
+    Layers,
+    Store,
+    Send,
+    Check,
+    ChevronsUpDown,
+    Inbox,
+    LifeBuoy,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { toast } from 'sonner';
 
+// Nav items may declare:
+//   feature: launch-phase flag that must be on (config.feature_flags — providers/storage/fleet/iot)
+//   perm:    team permission required when acting for a business (see Team page)
+//   requires: user flag that must be truthy
 const merchantNavItems = [
     { path: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
-    { path: '/map', label: 'Asset Map', icon: Map },
-    { path: '/orders', label: 'Orders', icon: ShoppingCart },
-    { path: '/orders/new', label: 'New Order', icon: Package },
-    { path: '/schedules', label: 'Schedules', icon: Calendar },
-    { path: '/wallet', label: 'Wallet', icon: Wallet },
-    { path: '/price-alerts', label: 'Price Alerts', icon: TrendingDown },
-    { path: '/carrier-roster', label: 'Logistics Partners', icon: Truck },
-    { path: '/ecommerce', label: 'E-Commerce', icon: ShoppingBag },
-    { path: '/verification', label: 'Verification', icon: ShieldCheck },
-    { path: '/api-keys', label: 'API Keys', icon: Key },
+    { path: '/orders', label: 'Orders', icon: ShoppingCart, perm: 'orders:view' },
+    { path: '/orders/new', label: 'New Delivery', icon: Package, perm: 'orders:create' },
+    { path: '/orders/bulk', label: 'Bulk Dispatch', icon: Layers, perm: 'orders:create' },
+    { path: '/stores', label: 'Stores & Pickups', icon: Store, perm: 'stores:manage' },
+    { path: '/map', label: 'Asset Map', icon: Map, feature: 'fleet' },
+    { path: '/schedules', label: 'Schedules', icon: Calendar, feature: 'providers' },
+    { path: '/wallet', label: 'Wallet', icon: Wallet, perm: 'wallet:view' },
+    { path: '/storage', label: 'Find Storage', icon: Warehouse, feature: 'storage_listings' },
+    { path: '/price-alerts', label: 'Price Alerts', icon: TrendingDown, feature: 'storage' },
+    { path: '/carrier-roster', label: 'Logistics Partners', icon: Truck, feature: 'providers' },
+    { path: '/ecommerce', label: 'E-Commerce', icon: ShoppingBag, perm: 'integrations:manage' },
+    { path: '/api-keys', label: 'API Keys', icon: Key, perm: 'api_keys:manage' },
+    { path: '/team', label: 'Team', icon: Users, perm: 'team:manage' },
+    { path: '/verification', label: 'Verification', icon: ShieldCheck, ownerOnly: true },
+    { path: '/support', label: 'Help & support', icon: LifeBuoy },
     { path: '/profile', label: 'Profile', icon: User },
 ];
 
 const providerNavItems = [
     { path: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
-    { path: '/driver', label: 'Driver App', icon: Truck },
-    { path: '/map', label: 'Asset Map', icon: Map },
-    { path: '/assets', label: 'My Assets', icon: Warehouse },
-    { path: '/fleet', label: 'Fleet', icon: Truck },
-    { path: '/orders', label: 'Jobs', icon: ShoppingCart },
-    { path: '/schedules/manage', label: 'My Schedules', icon: Calendar },
+    { path: '/storage/listings', label: 'My Storage', icon: Warehouse, feature: 'storage_listings' },
+    { path: '/storage/requests', label: 'Storage Requests', icon: Inbox, feature: 'storage_listings' },
+    // Transport services: hidden until logistics providers go live (launch Phase 2)
+    { path: '/driver', label: 'Driver App', icon: Truck, feature: 'providers' },
+    { path: '/map', label: 'Asset Map', icon: Map, feature: 'fleet' },
+    { path: '/assets', label: 'My Assets', icon: Warehouse, feature: 'fleet' },
+    { path: '/fleet', label: 'Fleet', icon: Truck, feature: 'fleet' },
+    { path: '/orders', label: 'Jobs', icon: ShoppingCart, feature: 'providers' },
+    { path: '/schedules/manage', label: 'My Schedules', icon: Calendar, feature: 'providers' },
     { path: '/wallet', label: 'Wallet', icon: Wallet },
     { path: '/verification', label: 'Verification', icon: ShieldCheck },
-    { path: '/partner-onboarding', label: 'Become Partner', icon: Building2 },
+    { path: '/partner-onboarding', label: 'Carrier Listing', icon: Building2, requires: 'offers_transportation', feature: 'providers' },
+    { path: '/support', label: 'Help & support', icon: LifeBuoy },
     { path: '/profile', label: 'Profile', icon: User },
 ];
 
 const driverNavItems = [
-    { path: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
-    { path: '/driver', label: 'Available Jobs', icon: Truck },
-    { path: '/orders', label: 'My Jobs', icon: ShoppingCart },
-    { path: '/wallet', label: 'Earnings', icon: Wallet },
+    { path: '/driver', label: 'Jobs & Offers', icon: Truck },
+    { path: '/wallet', label: 'Earnings & Wallet', icon: Wallet },
     { path: '/driver/onboarding', label: 'My Vehicle', icon: Bike },
     { path: '/verification', label: 'Verification', icon: ShieldCheck },
+    { path: '/support', label: 'Help & support', icon: LifeBuoy },
     { path: '/profile', label: 'Profile', icon: User },
 ];
 
 const basicNavItems = [
     { path: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
-    { path: '/orders', label: 'My Packages', icon: Package },
-    { path: '/schedules', label: 'Schedules', icon: Calendar },
+    { path: '/orders/new', label: 'Send a Package', icon: Send, perm: 'orders:create' },
+    { path: '/orders', label: 'My Packages', icon: Package, perm: 'orders:view' },
+    { path: '/wallet', label: 'Wallet', icon: Wallet, perm: 'wallet:view' },
+    { path: '/storage', label: 'Find Storage', icon: Warehouse, feature: 'storage_listings' },
+    { path: '/support', label: 'Help & support', icon: LifeBuoy },
     { path: '/profile', label: 'Profile', icon: User },
 ];
 
+// Roles anyone can take on from the switcher (providers join in launch Phase 2).
+const ADDABLE_ROLES = [
+    { role: 'merchant', hint: 'Send deliveries for a business' },
+    { role: 'basic', hint: 'Send & receive personal packages' },
+    { role: 'driver', hint: 'Earn by delivering with your vehicle' },
+    { role: 'provider', hint: 'Run a logistics company', feature: 'providers' },
+    // Storage-only providers while transport providers wait for Phase 2
+    { role: 'provider', hint: 'List your warehouse or storage space', feature: 'storage_listings', unlessFeature: 'providers' },
+];
+
+const ROLE_ICONS = { merchant: ShoppingCart, basic: User, driver: Bike, provider: Warehouse };
+
 export const DashboardLayout = ({ children }) => {
-    const { user, logout, switchRole, isMerchant } = useAuth();
+    const { user, logout, switchRole, heldRoles } = useAuth();
+    const features = useFeatures();
+    const { can, isOwner } = usePermissionsSafe();
     const [sidebarOpen, setSidebarOpen] = useState(true);
     const [mobileOpen, setMobileOpen] = useState(false);
     const [showNotificationPrompt, setShowNotificationPrompt] = useState(false);
@@ -106,7 +147,17 @@ export const DashboardLayout = ({ children }) => {
         driver: driverNavItems,
         basic: basicNavItems,
     };
-    const navItems = navItemsMap[activeRole] || merchantNavItems;
+    // Items can depend on a launch flag, a team permission, or a user flag
+    const navItems = (navItemsMap[activeRole] || merchantNavItems)
+        .filter(item => !item.feature || features[item.feature])
+        .filter(item => !item.perm || can(item.perm))
+        .filter(item => !item.ownerOnly || isOwner)
+        .filter(item => !item.requires || user?.[item.requires]);
+
+    const switchableRoles = heldRoles.filter(r => r !== 'provider' || features.providers || features.storage_listings);
+    const addableRoles = ADDABLE_ROLES.filter(r => !heldRoles.includes(r.role)
+        && (!r.feature || features[r.feature]) && (!r.unlessFeature || !features[r.unlessFeature]));
+    const ActiveRoleIcon = ROLE_ICONS[activeRole] || ShoppingCart;
 
     const isDriver = activeRole === 'driver';
     const showDriverOnboarding = isDriver && !user?.driver_onboarding_complete;
@@ -148,14 +199,22 @@ export const DashboardLayout = ({ children }) => {
             }
         }
     };
+    const pushControls = { supported: pushSupported, subscribed: pushSubscribed, loading: pushLoading, toggle: toggleNotifications };
 
     const handleLogout = () => {
         logout();
         navigate('/');
     };
 
-    const handleSwitchRole = async () => {
-        await switchRole();
+    const handleSwitchRole = async (role) => {
+        if (!role || role === activeRole) return;
+        try {
+            await switchRole(role);
+            toast.success(`Switched to ${ROLE_LABELS[role] || role}`);
+            navigate(role === 'driver' ? (user?.driver_onboarding_complete ? '/driver' : '/driver/onboarding') : '/dashboard');
+        } catch (error) {
+            toast.error(apiError(error, 'Could not switch role'));
+        }
     };
 
     return (
@@ -200,21 +259,7 @@ export const DashboardLayout = ({ children }) => {
                     <span className="font-heading font-bold text-lg text-[#0952b5]">strapQ</span>
                 </Link>
                 <div className="flex items-center gap-2">
-                    {pushSupported && (
-                        <Button 
-                            variant="ghost" 
-                            size="icon" 
-                            onClick={toggleNotifications}
-                            disabled={pushLoading}
-                            data-testid="mobile-notification-toggle"
-                        >
-                            {pushSubscribed ? (
-                                <Bell className="w-5 h-5 text-emerald-600" />
-                            ) : (
-                                <BellOff className="w-5 h-5 text-muted-foreground" />
-                            )}
-                        </Button>
-                    )}
+                    <NotificationBell push={pushControls} />
                     <Button variant="ghost" size="icon" onClick={() => setMobileOpen(!mobileOpen)} data-testid="mobile-menu-toggle">
                         {mobileOpen ? <X className="w-5 h-5" /> : <Menu className="w-5 h-5" />}
                     </Button>
@@ -241,22 +286,10 @@ export const DashboardLayout = ({ children }) => {
                         {sidebarOpen && <span className="font-heading font-bold text-lg text-[#0952b5]">strapQ</span>}
                     </Link>
                     <div className="flex items-center gap-1">
-                        {pushSupported && sidebarOpen && (
-                            <Button 
-                                variant="ghost" 
-                                size="icon" 
-                                className="hidden lg:flex h-8 w-8"
-                                onClick={toggleNotifications}
-                                disabled={pushLoading}
-                                title={pushSubscribed ? 'Notifications enabled' : 'Enable notifications'}
-                                data-testid="desktop-notification-toggle"
-                            >
-                                {pushSubscribed ? (
-                                    <Bell className="w-4 h-4 text-emerald-600" />
-                                ) : (
-                                    <BellOff className="w-4 h-4 text-muted-foreground" />
-                                )}
-                            </Button>
+                        {sidebarOpen && (
+                            <span className="hidden lg:flex">
+                                <NotificationBell size="sm" push={pushControls} />
+                            </span>
                         )}
                         <Button 
                             variant="ghost" 
@@ -270,33 +303,58 @@ export const DashboardLayout = ({ children }) => {
                     </div>
                 </div>
 
-                {/* Role Switcher */}
+                {/* Role Switcher — only roles the user holds (+ add a role). The strapQ
+                    admin console is intentionally never offered here. */}
                 <div className={cn("p-4 border-b", !sidebarOpen && "px-2")}>
-                    <button
-                        onClick={handleSwitchRole}
-                        className={cn(
-                            "w-full flex items-center gap-3 p-3 rounded-sm transition-colors",
-                            isMerchant ? "bg-[#0952b5]/10 text-[#0952b5]" : "bg-emerald-50 text-emerald-700"
-                        )}
-                        data-testid="role-switcher"
-                    >
-                        {isMerchant ? (
-                            <ShoppingCart className="w-5 h-5 flex-shrink-0" />
-                        ) : (
-                            <Warehouse className="w-5 h-5 flex-shrink-0" />
-                        )}
-                        {sidebarOpen && (
-                            <div className="text-left">
-                                <div className="text-xs font-medium opacity-70">Current Mode</div>
-                                <div className="font-semibold">{isMerchant ? 'Merchant' : 'Provider'}</div>
-                            </div>
-                        )}
-                    </button>
-                    {sidebarOpen && (
-                        <p className="text-xs text-muted-foreground mt-2 px-1">
-                            Click to switch to {isMerchant ? 'Provider' : 'Merchant'} mode
-                        </p>
-                    )}
+                    <DropdownMenu>
+                        <DropdownMenuTrigger asChild>
+                            <button
+                                className="w-full flex items-center gap-3 p-3 rounded-sm transition-colors bg-[#0952b5]/10 text-[#0952b5] hover:bg-[#0952b5]/15"
+                                data-testid="role-switcher"
+                            >
+                                <ActiveRoleIcon className="w-5 h-5 flex-shrink-0" />
+                                {sidebarOpen && (
+                                    <div className="text-left flex-1 min-w-0">
+                                        <div className="text-xs font-medium opacity-70">Current Mode</div>
+                                        <div className="font-semibold truncate">{ROLE_LABELS[activeRole] || activeRole}</div>
+                                    </div>
+                                )}
+                                {sidebarOpen && <ChevronsUpDown className="w-4 h-4 opacity-60" />}
+                            </button>
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="start" className="w-60">
+                            <DropdownMenuLabel>Switch mode</DropdownMenuLabel>
+                            {switchableRoles.map((role) => {
+                                const Icon = ROLE_ICONS[role] || User;
+                                return (
+                                    <DropdownMenuItem key={role} onClick={() => handleSwitchRole(role)} data-testid={`switch-role-${role}`}>
+                                        <Icon className="w-4 h-4 mr-2" />
+                                        <span className="flex-1">{ROLE_LABELS[role] || role}</span>
+                                        {role === activeRole && <Check className="w-4 h-4" />}
+                                    </DropdownMenuItem>
+                                );
+                            })}
+                            {addableRoles.length > 0 && (
+                                <>
+                                    <DropdownMenuSeparator />
+                                    <DropdownMenuLabel className="text-xs text-muted-foreground">Add a mode</DropdownMenuLabel>
+                                    {addableRoles.map(({ role, hint }) => {
+                                        const Icon = ROLE_ICONS[role] || User;
+                                        return (
+                                            <DropdownMenuItem key={role} onClick={() => handleSwitchRole(role)} data-testid={`add-role-${role}`}>
+                                                <Icon className="w-4 h-4 mr-2" />
+                                                <div className="flex flex-col">
+                                                    <span>{ROLE_LABELS[role]}</span>
+                                                    <span className="text-xs text-muted-foreground">{hint}</span>
+                                                </div>
+                                            </DropdownMenuItem>
+                                        );
+                                    })}
+                                </>
+                            )}
+                        </DropdownMenuContent>
+                    </DropdownMenu>
+                    {sidebarOpen && <BusinessSwitcherSlot />}
                 </div>
 
                 {/* Navigation */}
@@ -335,18 +393,6 @@ export const DashboardLayout = ({ children }) => {
                             </div>
                         </div>
                     ) : null}
-                    {user?.active_role === 'admin' && (
-                        <Link
-                            to="/admin"
-                            className={cn(
-                                "flex items-center gap-3 px-3 py-2 rounded-sm mb-1 text-primary font-medium hover:bg-primary/10 transition-colors",
-                                !sidebarOpen && "justify-center px-0"
-                            )}
-                        >
-                            <Settings className="w-5 h-5 flex-shrink-0" />
-                            {sidebarOpen && <span>Admin Panel</span>}
-                        </Link>
-                    )}
                     <Button 
                         variant="ghost" 
                         className={cn("w-full justify-start", !sidebarOpen && "justify-center px-0")}

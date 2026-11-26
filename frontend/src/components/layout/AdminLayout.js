@@ -7,7 +7,7 @@ import {
     LayoutDashboard, Users, ShoppingCart, Wallet,
     ShieldCheck, Clock, FileWarning, LogOut,
     Menu, X, ChevronLeft, Package, Settings,
-    BarChart3
+    BarChart3, Warehouse, LifeBuoy, History, UserCog
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
@@ -17,7 +17,11 @@ const adminNavItems = [
     { path: '/admin/orders', label: 'Orders', icon: ShoppingCart },
     { path: '/admin/finance', label: 'Finance', icon: Wallet },
     { path: '/admin/verifications', label: 'Verifications', icon: ShieldCheck },
+    { path: '/admin/storage-listings', label: 'Storage listings', icon: Warehouse },
     { path: '/admin/settlements', label: 'Settlements', icon: Clock },
+    { path: '/admin/issues', label: 'Issue desk', icon: LifeBuoy },
+    { path: '/admin/activity', label: 'Activity log', icon: History },
+    { path: '/admin/admins', label: 'Admin team', icon: UserCog, superOnly: true },
 ];
 
 export function AdminLayout({ children }) {
@@ -53,7 +57,7 @@ export function AdminLayout({ children }) {
 
             {/* Navigation */}
             <nav className="flex-1 px-3 py-4 space-y-1 overflow-y-auto">
-                {adminNavItems.map((item) => {
+                {adminNavItems.filter((item) => !item.superOnly || user?.roles?.includes('super_admin')).map((item) => {
                     const Icon = item.icon;
                     const active = isActive(item);
                     return (

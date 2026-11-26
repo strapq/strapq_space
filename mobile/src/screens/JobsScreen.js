@@ -1,296 +1,182 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import {
-  View,
-  Text,
-  FlatList,
-  TouchableOpacity,
-  StyleSheet,
-  RefreshControl,
-  ActivityIndicator,
-  Alert,
-} from 'react-native';
-import { useNavigation } from '@react-navigation/native';
-import api from '../services/api';
+// My Jobs: accepted jobs from GET /driver/jobs (shared DriverDataProvider state), active first, then history.
+import React, { useCallback, useMemo, useState } from 'react';
+import { FlatList, RefreshControl, StyleSheet, Text, TouchableOpacity, View } from 'react-native';
+import { useFocusEffect } from '@react-navigation/native';
+import { Ionicons } from '@expo/vector-icons';
+import { useDriver } from '../hooks/useDriver';
+import { useLocationTracking } from '../hooks/useLocationTracking';
+import { Banner, Card, EmptyState, colors } from '../components/ui';
+import { isOpenJob, naira, statusColors, statusLabel, timeAgo } from '../utils/format';
 
-const statusColors = {
-  pending: { bg: '#fef3c7', text: '#92400e' },
-  matched: { bg: '#dbeafe', text: '#1e40af' },
-  in_transit: { bg: '#d1fae5', text: '#065f46' },
-  delivered: { bg: '#e0e7ff', text: '#3730a3' },
-  cancelled: { bg: '#fee2e2', text: '#991b1b' },
-};
+const FILTERS = [
+  { key: 'active', label: 'Active' },
+  { key: 'history', label: 'History' },
+];
 
-export default function JobsScreen() {
-  const [jobs, setJobs] = useState([]);
-  const [stats, setStats] = useState(null);
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-  const navigation = useNavigation();
+/** One-line "what's next" for an open job (same handover states as the web DriverHandoverActions). */
+function nextStep(job) {
+  const h = job.handover || {};
+  if (job.status === 'matched') {
+    if (h.awaiting_vendor_confirmation) return { icon: 'hourglass-outline', text: `Vendor confirming ${h.pickup_driver_item_count} item(s)`, color: colors.amberText };
+    return { icon: 'cube-outline', text: 'Go to pickup and count the items', color: colors.blue };
+  }
+  if (job.status === 'in_transit') {
+    return { icon: 'key-outline', text: h.require_code === false ? 'Deliver to the recipient' : 'Get the 6-digit code at drop-off', color: colors.emerald };
+  }
+  return null;
+}
 
-  const fetchJobs = useCallback(async () => {
-    try {
-      const data = await api.getDriverJobs();
-      setJobs(data.jobs || []);
-      setStats(data.stats || null);
-    } catch (error) {
-      console.error('Error fetching jobs:', error);
-      Alert.alert('Error', 'Failed to load jobs. Pull down to refresh.');
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    fetchJobs();
-  }, [fetchJobs]);
-
-  const onRefresh = useCallback(() => {
-    setRefreshing(true);
-    fetchJobs();
-  }, [fetchJobs]);
-
-  const renderJob = ({ item }) => {
-    const statusStyle = statusColors[item.status] || statusColors.pending;
-    
-    return (
-      <TouchableOpacity
-        style={styles.jobCard}
-        onPress={() => navigation.navigate('JobDetail', { job: item })}
-        activeOpacity={0.7}
-      >
-        <View style={styles.jobHeader}>
-          <Text style={styles.trackingCode}>{item.tracking_code}</Text>
-          <View style={[styles.statusBadge, { backgroundColor: statusStyle.bg }]}>
-            <Text style={[styles.statusText, { color: statusStyle.text }]}>
-              {item.status.replace('_', ' ').toUpperCase()}
-            </Text>
+function JobCard({ job, eta, onPress }) {
+  const sc = statusColors[job.status] || statusColors.pending;
+  const step = isOpenJob(job) ? nextStep(job) : null;
+  return (
+    <TouchableOpacity activeOpacity={0.85} onPress={onPress}>
+      <Card>
+        <View style={styles.cardHeader}>
+          <Text style={styles.code}>{job.tracking_code}</Text>
+          <View style={[styles.badge, { backgroundColor: sc.bg }]}>
+            <Text style={[styles.badgeText, { color: sc.text }]}>{statusLabel(job.status)}</Text>
           </View>
         </View>
 
-        <View style={styles.jobDetails}>
-          <View style={styles.locationRow}>
-            <View style={styles.dotGreen} />
-            <Text style={styles.locationText} numberOfLines={1}>
-              {item.pickup_location?.address || item.pickup_location?.city || 'Pickup location'}
-            </Text>
-          </View>
-          {item.delivery_location && (
-            <View style={styles.locationRow}>
-              <View style={styles.dotRed} />
-              <Text style={styles.locationText} numberOfLines={1}>
-                {item.delivery_location?.address || item.delivery_location?.city || 'Delivery location'}
-              </Text>
-            </View>
-          )}
-        </View>
-
-        <View style={styles.jobFooter}>
-          <Text style={styles.orderType}>{item.order_type?.toUpperCase()}</Text>
-          <Text style={styles.price}>
-            {'\u20A6'}{item.total_price?.toLocaleString() || '0'}
+        <View style={styles.routeRow}>
+          <View style={[styles.dot, { backgroundColor: colors.blue }]} />
+          <Text style={styles.routeText} numberOfLines={1}>
+            {job.pickup_location?.address || job.pickup_location?.city || 'Pickup'}
           </Text>
         </View>
-      </TouchableOpacity>
-    );
+        <View style={styles.routeRow}>
+          <View style={[styles.dot, { backgroundColor: colors.emerald }]} />
+          <Text style={styles.routeText} numberOfLines={1}>
+            {job.delivery_location?.address || job.delivery_location?.city || 'Drop-off'}
+          </Text>
+        </View>
+
+        {step ? (
+          <View style={styles.step}>
+            <Ionicons name={step.icon} size={14} color={step.color} />
+            <Text style={[styles.stepText, { color: step.color }]}>{step.text}</Text>
+            {eta != null ? <Text style={styles.eta}>ETA {eta} min</Text> : null}
+          </View>
+        ) : null}
+
+        <View style={styles.footer}>
+          <Text style={styles.meta}>
+            {(job.items || []).length} item{(job.items || []).length === 1 ? '' : 's'}
+            {job.accepted_at ? ` · accepted ${timeAgo(job.accepted_at)}` : ''}
+          </Text>
+          <Text style={styles.pay}>{naira(job.driver_payout)}</Text>
+        </View>
+      </Card>
+    </TouchableOpacity>
+  );
+}
+
+export default function JobsScreen({ navigation }) {
+  const { jobs, jobStats, refreshJobs, loaded, errors, FOCUS_MAX_AGE_MS } = useDriver();
+  const { trackingFor } = useLocationTracking();
+  const [filter, setFilter] = useState('active');
+  const [refreshing, setRefreshing] = useState(false);
+
+  useFocusEffect(
+    useCallback(() => {
+      refreshJobs({ maxAge: FOCUS_MAX_AGE_MS });
+    }, [refreshJobs, FOCUS_MAX_AGE_MS])
+  );
+
+  const onRefresh = async () => {
+    setRefreshing(true);
+    await refreshJobs();
+    setRefreshing(false);
   };
 
-  if (loading) {
-    return (
-      <View style={styles.centered}>
-        <ActivityIndicator size="large" color="#059669" />
-        <Text style={styles.loadingText}>Loading jobs...</Text>
-      </View>
-    );
-  }
+  const data = useMemo(
+    () => jobs.filter((j) => (filter === 'active' ? isOpenJob(j) : !isOpenJob(j))),
+    [jobs, filter]
+  );
+  const activeTotal = useMemo(() => jobs.filter(isOpenJob).length, [jobs]);
 
   return (
     <View style={styles.container}>
-      {/* Stats Header */}
-      {stats && (
-        <View style={styles.statsContainer}>
-          <View style={styles.statBox}>
-            <Text style={styles.statValue}>{stats.total || 0}</Text>
-            <Text style={styles.statLabel}>Total Jobs</Text>
-          </View>
-          <View style={styles.statBox}>
-            <Text style={[styles.statValue, { color: '#059669' }]}>{stats.in_transit || 0}</Text>
-            <Text style={styles.statLabel}>Active</Text>
-          </View>
-          <View style={styles.statBox}>
-            <Text style={[styles.statValue, { color: '#3b82f6' }]}>{stats.completed || 0}</Text>
-            <Text style={styles.statLabel}>Completed</Text>
-          </View>
-        </View>
-      )}
+      <View style={styles.summary}>
+        <Summary value={activeTotal} label="Active" />
+        <Summary value={jobStats?.in_transit ?? 0} label="In transit" />
+        <Summary value={jobStats?.completed ?? 0} label="Delivered" />
+      </View>
 
-      {/* Job List */}
+      <View style={styles.filters}>
+        {FILTERS.map((f) => (
+          <TouchableOpacity
+            key={f.key}
+            style={[styles.filter, filter === f.key ? styles.filterOn : null]}
+            onPress={() => setFilter(f.key)}
+          >
+            <Text style={[styles.filterText, filter === f.key ? styles.filterTextOn : null]}>{f.label}</Text>
+          </TouchableOpacity>
+        ))}
+      </View>
+
+      {errors.jobs ? <Banner type="error" style={styles.banner}>{errors.jobs}</Banner> : null}
+
       <FlatList
-        data={jobs}
-        renderItem={renderJob}
+        data={data}
         keyExtractor={(item) => item.id}
-        contentContainerStyle={styles.listContent}
-        refreshControl={
-          <RefreshControl
-            refreshing={refreshing}
-            onRefresh={onRefresh}
-            tintColor="#059669"
-            colors={['#059669']}
+        renderItem={({ item }) => (
+          <JobCard
+            job={item}
+            eta={trackingFor(item.id)?.eta_minutes ?? null}
+            onPress={() => navigation.navigate('JobDetail', { jobId: item.id, job: item })}
           />
-        }
+        )}
+        contentContainerStyle={styles.list}
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={colors.emerald} colors={[colors.emerald]} />}
         ListEmptyComponent={
-          <View style={styles.emptyContainer}>
-            <Text style={styles.emptyIcon}>📦</Text>
-            <Text style={styles.emptyTitle}>No Jobs Yet</Text>
-            <Text style={styles.emptyText}>
-              When you're assigned jobs, they'll appear here.
-            </Text>
-          </View>
+          loaded.jobs ? (
+            <EmptyState
+              icon={filter === 'active' ? 'car-outline' : 'time-outline'}
+              title={filter === 'active' ? 'No active deliveries' : 'No past deliveries yet'}
+              text={filter === 'active' ? 'Accept an offer from the Offers tab and it will show up here.' : 'Delivered and cancelled jobs appear here.'}
+            />
+          ) : null
         }
       />
     </View>
   );
 }
 
+function Summary({ value, label }) {
+  return (
+    <View style={styles.summaryItem}>
+      <Text style={styles.summaryValue}>{value}</Text>
+      <Text style={styles.summaryLabel}>{label}</Text>
+    </View>
+  );
+}
+
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#f1f5f9',
-  },
-  centered: {
-    flex: 1,
-    justifyContent: 'center',
-    alignItems: 'center',
-    backgroundColor: '#f1f5f9',
-  },
-  loadingText: {
-    marginTop: 12,
-    color: '#64748b',
-    fontSize: 16,
-  },
-  statsContainer: {
-    flexDirection: 'row',
-    backgroundColor: '#ffffff',
-    paddingVertical: 16,
-    paddingHorizontal: 12,
-    borderBottomWidth: 1,
-    borderBottomColor: '#e2e8f0',
-  },
-  statBox: {
-    flex: 1,
-    alignItems: 'center',
-  },
-  statValue: {
-    fontSize: 24,
-    fontWeight: 'bold',
-    color: '#0f172a',
-  },
-  statLabel: {
-    fontSize: 12,
-    color: '#64748b',
-    marginTop: 4,
-  },
-  listContent: {
-    padding: 16,
-    paddingBottom: 100,
-  },
-  jobCard: {
-    backgroundColor: '#ffffff',
-    borderRadius: 12,
-    padding: 16,
-    marginBottom: 12,
-    shadowColor: '#000',
-    shadowOffset: { width: 0, height: 2 },
-    shadowOpacity: 0.05,
-    shadowRadius: 4,
-    elevation: 2,
-  },
-  jobHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 12,
-  },
-  trackingCode: {
-    fontSize: 16,
-    fontWeight: '600',
-    color: '#0f172a',
-  },
-  statusBadge: {
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    borderRadius: 12,
-  },
-  statusText: {
-    fontSize: 11,
-    fontWeight: '600',
-  },
-  jobDetails: {
-    marginBottom: 12,
-  },
-  locationRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginBottom: 8,
-  },
-  dotGreen: {
-    width: 10,
-    height: 10,
-    borderRadius: 5,
-    backgroundColor: '#22c55e',
-    marginRight: 10,
-  },
-  dotRed: {
-    width: 10,
-    height: 10,
-    borderRadius: 5,
-    backgroundColor: '#ef4444',
-    marginRight: 10,
-  },
-  locationText: {
-    flex: 1,
-    fontSize: 14,
-    color: '#475569',
-  },
-  jobFooter: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    paddingTop: 12,
-    borderTopWidth: 1,
-    borderTopColor: '#f1f5f9',
-  },
-  orderType: {
-    fontSize: 12,
-    fontWeight: '500',
-    color: '#64748b',
-    backgroundColor: '#f1f5f9',
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 4,
-  },
-  price: {
-    fontSize: 18,
-    fontWeight: '700',
-    color: '#059669',
-  },
-  emptyContainer: {
-    alignItems: 'center',
-    paddingVertical: 48,
-  },
-  emptyIcon: {
-    fontSize: 48,
-    marginBottom: 16,
-  },
-  emptyTitle: {
-    fontSize: 20,
-    fontWeight: '600',
-    color: '#0f172a',
-    marginBottom: 8,
-  },
-  emptyText: {
-    fontSize: 14,
-    color: '#64748b',
-    textAlign: 'center',
-  },
+  container: { flex: 1, backgroundColor: colors.bg },
+  summary: { flexDirection: 'row', backgroundColor: colors.navy, paddingVertical: 14 },
+  summaryItem: { flex: 1, alignItems: 'center' },
+  summaryValue: { color: '#fff', fontSize: 22, fontWeight: '700' },
+  summaryLabel: { color: colors.faint, fontSize: 12, marginTop: 2 },
+  filters: { flexDirection: 'row', marginHorizontal: 16, marginTop: 12, backgroundColor: '#e2e8f0', borderRadius: 10, padding: 3 },
+  filter: { flex: 1, paddingVertical: 8, alignItems: 'center', borderRadius: 8 },
+  filterOn: { backgroundColor: '#fff' },
+  filterText: { fontSize: 14, color: colors.muted, fontWeight: '600' },
+  filterTextOn: { color: colors.text },
+  banner: { marginHorizontal: 16, marginTop: 12 },
+  list: { paddingBottom: 32, flexGrow: 1 },
+  cardHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 },
+  code: { fontSize: 16, fontWeight: '700', color: colors.text },
+  badge: { paddingHorizontal: 10, paddingVertical: 4, borderRadius: 999 },
+  badgeText: { fontSize: 11, fontWeight: '700' },
+  routeRow: { flexDirection: 'row', alignItems: 'center', marginBottom: 6 },
+  dot: { width: 8, height: 8, borderRadius: 4, marginRight: 10 },
+  routeText: { flex: 1, fontSize: 14, color: colors.text },
+  step: { flexDirection: 'row', alignItems: 'center', backgroundColor: colors.bg, borderRadius: 8, padding: 8, marginTop: 6 },
+  stepText: { flex: 1, fontSize: 13, fontWeight: '600', marginLeft: 6 },
+  eta: { fontSize: 12, color: colors.muted, marginLeft: 6 },
+  footer: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginTop: 10, paddingTop: 10, borderTopWidth: 1, borderTopColor: colors.bg },
+  meta: { fontSize: 12, color: colors.muted, flex: 1 },
+  pay: { fontSize: 17, fontWeight: '800', color: colors.emerald },
 });

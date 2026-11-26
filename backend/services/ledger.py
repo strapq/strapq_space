@@ -25,6 +25,7 @@ logger = logging.getLogger("strapq")
 
 
 async def lock_user(db: AsyncSession, user_id: str) -> User | None:
+    await db.flush()   # keep the caller's unsaved changes (autoflush=False + populate_existing)
     return (await db.execute(
         select(User).where(User.id == user_id).with_for_update()
         .execution_options(populate_existing=True)
@@ -32,6 +33,7 @@ async def lock_user(db: AsyncSession, user_id: str) -> User | None:
 
 
 async def lock_payment(db: AsyncSession, reference: str) -> Payment | None:
+    await db.flush()
     return (await db.execute(
         select(Payment).where(Payment.reference == reference).with_for_update()
         .execution_options(populate_existing=True)

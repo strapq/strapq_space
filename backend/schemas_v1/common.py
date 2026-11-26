@@ -42,3 +42,5 @@ class ShipmentItem(BaseModel):
     unit: str = "piece"
     weight_kg: Optional[float] = None
     requires_cold_chain: bool = False
+    image_url: Optional[str] = Field(None, max_length=1000, pattern=r"^https?://\S+$",
+                                     description="Optional public product photo URL (http/https)")

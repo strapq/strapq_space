@@ -6,7 +6,8 @@
 #     available : start of shift. GPS fix + reverse-geocoded city -> searchable.
 #     new_trip  : finished a delivery. Same as available, from the drop-off spot.
 #     offline   : stop receiving offers; open offers are withdrawn and refilled.
-#   POST /api/driver/location?lat=&lng=  — 60s heartbeat while available/busy.
+#   POST /api/driver/location {lat, lng, speed?, heading?} — 30-60s GPS fix while
+#     available/busy; also trails every active order (services/driver_location.py).
 #
 # Offers: see services/matching.fill_offers — each order holds up to 3 live
 # offers (OrderOffer rows). First driver to accept wins; rejections refill.
@@ -56,10 +57,17 @@ from services.matching import (
     fill_offers, expire_driver_offers, get_driver_trip_stats, DELIVERY_ASSET_TYPES,
 )
 from services.geo_city import reverse_geocode_city
+from services.driver_location import record_driver_location, payout_for
+from dependencies import require_admin
+from pydantic import BaseModel, Field
 from services.delivery_codes import issue_codes_for_order, send_code_emails
 from services import order_state
 from routers.handover import handover_summary
-from config import REQUIRE_DELIVERY_CODE
+from config import REQUIRE_DELIVERY_CODE, MAX_DRIVER_ACTIVE_ORDERS
+from services.job_claim import (
+    claim_order, active_order_count, driver_capacity, close_negotiations, company_partner_for_driver,
+)
+from services import negotiation as negotiation_rules
 
 
 router = APIRouter(tags=['Drivers'])
@@ -118,10 +126,18 @@ async def _matchability_issues(user: User, db: AsyncSession) -> list[str]:
         issues.append("No available vehicle is linked to your account.")
     if not user.current_city_key and (user.driver_status or "offline") != "offline":
         issues.append("We couldn't detect your city. Tap 'Go Available' again to retry.")
+    if (user.driver_status or "offline") != "offline":
+        from services.matching import LOCATION_STALE_MINUTES
+        seen = user.last_location_at
+        if seen is not None and seen.tzinfo is None:
+            seen = seen.replace(tzinfo=timezone.utc)
+        if seen is None or seen < datetime.now(timezone.utc) - timedelta(minutes=LOCATION_STALE_MINUTES):
+            issues.append("Your location is out of date. Tap 'Refresh location' so nearby jobs can find you.")
     return issues
 
 
-def _availability_payload(user: User, active_order: Optional[Order], issues: list[str]) -> dict:
+def _availability_payload(user: User, active_order: Optional[Order], issues: list[str],
+                          active_count: int = 0, capacity: int = 1) -> dict:
     status = user.driver_status or "offline"
     return {
         "status": status,
@@ -135,11 +151,20 @@ def _availability_payload(user: User, active_order: Optional[Order], issues: lis
             "tracking_code": active_order.tracking_code,
             "status": active_order.status,
         } if active_order else None,
+        # Multi-order: how many accepted orders are in progress vs the driver's limit
+        "active_count": active_count,
+        "capacity": capacity,
+        "max_active_orders": int(user.max_active_orders or 1),
         # Finished a delivery but still marked busy -> show "Ready for New Trip"
-        "can_start_new_trip": status in ("busy", "online") and active_order is None,
+        "can_start_new_trip": status in ("busy", "online") and active_count < capacity,
         "matchable": status == "online" and not issues,
         "issues": issues,
     }
+
+
+async def _capacity_state(user: User, db: AsyncSession) -> tuple[int, int]:
+    """(active orders, capacity) for a driver."""
+    return await active_order_count(db, user.id), await driver_capacity(db, user)
 
 
 async def _apply_city(user: User, lat: float, lng: float, prev_lat, prev_lng) -> None:
@@ -184,6 +209,8 @@ async def get_driver_jobs(
         "items": o.items or [],
         "total_price": o.total_price,
         "delivery_fee": o.delivery_fee,
+        **payout_for(o.delivery_fee),
+        "payment_method": o.payment_method,
         "notes": o.notes,
         "accepted_at": _iso(o.job_accepted_at),
         "driver_rating": o.driver_rating,
@@ -248,7 +275,8 @@ async def get_driver_availability(
     """Current availability, city and whether the matcher can see this driver."""
     active = await _active_trip_order(user, db)
     issues = await _matchability_issues(user, db)
-    return _availability_payload(user, active, issues)
+    active_count, capacity = await _capacity_state(user, db)
+    return _availability_payload(user, active, issues, active_count, capacity)
 
 
 @router.post("/api/driver/availability")
@@ -267,7 +295,8 @@ async def set_driver_availability(
         await db.commit()
         withdrawn = await expire_driver_offers(user.id, db)
         active = await _active_trip_order(user, db)
-        payload = _availability_payload(user, active, [])
+        active_count, capacity = await _capacity_state(user, db)
+        payload = _availability_payload(user, active, [], active_count, capacity)
         payload.update({
             "mode": "offline",
             "withdrawn_offers": withdrawn,
@@ -282,10 +311,12 @@ async def set_driver_availability(
         )
 
     active = await _active_trip_order(user, db)
-    if active:
+    active_count, capacity = await _capacity_state(user, db)
+    if active and active_count >= capacity:
         raise HTTPException(
             status_code=409,
-            detail=f"Finish delivery {active.tracking_code} before taking a new trip.",
+            detail=(f"Finish delivery {active.tracking_code} before taking a new trip." if capacity == 1 else
+                    f"You're at your limit of {capacity} active deliveries. Finish one to take more."),
         )
 
     prev_lat, prev_lng = user.current_lat, user.current_lng
@@ -298,7 +329,7 @@ async def set_driver_availability(
 
     issues = await _matchability_issues(user, db)
     where = user.current_city or "your area"
-    payload = _availability_payload(user, None, issues)
+    payload = _availability_payload(user, active, issues, active_count, capacity)
     payload.update({
         "mode": body.mode,
         "message": (
@@ -309,15 +340,56 @@ async def set_driver_availability(
     return payload
 
 
-@router.post("/api/driver/status")
-async def update_driver_status(
-    status: str = Query(..., pattern="^(online|busy|away|offline)$"),
+@router.get("/api/driver/preferences")
+async def get_driver_preferences(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
+    """Driver's multi-order setting and the most they're allowed to pick."""
+    partner = await company_partner_for_driver(db, user)
+    allowed_max = MAX_DRIVER_ACTIVE_ORDERS
+    if partner and partner.max_orders_per_driver:
+        allowed_max = max(1, min(allowed_max, int(partner.max_orders_per_driver)))
+    active_count, capacity = await _capacity_state(user, db)
+    return {
+        "max_active_orders": int(user.max_active_orders or 1),
+        "allowed_max": allowed_max,
+        "capacity": capacity,
+        "active_count": active_count,
+        "company": partner.business_name if partner else None,
+    }
+
+
+@router.put("/api/driver/preferences")
+async def update_driver_preferences(
+    body: DriverPreferencesRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db)
+):
+    """Set how many orders the driver is willing to carry at once (capped by their company)."""
+    user.max_active_orders = body.max_active_orders
+    active_count, capacity = await _capacity_state(user, db)
+    # Raising the limit while busy puts the driver back in the pool
+    if user.driver_status == "busy" and active_count < capacity:
+        user.driver_status = "online"
+    await db.commit()
+    if active_count >= capacity and user.driver_status == "online":
+        user.driver_status = "busy"
+        await db.commit()
+        await expire_driver_offers(user.id, db, reason="driver_busy")
+    return await get_driver_preferences(user, db)
+
+
+@router.post("/api/driver/status")
+async def update_driver_status(
+    status: str = Query(..., pattern="^(online|busy|away|offline)$"),
+    user: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db)
+):
     """
-    Low-level status toggle (prefer POST /api/driver/availability, which also
-    captures location and city).
+    ADMIN/support only: low-level status toggle on the caller's own account.
+    Drivers use POST /api/driver/availability, which also captures location and
+    city (going online without a GPS fix would make the driver unmatchable).
     - online:  visible in matching, can receive job offers
     - busy:    currently on a trip, won't receive new offers
     - away:    not available for instant deliveries, but can be matched for scheduled ones
@@ -335,21 +407,37 @@ async def update_driver_status(
     }
 
 
+class DriverLocationBody(BaseModel):
+    lat: float = Field(..., ge=-90, le=90)
+    lng: float = Field(..., ge=-180, le=180)
+    speed: Optional[float] = None
+    heading: Optional[float] = None
+
+
 @router.post("/api/driver/location")
 async def update_driver_location(
-    lat: float = Query(..., ge=-90, le=90),
-    lng: float = Query(..., ge=-180, le=180),
+    body: Optional[DriverLocationBody] = None,
+    lat: Optional[float] = Query(None, ge=-90, le=90),
+    lng: Optional[float] = Query(None, ge=-180, le=180),
+    speed: Optional[float] = Query(None),
+    heading: Optional[float] = Query(None),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
     """
-    GPS heartbeat (every ~60s while available or on a trip). Keeps the driver's
-    location fresh for matching (stale after 30 min). Does NOT change status:
-    going online is an explicit action via /api/driver/availability.
+    THE driver GPS endpoint (web + mobile, foreground + background), every ~30-60s
+    while available or on a trip. JSON body {lat, lng, speed?, heading?} (or legacy
+    query params).
+
+    - Keeps the driver's location fresh for matching (stale after 30 min).
+    - Appends a tracking point to every active order the driver is carrying and
+      returns distance / ETA for each.
+    Does NOT change status: going online is explicit via /api/driver/availability.
     """
-    user.current_lat = lat
-    user.current_lng = lng
-    user.last_location_at = datetime.now(timezone.utc)
+    if body is not None:
+        lat, lng, speed, heading = body.lat, body.lng, body.speed, body.heading
+    if lat is None or lng is None:
+        raise HTTPException(status_code=422, detail="lat and lng are required")
 
     # Lazily resolve the city if an earlier lookup failed
     if not user.current_city_key and user.driver_status in ("online", "away"):
@@ -358,14 +446,15 @@ async def update_driver_location(
             user.current_city = geo["city"]
             user.current_city_key = geo["key"]
 
-    await db.commit()
+    result = await record_driver_location(db, user, lat, lng, speed, heading)
 
     return {
         "status": user.driver_status,
         "city": user.current_city,
         "lat": lat,
         "lng": lng,
-        "timestamp": user.last_location_at.isoformat(),
+        "timestamp": result["timestamp"],
+        "active_orders": result["active_orders"],
     }
 
 
@@ -416,7 +505,7 @@ async def get_pending_jobs(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    """Live job offers awaiting this driver's accept/reject."""
+    """Live job offers awaiting this driver's accept/reject (with negotiation state)."""
     rows = await db.execute(
         select(OrderOffer, Order)
         .join(Order, Order.id == OrderOffer.order_id)
@@ -429,21 +518,37 @@ async def get_pending_jobs(
         .order_by(OrderOffer.offered_at.desc())
     )
 
-    return {"pending_jobs": [{
-        "id": o.id,
-        "offer_id": offer.id,
-        "tracking_code": o.tracking_code,
-        "order_type": o.order_type,
-        "pickup_location": _location_dict("pickup", o),
-        "delivery_location": _location_dict("delivery", o),
-        "items": o.items or [],
-        "total_price": o.total_price,
-        "delivery_fee": o.delivery_fee,
-        "notes": o.notes,
-        "distance_km": offer.distance_km,
-        "eta_minutes": offer.eta_minutes,
-        "offered_at": _iso(offer.offered_at) or _iso(o.created_at),
-    } for offer, o in rows.all()]}
+    jobs = []
+    for offer, o in rows.all():
+        policy = await negotiation_rules.driver_policy(db, o, user)
+        neg = await negotiation_rules.active_negotiation(db, o.id, user.id)
+        partner = await db.get(LogisticsPartner, o.assigned_partner_id) if o.assigned_partner_id else None
+        jobs.append({
+            "id": o.id,
+            "offer_id": offer.id,
+            "tracking_code": o.tracking_code,
+            "order_type": o.order_type,
+            "pickup_location": _location_dict("pickup", o),
+            "delivery_location": _location_dict("delivery", o),
+            "items": o.items or [],
+            "total_price": o.total_price,
+            "delivery_fee": o.delivery_fee,
+            **payout_for(o.delivery_fee),
+            "payment_method": o.payment_method,
+            "vehicle_type": o.vehicle_type,
+            "vehicle_types": o.vehicle_types or ([o.vehicle_type] if o.vehicle_type else []),
+            "notes": o.notes,
+            "distance_km": offer.distance_km,
+            "eta_minutes": offer.eta_minutes,
+            "offered_at": _iso(offer.offered_at) or _iso(o.created_at),
+            "carrier": partner.business_name if partner else None,
+            "can_negotiate": policy["allowed"],
+            "max_price": policy["max_price"],
+            "negotiation_note": policy["reason"],
+            "negotiation": negotiation_rules.serialize(neg, "driver") if negotiation_rules.is_live(neg) else None,
+        })
+
+    return {"pending_jobs": jobs}
 
 
 @router.post("/api/driver/jobs/{order_id}/accept")
@@ -453,108 +558,7 @@ async def accept_job(
     db: AsyncSession = Depends(get_db)
 ):
     """Driver accepts an offer. First accept wins (atomic conditional update)."""
-
-    offer = (await db.execute(
-        select(OrderOffer)
-        .where(and_(OrderOffer.order_id == order_id, OrderOffer.driver_id == user.id))
-        .with_for_update()
-    )).scalar_one_or_none()
-    if not offer:
-        raise HTTPException(status_code=403, detail="This job was not offered to you")
-    if offer.status != "offered":
-        raise HTTPException(status_code=409, detail="This offer is no longer available")
-
-    order = (await db.execute(select(Order).where(Order.id == order_id))).scalar_one_or_none()
-    if not order:
-        raise HTTPException(status_code=404, detail="Order not found")
-
-    now = datetime.now(timezone.utc)
-
-    if order.job_accepted_at or order.status in CLOSED_ORDER_STATUSES:
-        offer.status = "superseded"
-        offer.responded_at = now
-        await db.commit()
-        raise HTTPException(status_code=409, detail="Job already accepted by another driver")
-
-    current = await _active_trip_order(user, db)
-    if current:
-        raise HTTPException(
-            status_code=409,
-            detail=f"Finish delivery {current.tracking_code} before accepting another job.",
-        )
-
-    # WALLET CHECK: Ensure driver/provider can cover StrapQ commission
-    delivery_fee = order.delivery_fee or order.total_price or 0
-    if delivery_fee > 0:
-        wallet_check = await check_wallet_for_job(user, delivery_fee, db)
-        if not wallet_check.get("allowed"):
-            raise HTTPException(
-                status_code=402,
-                detail={
-                    "message": wallet_check.get("message", "Insufficient wallet balance"),
-                    "commission": wallet_check.get("commission", 0),
-                    "dva_details": wallet_check.get("dva_details")
-                }
-            )
-
-    # Atomic claim: only succeeds if nobody else accepted in the meantime
-    claim = await db.execute(
-        update(Order)
-        .where(and_(Order.id == order_id, Order.job_accepted_at.is_(None)))
-        .values(
-            job_accepted_at=now,
-            assigned_driver_id=user.id,
-            assigned_assets=[offer.asset_id] if offer.asset_id else [],
-            status="matched" if REQUIRE_DELIVERY_CODE else "in_transit",
-        )
-        .execution_options(synchronize_session=False)
-    )
-    if claim.rowcount == 0:
-        await db.rollback()
-        raise HTTPException(status_code=409, detail="Job already accepted by another driver")
-
-    offer.status = "accepted"
-    offer.responded_at = now
-
-    # Withdraw the other live offers for this order
-    await db.execute(
-        update(OrderOffer)
-        .where(and_(
-            OrderOffer.order_id == order_id,
-            OrderOffer.id != offer.id,
-            OrderOffer.status == "offered",
-        ))
-        .values(status="superseded", responded_at=now)
-        .execution_options(synchronize_session=False)
-    )
-
-    user.driver_status = "busy"
-
-    db.add(DriverTrip(
-        driver_id=user.id,
-        order_id=order_id,
-        status="started",
-        started_at=now,
-        pickup_lat=order.pickup_lat,
-        pickup_lng=order.pickup_lng,
-        dropoff_lat=order.delivery_lat,
-        dropoff_lng=order.delivery_lng,
-    ))
-
-    # Recipient's one-time delivery code (same transaction as the claim)
-    await db.refresh(order)
-    issued = await issue_codes_for_order(db, order)
-
-    await db.commit()
-    await send_code_emails(order, issued)
-
-    # This driver's other open offers are moot while busy — free those slots
-    await expire_driver_offers(user.id, db, reason="driver_busy")
-
-    await notify_user(order.merchant_id, "Job Accepted!",
-        f"Your delivery {order.tracking_code} has been accepted by {user.full_name or 'a driver'}.",
-        f"/track/{order.tracking_code}", db)
-
+    order = await claim_order(db, order_id=order_id, driver=user)
     return {"message": "Job accepted", "tracking_code": order.tracking_code}
 
 
@@ -609,6 +613,8 @@ async def release_job(
         .execution_options(synchronize_session=False)
     )
     user.driver_status = "online"
+    from services.commission import refund_commission
+    await refund_commission(order, db, reason="released before pickup")
     await db.commit()
 
     result = await fill_offers(order, db)
@@ -643,6 +649,7 @@ async def reject_job(
     offer.status = "rejected"
     offer.reason = (action.reason or "")[:255] or None
     offer.responded_at = now
+    await close_negotiations(db, order_id, driver_id=user.id, status="declined")
     await db.commit()
 
     order = (await db.execute(select(Order).where(Order.id == order_id))).scalar_one_or_none()

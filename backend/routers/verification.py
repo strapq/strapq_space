@@ -1,124 +1,127 @@
 # /app/backend/routers/verification.py
-# Auto-extracted from server.py — Verification endpoints
+# Identity verification (KYC) — the user's side. Rules live in services/kyc.py.
+#
+#   GET  /api/verification/requirements?registered=true|false   fields for my profile (drives the web form)
+#   POST /api/verification/submit                                submit for admin review
+#   GET  /api/verification/status                                where my verification stands
 
-from fastapi import APIRouter, HTTPException, Depends, Query, Header, Request
-from typing import List, Optional, Dict, Any
-from datetime import datetime, timezone, timedelta
-from sqlalchemy import select, update, delete, and_, or_, func
+from datetime import datetime, timezone
+from typing import Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
-import logging
 
 from database import get_db
-from models import (
-    User, Asset, Order, APIKey, Payment, PushSubscription, MobileDevice,
-    OrderLocation, LogisticsPartner, PartnerConnection, WalletTransaction,
-    StorageBooking, AssetType, AssetStatus, OrderStatus, OrderType,
-    TrustTier, PricingModel, RoutingPriority, DeliveryCostBearer,
-    PriceAlert, EcommerceIntegration, EcommerceVendor, EcommerceOrder,
-    ChatMessage, DeliveryConfirmToken, AssetDocument, IoTSensorReading,
-    AssetStaff, PriceNegotiation,
-    DeliverySchedule, ScheduleBooking
-)
-from dependencies import (
-    get_current_user, verify_api_key, build_user_response,
-    create_access_token, hash_password, verify_password,
-    generate_tracking_code, generate_api_key_value, generate_slug,
-    calculate_distance, calculate_storage_slots,
-    get_slot_reference, notify_user,
-    SLOT_MATRIX, VISUAL_PROXY_OPTIONS
-)
-from schemas import *
-from config import (
-    SECRET_KEY, ALGORITHM, ACCESS_TOKEN_EXPIRE_HOURS,
-    PAYSTACK_SECRET_KEY, PAYSTACK_PUBLIC_KEY,
-    VAPID_PUBLIC_KEY, VAPID_PRIVATE_KEY, VAPID_SUBJECT,
-    logger
-)
-from services.trust_tier import (
-    evaluate_trust_tier, get_user_stats, compute_tier_for_role,
-    TIER_ORDER, TIER_LABELS, TIER_COLOURS
-)
-from services.commission import (
-    create_dva_for_user, check_wallet_for_job, deduct_commission
-)
+from dependencies import get_current_user
+from models import User
+from services import kyc
+
+router = APIRouter(tags=["Verification"])
+
+RESUBMITTABLE = ("pending", "rejected", "changes_requested", None)
 
 
-router = APIRouter(tags=['Verification'])
+@router.get("/api/verification/requirements")
+async def verification_requirements(
+    registered: Optional[bool] = Query(None, description="Merchants & providers: registered with CAC?"),
+    user: User = Depends(get_current_user),
+):
+    profile = kyc.profile_for(user, registered)
+    role = user.active_role or user.intended_role or "merchant"
+    return {
+        "profile": profile,
+        "profile_label": kyc.PROFILE_LABELS[profile],
+        "required": profile != "personal",
+        # Businesses and providers choose registered / not registered on the form
+        "asks_registered": role in ("merchant", "provider"),
+        "registered": profile in ("business_registered", "provider_registered"),
+        "fields": kyc.requirements(profile),
+        "on_file": kyc.submission_view(user, profile),
+        "verification_status": user.verification_status,
+        "reject_reason": user.verification_reject_reason,
+    }
 
-# ==================== VERIFICATION & IDENTITY ENDPOINTS ====================
+
+class VerificationSubmit(BaseModel):
+    registered: Optional[bool] = None
+    owner_name: Optional[str] = Field(None, max_length=255)
+    legal_first_name: Optional[str] = Field(None, max_length=100)
+    legal_last_name: Optional[str] = Field(None, max_length=100)
+    nin_number: Optional[str] = Field(None, max_length=20)
+    nin_front: Optional[str] = Field(None, max_length=500)
+    nin_back: Optional[str] = Field(None, max_length=500)
+    selfie: Optional[str] = Field(None, max_length=500)
+    cac_number: Optional[str] = Field(None, max_length=30)
+    cac_doc: Optional[str] = Field(None, max_length=500)
+    licence_number: Optional[str] = Field(None, max_length=40)
+    licence_doc: Optional[str] = Field(None, max_length=500)
+    vehicle_reg_doc: Optional[str] = Field(None, max_length=500)
+    bvn: Optional[str] = Field(None, max_length=20)
+    # Legacy field names (older clients) — mapped onto the new keys
+    director_name: Optional[str] = Field(None, max_length=255)
+    nin_doc_url: Optional[str] = Field(None, max_length=500)
+    selfie_photo_url: Optional[str] = Field(None, max_length=500)
+    selfie_liveness_passed: Optional[bool] = None
 
 
 @router.post("/api/verification/submit")
-async def submit_verification(
-    body: VerificationSubmitRequest,
-    user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db)
-):
-    """
-    Submit identity verification documents for admin review.
-    
-    Requirements by role:
-    - Merchant (registered): director_name, nin_doc_url, nin_number, cac_number (optional)
-    - Merchant (unregistered): nin_doc_url, nin_number, selfie
-    - Logistics Provider: director_name, nin_doc_url, nin_number, cac_number
-    - Independent Driver: nin_doc_url, nin_number, selfie, licence_number
-    - Managed Driver: nin_doc_url, nin_number, selfie
-    - Basic User: No verification needed
-    """
-    role = user.active_role or user.intended_role or "merchant"
-    
-    if role == "basic":
-        return {"message": "No verification required for basic users"}
-    
-    # Update user verification fields
-    if body.director_name is not None:
-        user.director_name = body.director_name
-    if body.nin_number is not None:
-        user.nin_number = body.nin_number
-    if body.nin_doc_url is not None:
-        user.nin_doc_url = body.nin_doc_url
-    if body.cac_number is not None:
-        user.cac_number = body.cac_number
-    if body.licence_number is not None:
-        user.licence_number = body.licence_number
-    if body.selfie_photo_url is not None:
-        user.selfie_photo_url = body.selfie_photo_url
-        user.selfie_verified_at = datetime.now(timezone.utc)
-    if body.selfie_liveness_passed is not None:
-        user.selfie_liveness_passed = body.selfie_liveness_passed
-    
+async def submit_verification(body: VerificationSubmit, user: User = Depends(get_current_user),
+                              db: AsyncSession = Depends(get_db)):
+    """Submit identity documents for admin review (see GET /api/verification/requirements)."""
+    profile = kyc.profile_for(user, body.registered)
+    if profile == "personal":
+        return {"status": user.verification_status, "message": "Personal senders don't need verification."}
+    if user.verification_status == "verified":
+        raise HTTPException(status_code=409, detail="You're already verified.")
+    if user.verification_status == "under_review":
+        raise HTTPException(status_code=409, detail="Your documents are already being reviewed.")
+    if user.verification_status == "suspended":
+        raise HTTPException(status_code=403, detail="Your account is suspended. Contact support.")
+
+    data = body.model_dump(exclude_none=True)
+    data.setdefault("owner_name", data.get("director_name"))
+    data.setdefault("nin_front", data.get("nin_doc_url"))
+    data.setdefault("selfie", data.get("selfie_photo_url"))
+
+    problems = kyc.apply_submission(user, profile, data)
+    if problems:
+        await db.rollback()
+        raise HTTPException(status_code=422, detail={
+            "code": "verification_incomplete", "problems": problems,
+            "message": "Please fix: " + "; ".join(problems),
+        })
+
+    now = datetime.now(timezone.utc)
+    if body.registered is not None and profile != "driver" and profile != "managed_driver":
+        user.business_registered = bool(body.registered)
+    user.kyc_profile = profile
+    if user.selfie_photo_url:
+        user.selfie_verified_at = now
+        user.selfie_liveness_passed = True     # captured with the in-app live camera
     user.verification_status = "under_review"
-    user.verification_submitted_at = datetime.now(timezone.utc)
-    
+    user.verification_submitted_at = now
+    user.verification_reject_reason = None
+    user.kyc_checklist = None
     await db.commit()
-    
     return {
         "status": "under_review",
-        "message": "Documents submitted for admin review. You'll be notified once reviewed.",
-        "submitted_at": user.verification_submitted_at.isoformat()
+        "profile": profile,
+        "message": "Documents submitted for review. We'll notify you once a strapQ admin has checked them.",
+        "submitted_at": now.isoformat(),
     }
 
 
 @router.get("/api/verification/status")
-async def get_verification_status(
-    user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db)
-):
-    """Get current verification status and what's been submitted."""
+async def get_verification_status(user: User = Depends(get_current_user)):
+    profile = user.kyc_profile or kyc.profile_for(user)
     return {
         "verification_status": user.verification_status,
+        "profile": profile,
+        "profile_label": kyc.PROFILE_LABELS.get(profile, profile),
         "submitted_at": user.verification_submitted_at.isoformat() if user.verification_submitted_at else None,
         "reviewed_at": user.verification_reviewed_at.isoformat() if user.verification_reviewed_at else None,
         "reject_reason": user.verification_reject_reason,
-        "documents": {
-            "director_name": user.director_name,
-            "nin_number": "****" + user.nin_number[-4:] if user.nin_number and len(user.nin_number) >= 4 else None,
-            "nin_doc_uploaded": bool(user.nin_doc_url),
-            "cac_number": user.cac_number,
-            "licence_number": user.licence_number,
-            "selfie_uploaded": bool(user.selfie_photo_url),
-            "selfie_liveness_passed": user.selfie_liveness_passed,
-        }
+        "can_submit": user.verification_status in RESUBMITTABLE and profile != "personal",
+        "documents": kyc.submission_view(user, profile),
     }
-
-

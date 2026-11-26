@@ -1,901 +1,700 @@
-import React, { useState, useEffect, useCallback } from 'react';
+// Job detail + driver handover (mirrors frontend/src/components/handover/DriverHandoverActions.js):
+//   matched      -> declare pickup count -> vendor confirms (-> in_transit)
+//   in_transit   -> enter the recipient's 6-digit code (-> delivered)
+//   before pickup -> release the job back to the pool
+// Legacy shortcuts (start / deliver without code) render only while require_delivery_code is off.
+//
+// Location is NOT posted from here: the app-level LocationProvider posts to /api/driver/location for every
+// active job. This screen only reads the latest distance/ETA from that response.
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  View,
-  Text,
-  TextInput,
-  ScrollView,
-  TouchableOpacity,
-  StyleSheet,
-  Alert,
-  ActivityIndicator,
-  Linking,
-  Platform,
+  Alert, Image, KeyboardAvoidingView, Linking, Modal, Platform, RefreshControl, ScrollView, StyleSheet, Text, TextInput,
+  TouchableOpacity, View,
 } from 'react-native';
-import { useBackgroundLocation } from '../hooks/useBackgroundLocation';
+import { useFocusEffect } from '@react-navigation/native';
+import { Ionicons } from '@expo/vector-icons';
 import api from '../services/api';
+import OrderChat from '../components/OrderChat';
+import { useDriver } from '../hooks/useDriver';
+import { useLocationTracking } from '../hooks/useLocationTracking';
+import { Banner, Button, Card, SectionTitle, colors } from '../components/ui';
+import { errorText, isOpenJob, naira, statusColors, statusLabel, timeAgo } from '../utils/format';
 
 const HANDOVER_POLL_MS = 15000;
 
-const errorText = (error, fallback) => {
-  const detail = error?.response?.data?.detail;
-  if (typeof detail === 'string') return detail;
-  if (Array.isArray(detail)) return detail.map((d) => d?.msg).filter(Boolean).join('; ') || fallback;
-  return detail?.message || fallback;
+// services/driver_location._phase: distance from the driver to the drop-off point
+const PHASE_LABEL = {
+  nearby: 'Nearby — under 1 km from drop-off',
+  approaching: 'Approaching drop-off',
+  en_route: 'En route',
+  far: 'Long way to drop-off',
+  very_far: 'Very far from drop-off',
 };
 
-const statusColors = {
-  pending: { bg: '#fef3c7', text: '#92400e' },
-  matched: { bg: '#dbeafe', text: '#1e40af' },
-  in_transit: { bg: '#d1fae5', text: '#065f46' },
-  delivered: { bg: '#e0e7ff', text: '#3730a3' },
-  cancelled: { bg: '#fee2e2', text: '#991b1b' },
-};
+function HandoverSteps({ status, handover }) {
+  const h = handover || {};
+  const delivered = status === 'delivered' || status === 'completed';
+  const steps = [
+    {
+      key: 'pickup',
+      icon: h.awaiting_vendor_confirmation ? 'hourglass-outline' : 'cube-outline',
+      label: 'Pickup count',
+      hint: h.pickup_verified
+        ? `${h.pickup_item_count != null ? h.pickup_item_count : ''} item(s) released`
+        : h.awaiting_vendor_confirmation
+          ? `Vendor to confirm ${h.pickup_driver_item_count} item(s)`
+          : 'Count items at pickup',
+      state: h.pickup_verified ? 'done' : h.awaiting_vendor_confirmation ? 'waiting' : 'todo',
+    },
+    {
+      key: 'code',
+      icon: 'key-outline',
+      label: h.require_code === false ? 'Drop-off' : 'Recipient code',
+      hint: delivered ? 'Delivered' : h.require_code === false ? 'Confirm at drop-off' : '6-digit code at drop-off',
+      state: delivered ? 'done' : h.pickup_verified || status === 'in_transit' ? 'active' : 'todo',
+    },
+  ];
+  const tone = {
+    done: { bg: colors.emerald, border: colors.emerald, fg: '#fff' },
+    waiting: { bg: '#fef3c7', border: colors.amber, fg: colors.amberText },
+    active: { bg: colors.navy, border: colors.navy, fg: '#fff' },
+    todo: { bg: colors.bg, border: colors.border, fg: colors.faint },
+  };
+  return (
+    <View style={styles.steps}>
+      {steps.map((s) => {
+        const t = tone[s.state];
+        return (
+          <View key={s.key} style={styles.stepItem}>
+            <View style={[styles.stepDot, { backgroundColor: t.bg, borderColor: t.border }]}>
+              <Ionicons name={s.state === 'done' ? 'checkmark' : s.icon} size={16} color={t.fg} />
+            </View>
+            <View style={styles.flex}>
+              <Text style={styles.stepLabel}>{s.label}</Text>
+              <Text style={styles.stepHint} numberOfLines={2}>{s.hint}</Text>
+            </View>
+          </View>
+        );
+      })}
+    </View>
+  );
+}
+
+function SheetModal({ visible, title, description, onClose, children }) {
+  return (
+    <Modal visible={visible} transparent animationType="fade" onRequestClose={onClose}>
+      <KeyboardAvoidingView behavior={Platform.OS === 'ios' ? 'padding' : undefined} style={styles.backdrop}>
+        <View style={styles.sheet}>
+          <Text style={styles.sheetTitle}>{title}</Text>
+          {description ? <Text style={styles.sheetSub}>{description}</Text> : null}
+          {children}
+        </View>
+      </KeyboardAvoidingView>
+    </Modal>
+  );
+}
+
+function openMaps(loc) {
+  if (!loc) return;
+  const hasCoords = loc.lat != null && loc.lng != null;
+  const label = encodeURIComponent(loc.address || loc.city || 'Location');
+  const query = hasCoords ? `${loc.lat},${loc.lng}` : label;
+  const url = Platform.select({
+    ios: hasCoords ? `maps:0,0?q=${label}@${query}` : `maps:0,0?q=${label}`,
+    default: hasCoords ? `geo:0,0?q=${query}(${label})` : `geo:0,0?q=${label}`,
+  });
+  Linking.openURL(url).catch(() =>
+    Linking.openURL(`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query)}`)
+  );
+}
 
 export default function JobDetailScreen({ route, navigation }) {
-  const { job: initialJob } = route.params;
-  const [job, setJob] = useState(initialJob);
-  const [updating, setUpdating] = useState(false);
-  const [trackingInfo, setTrackingInfo] = useState(null);
-  const [requireCode, setRequireCode] = useState(true);   // fail safe: strict flow until config says otherwise
+  const { jobId: paramId, job: paramJob } = route.params || {};
+  const jobId = paramId || paramJob?.id;
+  const { jobs, requireCode, afterHandover } = useDriver();
+  const location = useLocationTracking();
+
+  // The shared jobs list is the source of truth; GET /orders/{id}/handover overlays fresher handover state.
+  const listJob = useMemo(() => jobs.find((j) => j.id === jobId) || null, [jobs, jobId]);
+  const baseJob = listJob || paramJob || { id: jobId };
+  const [handoverState, setHandoverState] = useState(null);
+  const [localStatus, setLocalStatus] = useState(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const [dialog, setDialog] = useState(null); // 'pickup' | 'code' | 'release' | null
   const [itemCount, setItemCount] = useState('');
-  const [recounting, setRecounting] = useState(false);
   const [code, setCode] = useState('');
   const [codeError, setCodeError] = useState(null);
-  
-  const {
-    isTracking,
-    currentLocation,
-    error: locationError,
-    permissionStatus,
-    requestPermissions,
-    startTracking,
-    stopTracking,
-    sendLocationNow,
-  } = useBackgroundLocation();
+  const [reason, setReason] = useState('');
+  const [busy, setBusy] = useState(null);
+  const [sendingLocation, setSendingLocation] = useState(false);
+  const goneRef = useRef(false);
 
-  const statusStyle = statusColors[job.status] || statusColors.pending;
-  const handover = job.handover || {};
-  const isOpen = job.status === 'matched' || job.status === 'in_transit';
-  const beforePickup = isOpen && !handover.pickup_verified;
-  const awaitingVendor = beforePickup && handover.awaiting_vendor_confirmation;
+  const status = localStatus || handoverState?.status || baseJob.status;
+  const h = { ...(baseJob.handover || {}), ...(handoverState || {}) };
+  const job = { ...baseJob, status, handover: h };
+  const open = isOpenJob(job);
+  const beforePickup = open && !h.pickup_verified;
+  const awaiting = beforePickup && h.awaiting_vendor_confirmation;
+  const sc = statusColors[status] || statusColors.pending;
+  const track = location.trackingFor(jobId);
+  const items = job.items || [];
 
+  // Server moved on (e.g. list caught up) -> drop the optimistic status
   useEffect(() => {
-    api.getPublicConfig()
-      .then((c) => setRequireCode(c.require_delivery_code !== false))
-      .catch(() => setRequireCode(true));
-  }, []);
+    if (localStatus && listJob?.status === localStatus) setLocalStatus(null);
+  }, [listJob?.status, localStatus]);
 
-  // Refresh status + handover summary (vendor confirmation moves the job to in_transit)
+  // A fresh /driver/jobs payload carries the same handover summary: let it win over an older overlay
+  useEffect(() => {
+    if (listJob) setHandoverState(null);
+  }, [listJob]);
+
+  // Last status this screen knew about, to notice server-side moves without re-creating callbacks
+  const knownStatus = useRef(status);
+  knownStatus.current = status;
+
   const refreshHandover = useCallback(async () => {
+    if (!jobId) return null;
     try {
-      const h = await api.getHandover(job.id);
-      setJob((prev) => ({ ...prev, status: h.status, handover: h }));
-      return h;
-    } catch (error) {
-      if (error.response?.status === 403) {
-        // No longer assigned (released / reassigned)
+      const next = await api.getHandover(jobId);
+      // Status changed under us (vendor confirmed, delivered elsewhere): refresh the shared lists once
+      const changed = knownStatus.current !== next.status;
+      setHandoverState(next);
+      if (changed) afterHandover();
+      return next;
+    } catch (e) {
+      const s = e?.response?.status;
+      if ((s === 403 || s === 404) && !goneRef.current) {
+        goneRef.current = true;
+        afterHandover();
         Alert.alert('Job unavailable', 'This job is no longer assigned to you.');
         navigation.goBack();
       }
       return null;
     }
-  }, [job.id, navigation]);
+  }, [jobId, afterHandover, navigation]);
 
-  useEffect(() => {
-    refreshHandover();
-  }, [refreshHandover]);
+  // Fresh handover state each time the screen gains focus (only for open jobs)
+  useFocusEffect(
+    useCallback(() => {
+      if (open) refreshHandover();
+      // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [jobId])
+  );
 
   // While the vendor is counting, poll so the driver sees the release promptly
   useEffect(() => {
-    if (!awaitingVendor) return undefined;
+    if (!awaiting) return undefined;
     const t = setInterval(refreshHandover, HANDOVER_POLL_MS);
     return () => clearInterval(t);
-  }, [awaitingVendor, refreshHandover]);
+  }, [awaiting, refreshHandover]);
 
-  // Goods released → start live tracking automatically
-  useEffect(() => {
-    if (job.status === 'in_transit' && handover.pickup_verified && !isTracking) {
-      startTracking(job.id).catch(() => {});
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [job.status, handover.pickup_verified]);
-
-  // Update location when tracking
-  useEffect(() => {
-    if (isTracking && currentLocation && job.status === 'in_transit') {
-      api.updateOrderLocation(job.id, {
-        lat: currentLocation.lat,
-        lng: currentLocation.lng,
-        speed: currentLocation.speed,
-        heading: currentLocation.heading,
-      }).then(setTrackingInfo).catch(console.error);
-    }
-  }, [isTracking, currentLocation, job.id, job.status]);
-
-  const declarePickup = async () => {
-    const n = parseInt(itemCount, 10);
-    if (!Number.isInteger(n) || n < 1) {
-      Alert.alert('Item count', 'Enter how many items you are collecting.');
-      return;
-    }
-    setUpdating(true);
-    try {
-      await api.declarePickup(job.id, n);
-      setRecounting(false);
-      await refreshHandover();
-      Alert.alert('Count sent', `Ask the vendor to confirm ${n} item(s) to release the goods.`);
-    } catch (error) {
-      Alert.alert('Error', errorText(error, 'Could not record pickup'));
-    } finally {
-      setUpdating(false);
-    }
+  const onRefresh = async () => {
+    setRefreshing(true);
+    await Promise.all([open ? refreshHandover() : null, afterHandover()]);
+    setRefreshing(false);
   };
 
-  const submitCode = async () => {
-    setUpdating(true);
+  const close = () => {
+    setDialog(null);
     setCodeError(null);
+  };
+
+  const run = async (key, fn) => {
+    setBusy(key);
     try {
-      await api.deliverWithCode(job.id, code);
-      await stopTracking();
-      setJob((prev) => ({ ...prev, status: 'delivered' }));
-      setCode('');
-      Alert.alert('Delivered', 'Code verified. Great job!');
-    } catch (error) {
-      const s = error.response?.status;
-      setCodeError(
-        s === 423 ? 'Too many wrong attempts — the code is locked. Ask the merchant to reissue a new code.'
-          : s === 410 ? 'This code has expired. Ask the merchant to reissue a new code.'
-            : errorText(error, 'Code not accepted')
-      );
-      setCode('');
+      await fn();
     } finally {
-      setUpdating(false);
+      setBusy(null);
     }
   };
 
-  const releaseJob = () => {
-    Alert.alert(
-      'Release this job?',
-      'The order goes back to the pool and is offered to other drivers. You will not be offered it again.',
-      [
-        { text: 'Keep job', style: 'cancel' },
-        {
-          text: 'Release',
-          style: 'destructive',
-          onPress: async () => {
-            setUpdating(true);
-            try {
-              await api.releaseJob(job.id);
-              await stopTracking();
-              Alert.alert('Job released', 'It will be offered to another driver.');
-              navigation.goBack();
-            } catch (error) {
-              Alert.alert('Error', errorText(error, 'Could not release job'));
-            } finally {
-              setUpdating(false);
-            }
-          },
-        },
-      ]
-    );
-  };
+  const declarePickup = () =>
+    run('pickup', async () => {
+      const n = parseInt(itemCount, 10);
+      if (!Number.isInteger(n) || n < 1) {
+        Alert.alert('Pickup count', 'Enter how many items you are collecting.');
+        return;
+      }
+      try {
+        await api.declarePickup(jobId, n);
+        close();
+        await refreshHandover();
+        afterHandover();
+        Alert.alert('Count sent', `Ask the vendor to confirm ${n} item(s).`);
+      } catch (e) {
+        Alert.alert('Pickup count', errorText(e, 'Could not record pickup'));
+      }
+    });
 
-  const updateStatus = async (newStatus) => {
+  const submitCode = () =>
+    run('code', async () => {
+      setCodeError(null);
+      try {
+        await api.deliverWithCode(jobId, code);
+        close();
+        setCode('');
+        setLocalStatus('delivered');
+        afterHandover();
+        Alert.alert('Delivered!', 'Code verified. Great job!');
+      } catch (e) {
+        const s = e?.response?.status;
+        setCodeError(
+          s === 423
+            ? 'Too many wrong attempts — the code is locked. Ask the merchant to reissue a new code.'
+            : s === 410
+              ? 'This code has expired. Ask the merchant to reissue a new code.'
+              : errorText(e, 'Code not accepted')
+        );
+        setCode('');
+      }
+    });
+
+  const releaseJob = () =>
+    run('release', async () => {
+      try {
+        await api.releaseJob(jobId, reason.trim());
+        close();
+        setReason('');
+        goneRef.current = true;
+        afterHandover();
+        Alert.alert('Job released', 'It will be offered to another driver.');
+        navigation.goBack();
+      } catch (e) {
+        Alert.alert('Release job', errorText(e, 'Could not release job'));
+      }
+    });
+
+  // Legacy status updates (require_delivery_code off only)
+  const legacyStatus = (next) =>
     Alert.alert(
-      'Confirm Status Change',
-      `Are you sure you want to mark this job as "${newStatus.replace('_', ' ')}"?`,
+      next === 'delivered' ? 'Mark as delivered?' : 'Start trip?',
+      next === 'delivered'
+        ? 'Only do this once the goods are with the recipient.'
+        : 'This starts the trip without a vendor-confirmed pickup count.',
       [
         { text: 'Cancel', style: 'cancel' },
         {
           text: 'Confirm',
-          onPress: async () => {
-            setUpdating(true);
-            try {
-              await api.updateOrderStatus(job.id, newStatus);
-              setJob({ ...job, status: newStatus });
-              
-              if (newStatus === 'in_transit') {
-                // Start location tracking
-                const started = await startTracking(job.id);
-                if (!started) {
-                  Alert.alert(
-                    'Location Permission',
-                    'Enable location to track your delivery. Would you like to open settings?',
-                    [
-                      { text: 'No', style: 'cancel' },
-                      { text: 'Open Settings', onPress: () => Linking.openSettings() }
-                    ]
-                  );
-                }
-              } else if (newStatus === 'delivered') {
-                // Stop tracking
-                await stopTracking();
+          onPress: () =>
+            run(next, async () => {
+              try {
+                await api.updateOrderStatus(jobId, next);
+                setLocalStatus(next);
+                afterHandover();
+                Alert.alert(next === 'delivered' ? 'Delivered!' : 'Trip started');
+              } catch (e) {
+                Alert.alert('Update status', errorText(e, 'Failed to update status'));
               }
-              
-              Alert.alert('Success', 'Job status updated');
-            } catch (error) {
-              Alert.alert('Error', errorText(error, 'Failed to update status'));
-            } finally {
-              setUpdating(false);
-            }
-          },
+            }),
         },
       ]
     );
-  };
 
-  const handleStartTracking = async () => {
-    if (!permissionStatus?.foreground || permissionStatus.foreground !== 'granted') {
-      const granted = await requestPermissions();
-      if (!granted) {
-        Alert.alert(
-          'Permission Required',
-          'Location permission is required to track deliveries.',
-          [
-            { text: 'Cancel', style: 'cancel' },
-            { text: 'Open Settings', onPress: () => Linking.openSettings() }
-          ]
-        );
-        return;
-      }
-    }
-    
-    const started = await startTracking(job.id);
-    if (started) {
-      Alert.alert('Tracking Started', 'Your location is now being tracked for this delivery.');
-    }
-  };
-
-  const handleSendLocation = async () => {
+  const sendLocationNow = async () => {
+    setSendingLocation(true);
     try {
-      const result = await sendLocationNow(job.id);
-      setTrackingInfo(result);
-      Alert.alert(
-        'Location Sent',
-        `Distance to destination: ${result.distance_km} km\nETA: ${result.eta_minutes ? `${result.eta_minutes} min` : 'Calculating...'}`
-      );
-    } catch (error) {
-      Alert.alert('Error', 'Failed to send location');
+      await location.sendNow();
+    } catch (e) {
+      Alert.alert('Location', errorText(e, 'Could not send your location'));
+    } finally {
+      setSendingLocation(false);
     }
-  };
-
-  const openMaps = (location) => {
-    const scheme = Platform.select({ ios: 'maps:0,0?q=', android: 'geo:0,0?q=' });
-    const latLng = `${location.lat},${location.lng}`;
-    const label = location.address || 'Location';
-    const url = Platform.select({
-      ios: `${scheme}${label}@${latLng}`,
-      android: `${scheme}${latLng}(${label})`
-    });
-    
-    Linking.openURL(url);
   };
 
   return (
-    <ScrollView style={styles.container}>
-      {/* Header Card */}
-      <View style={styles.headerCard}>
+    <ScrollView
+      style={styles.container}
+      keyboardShouldPersistTaps="handled"
+      refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={colors.emerald} colors={[colors.emerald]} />}
+    >
+      {/* Header */}
+      <View style={styles.header}>
         <View style={styles.headerTop}>
-          <Text style={styles.trackingCode}>{job.tracking_code}</Text>
-          <View style={[styles.statusBadge, { backgroundColor: statusStyle.bg }]}>
-            <Text style={[styles.statusText, { color: statusStyle.text }]}>
-              {job.status.replace('_', ' ').toUpperCase()}
-            </Text>
+          <Text style={styles.code}>{job.tracking_code || '—'}</Text>
+          <View style={[styles.badge, { backgroundColor: sc.bg }]}>
+            <Text style={[styles.badgeText, { color: sc.text }]}>{statusLabel(status)}</Text>
           </View>
         </View>
-        <Text style={styles.orderType}>{job.order_type?.toUpperCase()} ORDER</Text>
-        <Text style={styles.price}>{'\u20A6'}{job.total_price?.toLocaleString() || '0'}</Text>
+        {job.order_type ? <Text style={styles.orderType}>{String(job.order_type).toUpperCase()} ORDER</Text> : null}
+        <Text style={styles.payLabel}>Your earnings</Text>
+        <Text style={styles.pay}>{naira(job.driver_payout)}</Text>
+        {job.commission != null && job.delivery_fee != null ? (
+          <Text style={styles.paySub}>
+            Delivery fee {naira(job.delivery_fee)} − {naira(job.commission)} strapQ commission
+          </Text>
+        ) : null}
+        {job.payment_method ? (
+          <Text style={styles.paySub}>
+            {job.payment_method === 'transfer' ? 'Sender pays by bank transfer' : 'Sender pays cash'}
+          </Text>
+        ) : null}
       </View>
+
+      {/* Chat with the sender / recipient while the job is open */}
+      {open && job.id ? <OrderChat orderId={job.id} /> : null}
+
+      {/* Handover */}
+      {open ? (
+        <Card>
+          <SectionTitle>Handover</SectionTitle>
+          <HandoverSteps status={status} handover={{ ...h, require_code: requireCode }} />
+
+          {awaiting ? (
+            <Banner type="warning" style={styles.mt}>
+              {`Waiting for the vendor to confirm ${h.pickup_driver_item_count} item(s). If the counts differ, recount together and resubmit.`}
+            </Banner>
+          ) : null}
+
+          <View style={styles.actions}>
+            {beforePickup ? (
+              awaiting ? (
+                <View style={styles.row}>
+                  <Button
+                    variant="outline"
+                    icon="cube-outline"
+                    title="Recount"
+                    onPress={() => { setItemCount(String(h.pickup_driver_item_count || '')); setDialog('pickup'); }}
+                    style={styles.flex}
+                  />
+                  <Button
+                    variant="outline"
+                    icon="refresh"
+                    title="Check status"
+                    onPress={refreshHandover}
+                    style={[styles.flex, styles.gap]}
+                  />
+                </View>
+              ) : (
+                <Button
+                  icon="cube-outline"
+                  title="Confirm pickup count"
+                  onPress={() => { setItemCount(''); setDialog('pickup'); }}
+                  style={styles.blue}
+                  testID="declare-pickup"
+                />
+              )
+            ) : null}
+
+            {!requireCode && status === 'matched' ? (
+              <Button
+                variant="outline"
+                icon="play-outline"
+                title="Start trip without count"
+                loading={busy === 'in_transit'}
+                onPress={() => legacyStatus('in_transit')}
+                style={styles.mt8}
+              />
+            ) : null}
+
+            {status === 'in_transit' ? (
+              <Button
+                variant="success"
+                icon="key-outline"
+                title="Enter delivery code"
+                onPress={() => { setCode(''); setCodeError(null); setDialog('code'); }}
+                style={styles.mt8}
+                testID="enter-code"
+              />
+            ) : null}
+
+            {!requireCode && status === 'in_transit' ? (
+              <Button
+                variant="outline"
+                icon="checkmark-circle-outline"
+                title="Mark delivered without code"
+                loading={busy === 'delivered'}
+                onPress={() => legacyStatus('delivered')}
+                style={styles.mt8}
+              />
+            ) : null}
+
+            {beforePickup ? (
+              <Button
+                variant="ghost"
+                icon="arrow-undo-outline"
+                title="Release job"
+                onPress={() => { setReason(''); setDialog('release'); }}
+                style={styles.mt8}
+              />
+            ) : null}
+          </View>
+        </Card>
+      ) : null}
+
+      {/* Live tracking (fed by the app-level LocationProvider) */}
+      {open ? (
+        <Card>
+          <SectionTitle>Live location</SectionTitle>
+          <View style={styles.trackRow}>
+            <View style={[styles.liveDot, { backgroundColor: location.isTracking ? '#22c55e' : '#cbd5e1' }]} />
+            <Text style={styles.trackText}>
+              {location.isTracking
+                ? `Sharing with the customer${location.lastPostedAt ? ` · sent ${timeAgo(new Date(location.lastPostedAt).toISOString())}` : ''}`
+                : 'Not sharing — allow location access'}
+            </Text>
+          </View>
+          {track ? (
+            <View style={styles.trackStats}>
+              {PHASE_LABEL[track.phase] ? <Text style={styles.trackPhase}>{PHASE_LABEL[track.phase]}</Text> : null}
+              <View style={styles.row}>
+                {track.distance_km != null ? (
+                  <View style={styles.trackStat}>
+                    <Text style={styles.trackValue}>{track.distance_km} km</Text>
+                    <Text style={styles.trackLabel}>To drop-off</Text>
+                  </View>
+                ) : null}
+                {track.eta_minutes != null ? (
+                  <View style={styles.trackStat}>
+                    <Text style={styles.trackValue}>{track.eta_minutes} min</Text>
+                    <Text style={styles.trackLabel}>ETA</Text>
+                  </View>
+                ) : null}
+              </View>
+            </View>
+          ) : null}
+          {location.needsBackground && !location.backgroundActive ? (
+            <Banner type="warning" style={styles.mt}>
+              Background location is off. The customer loses your position when the app is closed.
+            </Banner>
+          ) : null}
+          <View style={[styles.row, styles.mt]}>
+            <Button
+              small
+              variant="outline"
+              icon="locate-outline"
+              title="Send location now"
+              loading={sendingLocation}
+              onPress={sendLocationNow}
+              style={styles.flex}
+            />
+            {location.needsBackground && !location.backgroundActive ? (
+              <Button
+                small
+                variant="outline"
+                title="Allow background"
+                onPress={() => location.requestBackground()}
+                style={[styles.flex, styles.gap]}
+              />
+            ) : null}
+          </View>
+        </Card>
+      ) : null}
 
       {/* Locations */}
-      <View style={styles.card}>
-        <Text style={styles.cardTitle}>Locations</Text>
-        
-        <TouchableOpacity 
-          style={styles.locationItem}
-          onPress={() => job.pickup_location && openMaps(job.pickup_location)}
-        >
-          <View style={styles.locationIcon}>
-            <View style={styles.dotGreen} />
-          </View>
-          <View style={styles.locationContent}>
-            <Text style={styles.locationLabel}>Pickup</Text>
-            <Text style={styles.locationAddress}>
-              {job.pickup_location?.address || 'Address not specified'}
-            </Text>
-            <Text style={styles.locationCity}>
-              {job.pickup_location?.city}, {job.pickup_location?.state}
-            </Text>
-          </View>
-          <Text style={styles.openMap}>Open</Text>
-        </TouchableOpacity>
-
-        {job.delivery_location && (
-          <TouchableOpacity 
-            style={styles.locationItem}
-            onPress={() => openMaps(job.delivery_location)}
-          >
-            <View style={styles.locationIcon}>
-              <View style={styles.dotRed} />
-            </View>
-            <View style={styles.locationContent}>
-              <Text style={styles.locationLabel}>Delivery</Text>
-              <Text style={styles.locationAddress}>
-                {job.delivery_location?.address || 'Address not specified'}
-              </Text>
-              <Text style={styles.locationCity}>
-                {job.delivery_location?.city}, {job.delivery_location?.state}
-              </Text>
-            </View>
-            <Text style={styles.openMap}>Open</Text>
-          </TouchableOpacity>
-        )}
-      </View>
-
-      {/* Tracking Info */}
-      {job.status === 'in_transit' && (
-        <View style={styles.card}>
-          <Text style={styles.cardTitle}>Live Tracking</Text>
-          
-          <View style={styles.trackingStatus}>
-            <View style={[styles.trackingIndicator, isTracking && styles.trackingActive]} />
-            <Text style={styles.trackingText}>
-              {isTracking ? 'Tracking Active' : 'Tracking Inactive'}
-            </Text>
-          </View>
-
-          {currentLocation && (
-            <View style={styles.locationInfo}>
-              <Text style={styles.locationInfoText}>
-                Current: {currentLocation.lat.toFixed(5)}, {currentLocation.lng.toFixed(5)}
-              </Text>
-              {currentLocation.speed && (
-                <Text style={styles.locationInfoText}>
-                  Speed: {currentLocation.speed.toFixed(1)} km/h
-                </Text>
-              )}
-            </View>
-          )}
-
-          {trackingInfo && (
-            <View style={styles.etaInfo}>
-              {trackingInfo.distance_km && (
-                <Text style={styles.etaText}>
-                  Distance: {trackingInfo.distance_km} km
-                </Text>
-              )}
-              {trackingInfo.eta_minutes && (
-                <Text style={styles.etaText}>
-                  ETA: {trackingInfo.eta_minutes} minutes
-                </Text>
-              )}
-            </View>
-          )}
-
-          <View style={styles.trackingButtons}>
-            {!isTracking ? (
-              <TouchableOpacity 
-                style={styles.trackButton}
-                onPress={handleStartTracking}
-              >
-                <Text style={styles.trackButtonText}>Start Tracking</Text>
-              </TouchableOpacity>
-            ) : (
-              <>
-                <TouchableOpacity 
-                  style={[styles.trackButton, styles.sendButton]}
-                  onPress={handleSendLocation}
-                >
-                  <Text style={styles.trackButtonText}>Send Location Now</Text>
-                </TouchableOpacity>
-                <TouchableOpacity 
-                  style={[styles.trackButton, styles.stopButton]}
-                  onPress={stopTracking}
-                >
-                  <Text style={styles.trackButtonText}>Stop Tracking</Text>
-                </TouchableOpacity>
-              </>
-            )}
-          </View>
-
-          {locationError && (
-            <Text style={styles.errorText}>{locationError}</Text>
-          )}
-        </View>
-      )}
+      <Card>
+        <SectionTitle>Route</SectionTitle>
+        <LocationRow label="PICKUP" color={colors.blue} loc={job.pickup_location} />
+        <View style={styles.routeLine} />
+        <LocationRow label="DELIVERY" color={colors.emerald} loc={job.delivery_location} />
+      </Card>
 
       {/* Items */}
-      {job.items && job.items.length > 0 && (
-        <View style={styles.card}>
-          <Text style={styles.cardTitle}>Items</Text>
-          {job.items.map((item, index) => (
-            <View key={index} style={styles.itemRow}>
-              <Text style={styles.itemName}>{item.name}</Text>
-              <Text style={styles.itemQuantity}>
-                {item.quantity} {item.unit}
+      {items.length > 0 ? (
+        <Card>
+          <SectionTitle>{`Items (${items.length})`}</SectionTitle>
+          {items.map((item, index) => (
+            <View key={`${item.name || 'item'}-${index}`} style={styles.itemRow}>
+              {item.image_url ? (
+                <TouchableOpacity onPress={() => Linking.openURL(item.image_url).catch(() => {})}>
+                  <Image source={{ uri: item.image_url }} style={styles.itemThumb} />
+                </TouchableOpacity>
+              ) : null}
+              <Text style={styles.itemName}>
+                {item.name || 'Item'}
+                {item.requires_refrigeration ? ' (Cold)' : ''}
+              </Text>
+              <Text style={styles.itemQty}>
+                {item.quantity != null ? item.quantity : ''} {item.unit || ''}
               </Text>
             </View>
           ))}
-        </View>
-      )}
+        </Card>
+      ) : null}
 
-      {/* Notes */}
-      {job.notes && (
-        <View style={styles.card}>
-          <Text style={styles.cardTitle}>Notes</Text>
-          <Text style={styles.notesText}>{job.notes}</Text>
-        </View>
-      )}
+      {job.notes ? (
+        <Card>
+          <SectionTitle>Notes</SectionTitle>
+          <Text style={styles.notes}>{job.notes}</Text>
+        </Card>
+      ) : null}
 
-      {/* Handover */}
-      {isOpen && (
-        <View style={styles.card}>
-          <Text style={styles.cardTitle}>Handover</Text>
-
-          {/* Step indicator */}
-          <View style={styles.stepsRow}>
-            <View style={styles.step}>
-              <View style={[styles.stepDot, handover.pickup_verified ? styles.stepDone : awaitingVendor ? styles.stepWaiting : styles.stepActive]}>
-                <Text style={styles.stepDotText}>{handover.pickup_verified ? '\u2713' : '1'}</Text>
-              </View>
-              <Text style={styles.stepLabel}>Pickup count</Text>
+      {/* Delivered: customer rating */}
+      {status === 'delivered' ? (
+        <Card>
+          <SectionTitle>Delivered</SectionTitle>
+          {job.driver_rating != null ? (
+            <View style={styles.row}>
+              {[1, 2, 3, 4, 5].map((star) => (
+                <Ionicons key={star} name={star <= job.driver_rating ? 'star' : 'star-outline'} size={22} color="#facc15" />
+              ))}
+              <Text style={styles.ratingText}>Customer rating</Text>
             </View>
-            <View style={[styles.stepLine, handover.pickup_verified && styles.stepLineDone]} />
-            <View style={styles.step}>
-              <View style={[styles.stepDot, job.status === 'in_transit' ? styles.stepActive : styles.stepTodo]}>
-                <Text style={styles.stepDotText}>2</Text>
-              </View>
-              <Text style={styles.stepLabel}>{requireCode ? 'Recipient code' : 'Drop-off'}</Text>
-            </View>
-          </View>
-
-          {beforePickup && (!awaitingVendor || recounting) && (
-            <View>
-              <Text style={styles.helpText}>
-                Count the packages you are collecting. The vendor confirms the same number before the goods are released.
-              </Text>
-              <TextInput
-                style={styles.countInput}
-                keyboardType="number-pad"
-                placeholder="0"
-                value={itemCount}
-                onChangeText={(t) => setItemCount(t.replace(/\D/g, ''))}
-                maxLength={4}
-              />
-              <TouchableOpacity
-                style={[styles.actionButton, styles.primaryButton, (!itemCount || updating) && styles.disabled]}
-                onPress={declarePickup}
-                disabled={!itemCount || updating}
-              >
-                {updating ? <ActivityIndicator color="#fff" /> : <Text style={styles.primaryButtonText}>Send pickup count</Text>}
-              </TouchableOpacity>
-            </View>
+          ) : (
+            <Text style={styles.notes}>Delivery complete. The customer has not rated this trip yet.</Text>
           )}
+        </Card>
+      ) : null}
 
-          {awaitingVendor && !recounting && (
-            <View style={styles.waitingBox}>
-              <Text style={styles.waitingText}>
-                Waiting for the vendor to confirm {handover.pickup_driver_item_count} item(s)…
-              </Text>
-              <Text style={styles.waitingSub}>If the counts differ, recount together and resubmit.</Text>
-              <View style={styles.inlineButtons}>
-                <TouchableOpacity style={styles.smallButton} onPress={refreshHandover}>
-                  <Text style={styles.smallButtonText}>Check status</Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  style={styles.smallButton}
-                  onPress={() => { setItemCount(String(handover.pickup_driver_item_count || '')); setRecounting(true); }}
-                >
-                  <Text style={styles.smallButtonText}>Recount</Text>
-                </TouchableOpacity>
-              </View>
-            </View>
-          )}
+      <View style={styles.bottom} />
 
-          {job.status === 'in_transit' && (
-            <View>
-              <Text style={styles.helpText}>
-                At drop-off, ask the recipient for their 6-digit delivery code. Hand over the goods only once it is accepted.
-              </Text>
-              <TextInput
-                style={styles.codeInput}
-                keyboardType="number-pad"
-                placeholder="• • • • • •"
-                value={code}
-                onChangeText={(t) => { setCode(t.replace(/\D/g, '')); setCodeError(null); }}
-                maxLength={6}
-                textContentType="oneTimeCode"
-              />
-              {codeError && <Text style={styles.errorText}>{codeError}</Text>}
-              <TouchableOpacity
-                style={[styles.actionButton, styles.successButton, (code.length !== 6 || updating) && styles.disabled]}
-                onPress={submitCode}
-                disabled={code.length !== 6 || updating}
-              >
-                {updating ? <ActivityIndicator color="#fff" /> : <Text style={styles.primaryButtonText}>Verify & Deliver</Text>}
-              </TouchableOpacity>
-            </View>
-          )}
+      {/* Pickup count */}
+      <SheetModal
+        visible={dialog === 'pickup'}
+        title="Pickup count"
+        description="Count the packages you are collecting. The vendor confirms the same number before the goods are released."
+        onClose={close}
+      >
+        <TextInput
+          style={styles.countInput}
+          keyboardType="number-pad"
+          placeholder="0"
+          placeholderTextColor={colors.faint}
+          value={itemCount}
+          onChangeText={(t) => setItemCount(t.replace(/\D/g, ''))}
+          maxLength={4}
+          autoFocus
+          onSubmitEditing={declarePickup}
+        />
+        <View style={styles.row}>
+          <Button variant="outline" title="Cancel" onPress={close} style={styles.flex} />
+          <Button title="Send count" onPress={declarePickup} loading={busy === 'pickup'} disabled={!itemCount} style={[styles.flex, styles.gap]} />
         </View>
-      )}
+      </SheetModal>
 
-      {/* Action Buttons */}
-      <View style={styles.actionsCard}>
-        {/* Legacy shortcuts — only while delivery codes are not required */}
-        {!requireCode && job.status === 'matched' && (
-          <TouchableOpacity
-            style={[styles.actionButton, styles.primaryButton]}
-            onPress={() => updateStatus('in_transit')}
-            disabled={updating}
-          >
-            {updating ? (
-              <ActivityIndicator color="#fff" />
-            ) : (
-              <Text style={styles.primaryButtonText}>Start Delivery (no count)</Text>
-            )}
-          </TouchableOpacity>
-        )}
+      {/* Delivery code */}
+      <SheetModal
+        visible={dialog === 'code'}
+        title="Recipient's delivery code"
+        description="Ask the recipient for the 6-digit code from their email or tracking page. Only hand over the goods once it is accepted."
+        onClose={close}
+      >
+        <TextInput
+          style={styles.codeInput}
+          keyboardType="number-pad"
+          placeholder="••••••"
+          placeholderTextColor={colors.faint}
+          value={code}
+          onChangeText={(t) => { setCode(t.replace(/\D/g, '')); setCodeError(null); }}
+          maxLength={6}
+          textContentType="oneTimeCode"
+          autoComplete="one-time-code"
+          autoFocus
+        />
+        {codeError ? <Banner type="error" style={styles.mb}>{codeError}</Banner> : null}
+        <View style={styles.row}>
+          <Button variant="outline" title="Cancel" onPress={close} style={styles.flex} />
+          <Button
+            variant="success"
+            title="Verify & deliver"
+            onPress={submitCode}
+            loading={busy === 'code'}
+            disabled={code.length !== 6}
+            style={[styles.flex, styles.gap]}
+          />
+        </View>
+      </SheetModal>
 
-        {!requireCode && job.status === 'in_transit' && (
-          <TouchableOpacity
-            style={[styles.actionButton, styles.successButton]}
-            onPress={() => updateStatus('delivered')}
-            disabled={updating}
-          >
-            {updating ? (
-              <ActivityIndicator color="#fff" />
-            ) : (
-              <Text style={styles.primaryButtonText}>Mark as Delivered (no code)</Text>
-            )}
-          </TouchableOpacity>
-        )}
-
-        {beforePickup && (
-          <TouchableOpacity
-            style={[styles.actionButton, styles.dangerButton]}
-            onPress={releaseJob}
-            disabled={updating}
-          >
-            <Text style={styles.dangerButtonText}>Release Job</Text>
-          </TouchableOpacity>
-        )}
-      </View>
-
-      <View style={styles.bottomPadding} />
+      {/* Release */}
+      <SheetModal
+        visible={dialog === 'release'}
+        title="Release this job?"
+        description="The order goes back to the pool and is offered to other drivers. You won't be offered it again."
+        onClose={close}
+      >
+        <TextInput
+          style={styles.reasonInput}
+          placeholder="Reason (optional) — e.g. vehicle issue"
+          placeholderTextColor={colors.faint}
+          value={reason}
+          onChangeText={setReason}
+          maxLength={255}
+          multiline
+        />
+        <View style={styles.row}>
+          <Button variant="outline" title="Keep job" onPress={close} style={styles.flex} />
+          <Button variant="danger" title="Release job" onPress={releaseJob} loading={busy === 'release'} style={[styles.flex, styles.gap]} />
+        </View>
+      </SheetModal>
     </ScrollView>
   );
 }
 
+function LocationRow({ label, color, loc }) {
+  return (
+    <TouchableOpacity style={styles.locRow} onPress={() => openMaps(loc)} disabled={!loc}>
+      <View style={[styles.locDot, { backgroundColor: color }]} />
+      <View style={styles.flex}>
+        <Text style={styles.locLabel}>{label}</Text>
+        <Text style={styles.locAddress}>{loc?.address || loc?.city || 'Not specified'}</Text>
+        {loc?.city || loc?.state ? (
+          <Text style={styles.locCity}>{[loc.city, loc.state].filter(Boolean).join(', ')}</Text>
+        ) : null}
+      </View>
+      {loc ? <Ionicons name="navigate-outline" size={20} color={colors.blue} /> : null}
+    </TouchableOpacity>
+  );
+}
+
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#f1f5f9',
-  },
-  headerCard: {
-    backgroundColor: '#0f172a',
-    padding: 20,
-    margin: 16,
-    marginBottom: 8,
-    borderRadius: 16,
-  },
-  headerTop: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 8,
-  },
-  trackingCode: {
-    fontSize: 20,
-    fontWeight: 'bold',
-    color: '#ffffff',
-  },
-  statusBadge: {
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 12,
-  },
-  statusText: {
-    fontSize: 12,
-    fontWeight: '600',
-  },
-  orderType: {
-    fontSize: 12,
-    color: '#94a3b8',
-    marginBottom: 4,
-  },
-  price: {
-    fontSize: 28,
-    fontWeight: 'bold',
-    color: '#10b981',
-  },
-  card: {
-    backgroundColor: '#ffffff',
-    padding: 16,
-    marginHorizontal: 16,
-    marginTop: 8,
-    borderRadius: 12,
-  },
-  cardTitle: {
-    fontSize: 14,
-    fontWeight: '600',
-    color: '#64748b',
-    marginBottom: 12,
-    textTransform: 'uppercase',
-    letterSpacing: 0.5,
-  },
-  locationItem: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    paddingVertical: 12,
-    borderBottomWidth: 1,
-    borderBottomColor: '#f1f5f9',
-  },
-  locationIcon: {
-    width: 32,
-    alignItems: 'center',
-    paddingTop: 4,
-  },
-  dotGreen: {
-    width: 12,
-    height: 12,
-    borderRadius: 6,
-    backgroundColor: '#22c55e',
-  },
-  dotRed: {
-    width: 12,
-    height: 12,
-    borderRadius: 6,
-    backgroundColor: '#ef4444',
-  },
-  locationContent: {
-    flex: 1,
-  },
-  locationLabel: {
-    fontSize: 12,
-    color: '#64748b',
-    marginBottom: 4,
-  },
-  locationAddress: {
-    fontSize: 16,
-    fontWeight: '500',
-    color: '#0f172a',
-    marginBottom: 2,
-  },
-  locationCity: {
-    fontSize: 14,
-    color: '#64748b',
-  },
-  openMap: {
-    color: '#3b82f6',
-    fontWeight: '600',
-    fontSize: 14,
-  },
-  trackingStatus: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginBottom: 12,
-  },
-  trackingIndicator: {
-    width: 12,
-    height: 12,
-    borderRadius: 6,
-    backgroundColor: '#e2e8f0',
-    marginRight: 8,
-  },
-  trackingActive: {
-    backgroundColor: '#22c55e',
-  },
-  trackingText: {
-    fontSize: 14,
-    color: '#475569',
-    fontWeight: '500',
-  },
-  locationInfo: {
-    backgroundColor: '#f8fafc',
-    padding: 12,
-    borderRadius: 8,
-    marginBottom: 12,
-  },
-  locationInfoText: {
-    fontSize: 13,
-    color: '#64748b',
-    marginBottom: 4,
-  },
-  etaInfo: {
-    marginBottom: 12,
-  },
-  etaText: {
-    fontSize: 14,
-    color: '#0f172a',
-    marginBottom: 4,
-  },
-  trackingButtons: {
-    gap: 8,
-  },
-  trackButton: {
-    backgroundColor: '#0f172a',
-    paddingVertical: 12,
-    paddingHorizontal: 16,
-    borderRadius: 8,
-    alignItems: 'center',
-    marginBottom: 8,
-  },
-  sendButton: {
-    backgroundColor: '#3b82f6',
-  },
-  stopButton: {
-    backgroundColor: '#64748b',
-  },
-  trackButtonText: {
-    color: '#ffffff',
-    fontWeight: '600',
-    fontSize: 14,
-  },
-  errorText: {
-    color: '#ef4444',
-    fontSize: 13,
-    marginTop: 8,
-  },
-  itemRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    paddingVertical: 10,
-    borderBottomWidth: 1,
-    borderBottomColor: '#f1f5f9',
-  },
-  itemName: {
-    fontSize: 15,
-    color: '#0f172a',
-    flex: 1,
-  },
-  itemQuantity: {
-    fontSize: 15,
-    color: '#64748b',
-    fontWeight: '500',
-  },
-  notesText: {
-    fontSize: 15,
-    color: '#475569',
-    lineHeight: 22,
-  },
-  actionsCard: {
-    padding: 16,
-    marginHorizontal: 16,
-    marginTop: 8,
-  },
-  actionButton: {
-    paddingVertical: 16,
-    borderRadius: 12,
-    alignItems: 'center',
-    marginBottom: 12,
-  },
-  primaryButton: {
-    backgroundColor: '#0f172a',
-  },
-  successButton: {
-    backgroundColor: '#059669',
-  },
-  dangerButton: {
-    backgroundColor: '#fff',
-    borderWidth: 1,
-    borderColor: '#ef4444',
-  },
-  primaryButtonText: {
-    color: '#ffffff',
-    fontSize: 16,
-    fontWeight: '600',
-  },
-  dangerButtonText: {
-    color: '#ef4444',
-    fontSize: 16,
-    fontWeight: '600',
-  },
-  bottomPadding: {
-    height: 50,
-  },
-  disabled: {
-    opacity: 0.5,
-  },
-  stepsRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginBottom: 16,
-  },
-  step: {
-    alignItems: 'center',
-    width: 96,
-  },
-  stepDot: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginBottom: 6,
-  },
-  stepDotText: {
-    color: '#ffffff',
-    fontWeight: '700',
-  },
-  stepDone: { backgroundColor: '#10b981' },
-  stepActive: { backgroundColor: '#0f172a' },
-  stepWaiting: { backgroundColor: '#f59e0b' },
-  stepTodo: { backgroundColor: '#cbd5e1' },
-  stepLabel: {
-    fontSize: 12,
-    color: '#475569',
-    fontWeight: '600',
-  },
-  stepLine: {
-    flex: 1,
-    height: 2,
-    backgroundColor: '#e2e8f0',
-    marginBottom: 20,
-  },
-  stepLineDone: {
-    backgroundColor: '#34d399',
-  },
-  helpText: {
-    fontSize: 14,
-    color: '#475569',
-    lineHeight: 20,
-    marginBottom: 12,
-  },
+  container: { flex: 1, backgroundColor: colors.bg },
+  flex: { flex: 1 },
+  row: { flexDirection: 'row', alignItems: 'center' },
+  gap: { marginLeft: 8 },
+  mt: { marginTop: 12 },
+  mt8: { marginTop: 8 },
+  mb: { marginBottom: 12 },
+  header: { backgroundColor: colors.navy, padding: 20, margin: 16, marginBottom: 0, borderRadius: 16 },
+  headerTop: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 },
+  code: { fontSize: 20, fontWeight: '800', color: '#fff', flexShrink: 1 },
+  badge: { paddingHorizontal: 10, paddingVertical: 4, borderRadius: 999, marginLeft: 8 },
+  badgeText: { fontSize: 11, fontWeight: '700' },
+  orderType: { fontSize: 12, color: colors.faint, marginBottom: 10 },
+  payLabel: { fontSize: 13, color: colors.faint },
+  pay: { fontSize: 30, fontWeight: '800', color: '#34d399' },
+  paySub: { fontSize: 12, color: colors.faint, marginTop: 2 },
+  steps: { flexDirection: 'row' },
+  stepItem: { flex: 1, flexDirection: 'row', alignItems: 'flex-start', marginRight: 8 },
+  stepDot: { width: 32, height: 32, borderRadius: 16, borderWidth: 2, alignItems: 'center', justifyContent: 'center', marginRight: 8 },
+  stepLabel: { fontSize: 13, fontWeight: '700', color: colors.text },
+  stepHint: { fontSize: 11, color: colors.muted, marginTop: 1 },
+  actions: { marginTop: 14 },
+  blue: { backgroundColor: colors.blue, borderColor: colors.blue },
+  trackRow: { flexDirection: 'row', alignItems: 'center' },
+  liveDot: { width: 10, height: 10, borderRadius: 5, marginRight: 10 },
+  trackText: { flex: 1, fontSize: 14, color: colors.text },
+  trackStats: { backgroundColor: colors.bg, borderRadius: 10, padding: 12, marginTop: 12 },
+  trackPhase: { fontSize: 13, fontWeight: '600', color: colors.violet, marginBottom: 6 },
+  trackStat: { marginRight: 28 },
+  trackValue: { fontSize: 20, fontWeight: '700', color: colors.text },
+  trackLabel: { fontSize: 12, color: colors.muted },
+  routeLine: { width: 2, height: 16, backgroundColor: colors.border, marginLeft: 5, marginVertical: 2 },
+  locRow: { flexDirection: 'row', alignItems: 'flex-start' },
+  locDot: { width: 12, height: 12, borderRadius: 6, marginTop: 4, marginRight: 12 },
+  locLabel: { fontSize: 11, color: colors.muted, fontWeight: '600' },
+  locAddress: { fontSize: 15, fontWeight: '500', color: colors.text, marginTop: 2 },
+  locCity: { fontSize: 13, color: colors.muted, marginTop: 1 },
+  itemRow: { flexDirection: 'row', justifyContent: 'space-between', paddingVertical: 8, borderBottomWidth: 1, borderBottomColor: colors.bg },
+  itemName: { flex: 1, fontSize: 15, color: colors.text },
+  itemThumb: { width: 44, height: 44, borderRadius: 6, marginRight: 10, backgroundColor: colors.bg },
+  itemQty: { fontSize: 15, color: colors.muted, fontWeight: '500', marginLeft: 8 },
+  notes: { fontSize: 15, color: '#475569', lineHeight: 22 },
+  ratingText: { marginLeft: 10, color: colors.muted, fontSize: 13 },
+  bottom: { height: 40 },
+  backdrop: { flex: 1, backgroundColor: 'rgba(15,23,42,0.5)', justifyContent: 'flex-end' },
+  sheet: { backgroundColor: '#fff', borderTopLeftRadius: 20, borderTopRightRadius: 20, padding: 20, paddingBottom: 32 },
+  sheetTitle: { fontSize: 18, fontWeight: '700', color: colors.text },
+  sheetSub: { fontSize: 14, color: colors.muted, marginTop: 6, marginBottom: 16, lineHeight: 20 },
   countInput: {
-    borderWidth: 1,
-    borderColor: '#cbd5e1',
-    borderRadius: 12,
-    paddingVertical: 14,
-    fontSize: 28,
-    fontWeight: '700',
-    textAlign: 'center',
-    color: '#0f172a',
-    marginBottom: 12,
+    borderWidth: 1, borderColor: colors.border, borderRadius: 12, paddingVertical: 14, fontSize: 28,
+    fontWeight: '700', textAlign: 'center', color: colors.text, marginBottom: 16,
   },
   codeInput: {
-    borderWidth: 1,
-    borderColor: '#cbd5e1',
-    borderRadius: 12,
-    paddingVertical: 14,
-    fontSize: 30,
-    fontWeight: '700',
-    letterSpacing: 12,
-    textAlign: 'center',
-    color: '#0f172a',
-    marginBottom: 8,
+    borderWidth: 1, borderColor: colors.border, borderRadius: 12, paddingVertical: 14, fontSize: 30,
+    fontWeight: '700', textAlign: 'center', letterSpacing: 10, color: colors.text, marginBottom: 16,
   },
-  waitingBox: {
-    backgroundColor: '#fffbeb',
-    borderColor: '#fde68a',
-    borderWidth: 1,
-    borderRadius: 12,
-    padding: 14,
-  },
-  waitingText: {
-    fontSize: 15,
-    fontWeight: '600',
-    color: '#92400e',
-  },
-  waitingSub: {
-    fontSize: 13,
-    color: '#b45309',
-    marginTop: 4,
-  },
-  inlineButtons: {
-    flexDirection: 'row',
-    gap: 8,
-    marginTop: 12,
-  },
-  smallButton: {
-    flex: 1,
-    borderWidth: 1,
-    borderColor: '#d97706',
-    borderRadius: 8,
-    paddingVertical: 10,
-    alignItems: 'center',
-  },
-  smallButtonText: {
-    color: '#b45309',
-    fontWeight: '600',
+  reasonInput: {
+    borderWidth: 1, borderColor: colors.border, borderRadius: 10, padding: 12, minHeight: 72,
+    fontSize: 15, color: colors.text, textAlignVertical: 'top', marginBottom: 16,
   },
 });

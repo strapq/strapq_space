@@ -7,12 +7,13 @@ from datetime import datetime, timezone
 from typing import Optional, List
 
 from fastapi import APIRouter, HTTPException, Depends, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import select, and_, func
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
 from models import Asset, User, DeliverySchedule, ScheduleBooking, Order
+from services import fms
 from services.v1.auth import require_scopes, V1AuthContext
 from services.v1.envelope import success, error, paginated_list
 
@@ -187,49 +188,108 @@ async def register_vehicle(
 async def list_drivers(
     auth: V1AuthContext = Depends(require_scopes("fleet:read")),
     db: AsyncSession = Depends(get_db),
+    status: Optional[str] = Query(None, description="online | busy | away | offline"),
     page: int = Query(1, ge=1),
     per_page: int = Query(20, ge=1, le=100),
 ):
     """
-    List drivers associated with your account.
-
-    Returns drivers who have been assigned to your orders.
+    List the drivers who work for your company — app drivers you invited and
+    drivers synced from your fleet system (with their `external_id`).
     """
-
-    # Get distinct driver IDs from this merchant's orders
-    driver_ids_query = (
-        select(Order.assigned_driver_id)
-        .where(and_(
-            Order.merchant_id == auth.user_id,
-            Order.assigned_driver_id.isnot(None),
-        ))
-        .distinct()
-    )
-
-    query = select(User).where(User.id.in_(driver_ids_query))
+    query = select(User).where(User.company_id == auth.user_id)
+    if status:
+        query = query.where(User.driver_status == status)
 
     count_query = select(func.count()).select_from(query.subquery())
     total = (await db.execute(count_query)).scalar() or 0
 
     result = await db.execute(
         query
+        .order_by(User.full_name.asc())
         .offset((page - 1) * per_page)
         .limit(per_page)
     )
     drivers = result.scalars().all()
+    return paginated_list([fms.driver_view(d) for d in drivers], total, page, per_page)
 
-    items = [{
-        "id": d.id,
-        "name": d.full_name,
-        "phone": d.phone,
-        "rating": d.rating,
-        "trust_tier": d.trust_tier,
-        "vehicle": " ".join(filter(None, [d.vehicle_make, d.vehicle_model_name])) or None,
-        "total_deliveries": d.total_deliveries,
-        "is_online": d.is_online,
-    } for d in drivers]
 
-    return paginated_list(items, total, page, per_page)
+class UpsertDriverRequest(BaseModel):
+    name: Optional[str] = None             # required when creating
+    phone: Optional[str] = None            # links an existing app driver with this number
+    vehicle_type: Optional[str] = None     # bike, tricycle, car, van, truck, ...
+    vehicle_plate: Optional[str] = None
+    vehicle_make: Optional[str] = None
+    vehicle_model: Optional[str] = None
+    max_active_orders: Optional[int] = Field(None, ge=1, le=5)
+    active: Optional[bool] = None          # false → marked offline
+
+
+@router.put("/fleet/drivers/{external_id}", summary="Create or update a driver from your fleet system")
+async def upsert_driver(
+    external_id: str,
+    data: UpsertDriverRequest,
+    auth: V1AuthContext = Depends(require_scopes("fleet:write")),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Sync a driver by **your** ID. New drivers don't need the strapQ app — you dispatch
+    them through `/v1/dispatch`. If one of your invited app drivers has the same phone
+    number, they are linked to this ID instead of being duplicated.
+    """
+    company = await db.get(User, auth.user_id)
+    if not company:
+        raise HTTPException(status_code=401, detail=error("INVALID_API_KEY", "Key owner not found"))
+    driver, action = await fms.upsert_external_driver(db, company, external_id, data.model_dump())
+    await db.commit()
+    await db.refresh(driver)
+    return success({**fms.driver_view(driver), "action": action})
+
+
+class DriverLocation(BaseModel):
+    external_id: str
+    lat: float = Field(..., ge=-90, le=90)
+    lng: float = Field(..., ge=-180, le=180)
+    status: Optional[str] = None           # online | busy | away | offline
+    at: Optional[datetime] = None          # when the fix was taken (default: now)
+
+
+class LocationsRequest(BaseModel):
+    locations: List[DriverLocation] = Field(..., max_length=500)
+
+
+@router.post("/fleet/drivers/locations", summary="Bulk GPS update for your drivers")
+async def update_driver_locations(
+    data: LocationsRequest,
+    auth: V1AuthContext = Depends(require_scopes("fleet:write")),
+    db: AsyncSession = Depends(get_db),
+):
+    """Up to 500 positions per call. Unknown IDs are reported back, not created."""
+    ids = list({loc.external_id for loc in data.locations})
+    rows = (await db.execute(
+        select(User).where(and_(User.company_id == auth.user_id, User.external_id.in_(ids)))
+    )).scalars().all()
+    by_ext = {u.external_id: u for u in rows}
+    now = datetime.now(timezone.utc)
+    updated, unknown = 0, []
+    for loc in data.locations:
+        d = by_ext.get(loc.external_id)
+        if not d:
+            unknown.append(loc.external_id)
+            continue
+        at = loc.at or now
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=timezone.utc)
+        prev = d.last_location_at
+        if prev is not None and prev.tzinfo is None:
+            prev = prev.replace(tzinfo=timezone.utc)
+        if prev and at < prev:
+            continue                       # older fix than what we have
+        d.current_lat, d.current_lng, d.last_location_at = loc.lat, loc.lng, min(at, now)
+        if loc.status in fms.DRIVER_STATUSES:
+            d.driver_status = loc.status
+        updated += 1
+    await db.commit()
+    return success({"updated": updated, "unknown": sorted(set(unknown))})
 
 
 # ── Schedule Endpoints ──

@@ -297,21 +297,32 @@ export default function APIKeysPage() {
                             </p>
                         </div>
                         <div className="space-y-2">
-                            <h4 className="font-medium">3. Send Orders</h4>
+                            <h4 className="font-medium">3. Create shipments</h4>
                             <p className="text-sm text-muted-foreground">
-                                POST to <code className="bg-muted px-1.5 py-0.5 rounded text-xs">/api/external/orders</code> with your API key in the <code className="bg-muted px-1.5 py-0.5 rounded text-xs">X-API-Key</code> header.
+                                POST to <code className="bg-muted px-1.5 py-0.5 rounded text-xs">/v1/shipments</code> with your key in the{' '}
+                                <code className="bg-muted px-1.5 py-0.5 rounded text-xs">X-API-Key</code> header. We geocode the addresses,
+                                price the delivery and start finding riders straight away (<code className="bg-muted px-1.5 py-0.5 rounded text-xs">dispatch: true</code>).
+                                Marketplaces: register each vendor once with{' '}
+                                <code className="bg-muted px-1.5 py-0.5 rounded text-xs">PUT /v1/stores/by-external/{'{vendor_id}'}</code>, then send{' '}
+                                <code className="bg-muted px-1.5 py-0.5 rounded text-xs">store_external_id</code> instead of a pickup address.
+                                Full reference on the <a href="/developers" className="text-primary underline">developer docs</a>.
                             </p>
                         </div>
                         <div className="mt-4 p-4 bg-muted rounded-sm">
                             <pre className="text-xs overflow-x-auto">
-{`curl -X POST ${process.env.REACT_APP_BACKEND_URL}/api/external/orders \\
+{`curl -X POST ${process.env.REACT_APP_BACKEND_URL}/v1/shipments \\
   -H "Content-Type: application/json" \\
-  -H "X-API-Key: your_api_key_here" \\
+  -H "X-API-Key: stpq_your_key_here" \\
+  -H "X-Idempotency-Key: ORD-1001" \\
   -d '{
-    "order_type": "delivery",
-    "items": [{"name": "Product", "quantity": 1, "unit": "kg"}],
-    "pickup_location": {"city": "Lagos", "state": "Lagos", "lat": 6.5, "lng": 3.3, "address": "..."},
-    "delivery_location": {"city": "Abuja", "state": "FCT", "lat": 9.0, "lng": 7.4, "address": "..."}
+    "external_order_id": "ORD-1001",
+    "pickup":   {"address": "12 Marina", "city": "Lagos", "state": "Lagos"},
+    "delivery": {"address": "15 Allen Avenue", "city": "Ikeja", "state": "Lagos"},
+    "recipient": {"name": "Ada Obi", "phone": "08031234567"},
+    "items": [{"name": "Shoes", "quantity": 2}],
+    "vehicle_type": "motorcycle",
+    "offered_price": 2500,
+    "dispatch": true
   }'`}
                             </pre>
                         </div>

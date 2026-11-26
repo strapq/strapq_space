@@ -97,7 +97,9 @@ async def send_email(
     headers = {
         "Accept": "application/json",
         "Content-Type": "application/json",
-        "Authorization": ZEPTOMAIL_TOKEN
+        # ZeptoMail expects "Zoho-enczapikey <token>"; accept the env var with or without the prefix
+        "Authorization": ZEPTOMAIL_TOKEN if ZEPTOMAIL_TOKEN.lower().startswith("zoho-enczapikey")
+                         else f"Zoho-enczapikey {ZEPTOMAIL_TOKEN}"
     }
     
     try:
@@ -308,14 +310,16 @@ async def notify_user(
         results["email"] = email_sent
     
     # ── Channel 3: WhatsApp deep-link (non-registered-provider users) ──
-    if not is_registered_provider and ("whatsapp" in preference):
+    # #toggle: skipped until WhatsApp notifications work (config.WHATSAPP_ENABLED)
+    from config import WHATSAPP_ENABLED
+    if WHATSAPP_ENABLED and not is_registered_provider and ("whatsapp" in preference):
         wa_number = getattr(user, "whatsapp_number", None) or user.phone
         if wa_number:
             wa_message = f"🔔 *{title}*\n\n{body}\n\n— strapQ Logistics"
             results["whatsapp_link"] = generate_whatsapp_link(wa_number, wa_message)
     
     # For registered providers who also want WhatsApp
-    if is_registered_provider and preference == "push_and_whatsapp":
+    if WHATSAPP_ENABLED and is_registered_provider and preference == "push_and_whatsapp":
         wa_number = getattr(user, "whatsapp_number", None) or user.phone
         if wa_number:
             wa_message = f"🔔 *{title}*\n\n{body}\n\n— strapQ Logistics"

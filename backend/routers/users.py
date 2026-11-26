@@ -159,6 +159,14 @@ async def change_password(
     
     if len(body.new_password) < 6:
         raise HTTPException(status_code=400, detail="New password must be at least 6 characters")
+    if "admin" in (user.roles or []):
+        import re as _re
+        if len(body.new_password) < 10 or not _re.search(r"[A-Za-z]", body.new_password) \
+                or not _re.search(r"\d", body.new_password):
+            raise HTTPException(status_code=400, detail="Admin passwords need at least 10 characters, mixing letters and numbers")
+        from services.audit import record
+        record(db, user, "admin.change_password", target_type="user", target_id=user.id,
+               summary=f"{user.email} changed their password")
     
     new_hash = hash_password(body.new_password)
     await db.execute(
@@ -190,14 +198,23 @@ async def get_notification_channel(
         )
         is_registered_provider = result.scalar_one_or_none() is not None
     
+    # #toggle: WhatsApp is only offered once WhatsApp notifications work (config.WHATSAPP_ENABLED)
+    from config import WHATSAPP_ENABLED
+    if is_registered_provider:
+        primary, channels = "email", ["push", "email"]
+    elif WHATSAPP_ENABLED:
+        primary, channels = "whatsapp", ["push", "whatsapp"]
+    else:
+        primary, channels = "push", ["push"]
     return {
         "is_registered_provider": is_registered_provider,
+        "whatsapp_enabled": WHATSAPP_ENABLED,
         "notification_preference": user.notification_preference or "push_and_whatsapp",
         "email": user.email,
         "phone": user.phone,
         "whatsapp_number": user.whatsapp_number,
-        "primary_channel": "email" if is_registered_provider else "whatsapp",
-        "available_channels": ["push", "email"] if is_registered_provider else ["push", "whatsapp"]
+        "primary_channel": primary,
+        "available_channels": channels,
     }
 
 

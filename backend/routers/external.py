@@ -42,13 +42,14 @@ from services.trust_tier import (
 from services.commission import (
     create_dva_for_user, check_wallet_for_job, deduct_commission
 )
+from services.coverage import coverage_check, static_price
 
 
 router = APIRouter(tags=['External API'])
 
 # ==================== E-COMMERCE ROUTING API ====================
 
-@router.post("/api/external/quote")
+@router.post("/api/external/quote", deprecated=True)
 async def get_delivery_quote(
     order_data: ExternalOrderRequest,
     api_key: APIKey = Depends(verify_api_key),
@@ -76,15 +77,15 @@ async def get_delivery_quote(
     if not connections:
         raise HTTPException(status_code=400, detail="No logistics partners connected")
     
-    # Filter partners by coverage
-    qualified_partners = []
-    for conn, partner in connections:
-        for zone in (partner.coverage_zones or []):
-            origin_match = order_data.origin_city in zone.get("origin_cities", [])
-            dest_match = order_data.destination_city in zone.get("destination_cities", [])
-            if origin_match and dest_match:
-                qualified_partners.append((conn, partner))
-                break
+    # Filter partners by coverage (states served, or a specific city route)
+    route = dict(
+        pickup_city=order_data.pickup_city, pickup_state=order_data.pickup_state,
+        delivery_city=order_data.delivery_city, delivery_state=order_data.delivery_state,
+    )
+    qualified_partners = [
+        (conn, partner) for conn, partner in connections
+        if coverage_check(partner, strict=True, **route)[0]
+    ]
     
     if not qualified_partners:
         raise HTTPException(status_code=400, detail="No partners cover this route")
@@ -93,11 +94,10 @@ async def get_delivery_quote(
     quotes = []
     for conn, partner in qualified_partners:
         price = 0
-        route_key = f"{order_data.origin_city}->{order_data.destination_city}"
         
         if partner.pricing_model == "static":
-            # Static zonal flat rate
-            price = partner.static_rates.get(route_key, 2000)  # Default 2000
+            # Static rate card: city route → state pair → intra/interstate → 2000
+            price = static_price(partner, **route)
         else:
             # Dynamic pricing
             price = partner.base_drop_fee or 1000
@@ -136,13 +136,14 @@ async def get_delivery_quote(
     
     return {
         "delivery_fee": delivery_fee,
+        "carrier_price": best_quote["price"],
         "selected_partner": best_quote["partner_name"],
         "partner_id": best_quote["partner_id"],
         "all_quotes": quotes if len(quotes) > 1 else None,
         "cost_bearer": api_key.delivery_cost_bearer
     }
 
-@router.post("/api/external/order")
+@router.post("/api/external/order", deprecated=True)
 async def create_external_order(
     order_data: ExternalOrderRequest,
     partner_id: str = Query(...),
@@ -153,7 +154,18 @@ async def create_external_order(
     
     # Get quote first
     quote_response = await get_delivery_quote(order_data, api_key, db)
-    delivery_fee = quote_response["delivery_fee"]
+    if quote_response.get("error"):
+        raise HTTPException(status_code=402, detail=quote_response["error"])
+    quotes = quote_response.get("all_quotes") or [{
+        "partner_id": quote_response["partner_id"],
+        "price": quote_response["carrier_price"],
+    }]
+    chosen = next((q for q in quotes if q["partner_id"] == partner_id), None)
+    if not chosen:
+        raise HTTPException(status_code=400, detail="That partner doesn't cover this route")
+    carrier_price = chosen["price"]
+    # Customer-facing fee is 0 when the business bears delivery cost
+    delivery_fee = 0 if api_key.delivery_cost_bearer == "business" else carrier_price
     
     # Create order
     tracking_code = generate_tracking_code()
@@ -161,15 +173,16 @@ async def create_external_order(
         merchant_id=api_key.user_id,
         order_type="delivery",
         tracking_code=tracking_code,
-        items=[item.dict() for item in order_data.items],
-        pickup_address=order_data.origin_address,
-        pickup_city=order_data.origin_city,
-        pickup_state=order_data.origin_state,
-        delivery_address=order_data.destination_address,
-        delivery_city=order_data.destination_city,
-        delivery_state=order_data.destination_state,
-        delivery_fee=delivery_fee,
-        total_price=delivery_fee,
+        items=list(order_data.items or []),
+        pickup_address=order_data.pickup_address,
+        pickup_city=order_data.pickup_city,
+        pickup_state=order_data.pickup_state,
+        delivery_address=order_data.delivery_address,
+        delivery_city=order_data.delivery_city,
+        delivery_state=order_data.delivery_state,
+        notes=order_data.notes,
+        delivery_fee=carrier_price,
+        total_price=carrier_price,
         assigned_partner_id=partner_id,
         status="matched"
     )
@@ -177,11 +190,11 @@ async def create_external_order(
     db.add(order)
     
     # Deduct from wallet if business bears cost
-    if api_key.delivery_cost_bearer == "business" and delivery_fee > 0:
+    if api_key.delivery_cost_bearer == "business" and carrier_price > 0:
         user_result = await db.execute(select(User).where(User.id == api_key.user_id))
         business = user_result.scalar_one_or_none()
         
-        new_balance = sub(business.wallet_balance, quote_response.get("delivery_fee", 0))
+        new_balance = sub(business.wallet_balance, carrier_price)
         await db.execute(
             update(User).where(User.id == api_key.user_id).values(wallet_balance=new_balance)
         )
@@ -190,7 +203,7 @@ async def create_external_order(
         transaction = WalletTransaction(
             user_id=api_key.user_id,
             transaction_type="debit",
-            amount=quote_response.get("delivery_fee", 0),
+            amount=carrier_price,
             balance_after=new_balance,
             description=f"Delivery fee for order {tracking_code}",
             order_id=order.id
@@ -207,7 +220,7 @@ async def create_external_order(
     partner = partner_result.scalar_one_or_none()
     if partner:
         await notify_user(partner.user_id, "New Order Received!",
-            f"New delivery job from {order_data.origin_city} to {order_data.destination_city}",
+            f"New delivery job from {order_data.pickup_city} to {order_data.delivery_city}",
             "/driver", db)
     
     return {

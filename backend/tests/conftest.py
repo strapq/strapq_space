@@ -42,3 +42,18 @@ def auth_headers(registered_user):
 def authenticated_client(api_client, auth_headers):
     api_client.headers.update(auth_headers)
     return api_client
+
+# ── Business-KYC gate ────────────────────────────────────────────────────────
+# Most unit tests create merchants directly in the DB without going through KYC.
+# The gate itself is covered in tests/test_mvp_launch_rules.py, which turns it back on.
+@pytest.fixture(autouse=True)
+def _business_verification_off_by_default(monkeypatch):
+    try:
+        import sys, pathlib
+        root = str(pathlib.Path(__file__).resolve().parent.parent)
+        if root not in sys.path:
+            sys.path.insert(0, root)
+        import config
+    except Exception:  # live-HTTP tests may run without the backend importable
+        return
+    monkeypatch.setattr(config, "REQUIRE_BUSINESS_VERIFICATION", False, raising=False)

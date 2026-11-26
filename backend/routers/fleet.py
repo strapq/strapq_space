@@ -87,7 +87,7 @@ async def invite_managed_driver(
         email=body.email,
         password_hash=hash_password(secrets.token_urlsafe(16)),  # Temporary password
         full_name=body.full_name,
-        phone="",  # Will be set when driver completes registration
+        phone=body.phone or "",  # Driver can update it when accepting the invite
         roles=["driver"],
         active_role="driver",
         intended_role="driver",
@@ -131,13 +131,15 @@ async def accept_fleet_invitation(
     
     if not driver:
         raise HTTPException(status_code=404, detail="Invalid invitation token")
+    if (body.email or "").strip().lower() != (driver.email or "").lower():
+        raise HTTPException(status_code=400, detail="Use the email address this invite was sent to")
     
     if driver.invitation_accepted:
         raise HTTPException(status_code=400, detail="Invitation already accepted")
     
     # Complete registration
     driver.password_hash = hash_password(body.password)
-    driver.phone = body.phone
+    driver.phone = body.phone or driver.phone or ""
     driver.invitation_accepted = True
     driver.invitation_token = None  # Consume token
     
@@ -165,10 +167,27 @@ async def get_fleet_drivers(
         raise HTTPException(status_code=403, detail="Only logistics providers can view fleet")
     
     result = await db.execute(
-        select(User).where(User.invited_by_provider_id == user.id)
+        select(User).where(or_(
+            User.invited_by_provider_id == user.id,
+            User.company_id == user.id,
+        ))
     )
     drivers = result.scalars().all()
-    
+
+    # Accepted, unfinished orders per driver (multi-order view)
+    active = {}
+    if drivers:
+        rows = await db.execute(
+            select(Order.assigned_driver_id, func.count())
+            .where(and_(
+                Order.assigned_driver_id.in_([d.id for d in drivers]),
+                Order.job_accepted_at.isnot(None),
+                Order.status.notin_(("delivered", "cancelled", "completed")),
+            ))
+            .group_by(Order.assigned_driver_id)
+        )
+        active = dict(rows.all())
+
     return {"drivers": [{
         "id": d.id,
         "fleet_id": d.fleet_id,
@@ -178,6 +197,11 @@ async def get_fleet_drivers(
         "invitation_accepted": d.invitation_accepted,
         "verification_status": d.verification_status,
         "rating": d.rating,
+        "driver_status": d.driver_status or "offline",
+        "current_city": d.current_city,
+        "total_trips": d.total_trips or 0,
+        "active_orders": active.get(d.id, 0),
+        "max_active_orders": int(d.max_active_orders or 1),
         "created_at": d.created_at.isoformat() if d.created_at else None,
     } for d in drivers]}
 

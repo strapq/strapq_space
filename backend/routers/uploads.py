@@ -71,17 +71,27 @@ def _response(result: dict) -> dict:
     }
 
 
-async def _handle_upload(kind: str, file: UploadFile, category: str, user: User) -> dict:
+def _capture(value: Optional[str]) -> str:
+    value = (value or "upload").strip().lower()
+    if value not in storage.CAPTURE_SOURCES:
+        raise HTTPException(400, "capture must be 'camera' (in-app live camera) or 'upload'")
+    return value
+
+
+async def _handle_upload(kind: str, file: UploadFile, category: str, user: User, capture: str = "upload") -> dict:
     content_type = file.content_type or "application/octet-stream"
+    capture = _capture(capture)
+    if capture == "camera" and content_type not in ALLOWED_IMAGE_TYPES:
+        raise HTTPException(400, "Camera captures must be images")
     _validate(kind, content_type, category)
     contents = await file.read()
     _validate(kind, content_type, category, len(contents))
     try:
         result = await storage.upload_bytes(
             contents, user_id=user.id, category=category,
-            filename=file.filename or kind, content_type=content_type,
+            filename=file.filename or kind, content_type=content_type, capture=capture,
         )
-        return _response(result)
+        return {**_response(result), "capture": result.get("capture")}
     except Exception as e:
         logger.error("%s upload failed for user %s: %s", kind, user.id, e)
         raise HTTPException(status_code=500, detail="Upload failed. Please try again.")
@@ -91,20 +101,24 @@ async def _handle_upload(kind: str, file: UploadFile, category: str, user: User)
 async def upload_image_endpoint(
     file: UploadFile = File(...),
     category: str = Form(default="photos"),
+    capture: str = Form(default="upload"),
     user: User = Depends(get_current_user),
 ):
-    """Upload an image (JPEG, PNG, WebP, GIF). Max 5 MB."""
-    return await _handle_upload("image", file, category, user)
+    """Upload an image (JPEG, PNG, WebP, GIF). Max 5 MB.
+    `capture=camera` marks a photo taken with the in-app live camera (required for camera-only
+    KYC documents, selfies and storage photos)."""
+    return await _handle_upload("image", file, category, user, capture)
 
 
 @router.post("/api/uploads/document")
 async def upload_document_endpoint(
     file: UploadFile = File(...),
     category: str = Form(default="documents"),
+    capture: str = Form(default="upload"),
     user: User = Depends(get_current_user),
 ):
     """Upload a document (PDF, JPEG, PNG, WebP). Max 10 MB. NIN, licences, CAC, vehicle papers, etc."""
-    return await _handle_upload("document", file, category, user)
+    return await _handle_upload("document", file, category, user, capture)
 
 
 @router.post("/api/uploads/video")
@@ -122,6 +136,7 @@ class PresignRequest(BaseModel):
     filename: str = "file"
     content_type: str
     size: Optional[int] = None
+    capture: Optional[str] = "upload"
 
 
 @router.post("/api/uploads/presigned")
@@ -137,7 +152,10 @@ async def get_presigned_upload(body: PresignRequest, user: User = Depends(get_cu
             else "image" if body.category in VALID_IMAGE_CATEGORIES and body.content_type in ALLOWED_IMAGE_TYPES
             else "document")
     _validate(kind, body.content_type, body.category, body.size)
-    params = storage.presign_upload(user.id, body.category, body.filename, body.content_type)
+    capture = _capture(body.capture)
+    if capture == "camera" and body.content_type not in ALLOWED_IMAGE_TYPES:
+        raise HTTPException(400, "Camera captures must be images")
+    params = storage.presign_upload(user.id, body.category, body.filename, body.content_type, capture=capture)
     return {"status": "success", **params, "url": params["ref"], "public_id": params["ref"]}
 
 

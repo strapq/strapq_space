@@ -7,7 +7,9 @@ import { Badge } from '@/components/ui/badge';
 import { KeyRound, Eye, EyeOff, RotateCcw, Loader2, PackageCheck, ShieldCheck, Lock, Clock, Truck, Copy } from 'lucide-react';
 import { toast } from 'sonner';
 import { HandoverSteps } from '@/components/handover/HandoverSteps';
+import { WhatsAppShareButton } from '@/components/orders/WhatsAppShareButton';
 import { apiError } from '@/lib/apiError';
+import { useFeatures } from '@/hooks/usePublicConfig';
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 const POLL_MS = 20000;
@@ -21,6 +23,7 @@ const POLL_MS = 20000;
  */
 export function HandoverPanel({ orderId, onChanged }) {
     const [state, setState] = useState(null);
+    const { whatsapp: whatsappEnabled } = useFeatures();   // #toggle (backend WHATSAPP_ENABLED)
     const [codeInfo, setCodeInfo] = useState(null);
     const [showCode, setShowCode] = useState(false);
     const [count, setCount] = useState('');
@@ -92,6 +95,24 @@ export function HandoverPanel({ orderId, onChanged }) {
             </div>
 
             <HandoverSteps status={state.status} handover={state} className="mb-4" />
+
+            {/* #toggle: WhatsApp share row shows only when features.whatsapp (backend WHATSAPP_ENABLED) */}
+            {whatsappEnabled && ['merchant', 'admin'].includes(state.viewer_role) && !closed && state.tracking_code && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-sm border bg-card p-3 mb-3 text-sm" data-testid="whatsapp-share-row">
+                    <span className="text-muted-foreground">
+                        {state.recipient_phone
+                            ? <>Send {state.recipient_name || 'the recipient'} the tracking link{state.can_view_code && state.require_code ? ' and delivery code' : ''}.</>
+                            : 'Share the tracking link with the recipient.'}
+                    </span>
+                    <WhatsAppShareButton
+                        trackingCode={state.tracking_code}
+                        recipientPhone={state.recipient_phone}
+                        recipientName={state.recipient_name}
+                        deliveryCode={codeInfo?.status === 'active' ? codeInfo.code : undefined}
+                        orderId={state.can_view_code && state.require_code ? orderId : undefined}
+                    />
+                </div>
+            )}
 
             {state.viewer_role === 'driver' && !closed && (
                 <div className="flex items-center justify-between gap-3 rounded-sm border bg-card p-3 text-sm">

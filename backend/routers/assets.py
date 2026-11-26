@@ -44,8 +44,18 @@ from services.commission import (
 
 
 from services.vehicle_class import VEHICLE_TYPES as FLEET_VEHICLE_TYPES, normalize_vehicle_spec, size_label
+from dependencies import ensure_feature
 
 router = APIRouter(tags=['Assets'])
+
+
+def _fuel_or_400(asset_type, fuel_type):
+    """Optional for fleet assets (bicycles are 'none'); validated when given."""
+    from services.vehicle_class import normalize_fuel_type
+    try:
+        return normalize_fuel_type(asset_type, fuel_type, required=False)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 def _vehicle_spec_or_400(asset_type: str, size_class, wheels, seats) -> dict:
@@ -57,6 +67,9 @@ def _vehicle_spec_or_400(asset_type: str, size_class, wheels, seats) -> dict:
 # ==================== ASSET ENDPOINTS ====================
 
 
+STORAGE_ASSET_TYPES = ["warehouse", "dark_store", "cold_storage", "fulfillment_centre", "mini_storage"]
+
+
 @router.get("/api/assets")
 async def get_assets(
     asset_type: Optional[str] = None,
@@ -64,9 +77,16 @@ async def get_assets(
     city: Optional[str] = None,
     storage_category: Optional[str] = None,
     perishable_type: Optional[str] = None,
+    user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    query = select(Asset)
+    """Your own assets, plus bookable storage listings once storage is live.
+    Drivers' personal vehicles and other owners' fleets are never listed."""
+    from config import STORAGE_ENABLED
+    visible = Asset.owner_id == user.id
+    if STORAGE_ENABLED:
+        visible = or_(visible, Asset.asset_type.in_(STORAGE_ASSET_TYPES))
+    query = select(Asset).where(visible)
     
     if asset_type:
         query = query.where(Asset.asset_type == asset_type)
@@ -84,7 +104,8 @@ async def get_assets(
     
     return [{
         "id": a.id,
-        "owner_id": a.owner_id,
+        "owner_id": a.owner_id if a.owner_id == user.id else None,
+        "is_mine": a.owner_id == user.id,
         "name": a.name,
         "asset_type": a.asset_type,
         "status": a.status,
@@ -98,7 +119,7 @@ async def get_assets(
         } if a.city else None,
         "floor_area_sqm": a.floor_area_sqm or 0,
         "volume_cbm": a.volume_cbm,
-        "total_weight_kg": getattr(a, 'total_weight_kg', None) or a.total_weight or 0,
+        "total_weight_kg": getattr(a, 'total_weight_kg', None) or 0,
         "capacity_mt": a.capacity_mt,
         "total_slots": a.total_slots,
         "available_slots": a.available_slots,
@@ -115,12 +136,14 @@ async def get_assets(
         "size_class": a.size_class,
         "size_label": size_label(a.size_class),
         "seat_count": a.seat_count,
+        "fuel_type": a.fuel_type,
         "registration_number": getattr(a, 'registration_number', None),
         "vehicle_make": getattr(a, 'vehicle_make', None),
         "vehicle_model": getattr(a, 'vehicle_model', None),
         "vehicle_year": getattr(a, 'vehicle_year', None),
         "last_service_date": str(getattr(a, 'last_service_date', None)) if getattr(a, 'last_service_date', None) else None,
         "next_service_due": str(getattr(a, 'next_service_due', None)) if getattr(a, 'next_service_due', None) else None,
+        "photos": a.photos or [],
         "created_at": a.created_at.isoformat() if a.created_at else None
     } for a in assets]
 
@@ -130,6 +153,9 @@ async def create_asset(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
+    # Fleet vehicles and storage listings belong to Phase 2 (launch flags)
+    ensure_feature("storage" if asset_data.asset_type in STORAGE_ASSET_TYPES else "fleet")
+
     # Ensure user has provider role
     if "provider" not in user.roles:
         new_roles = user.roles + ["provider"]
@@ -170,10 +196,12 @@ async def create_asset(
 
     # Vehicles: size class ↔ wheels must agree; buses must declare seats
     spec = {"size_class": None, "wheels": asset_data.wheeler_type, "seats": asset_data.seat_count}
+    fuel_type = None
     if asset_data.asset_type in FLEET_VEHICLE_TYPES:
         spec = _vehicle_spec_or_400(
             asset_data.asset_type, asset_data.size_class, asset_data.wheeler_type, asset_data.seat_count
         )
+        fuel_type = _fuel_or_400(asset_data.asset_type, asset_data.fuel_type)
 
     asset = Asset(
         owner_id=user.id,
@@ -204,6 +232,7 @@ async def create_asset(
         wheeler_type=spec["wheels"],
         size_class=spec["size_class"],
         seat_count=spec["seats"],
+        fuel_type=fuel_type,
         temperature=asset_data.temperature,
         registration_number=asset_data.registration_number,
         vehicle_make=asset_data.vehicle_make,
@@ -211,6 +240,8 @@ async def create_asset(
         vehicle_year=asset_data.vehicle_year,
         last_service_date=parse_date(asset_data.last_service_date),
         next_service_due=parse_date(asset_data.next_service_due),
+        photos=[u for u in (asset_data.photos or []) if u][:6],
+        video_url=asset_data.video_url,
     )
     
     db.add(asset)
@@ -231,6 +262,7 @@ async def create_asset(
         "size_class": asset.size_class,
         "size_label": size_label(asset.size_class),
         "seat_count": asset.seat_count,
+        "fuel_type": asset.fuel_type,
         "message": "Asset created successfully"
     }
 
@@ -249,7 +281,8 @@ async def get_my_assets(
     assets = result.scalars().all()
     return [{
         "id": a.id,
-        "owner_id": a.owner_id,
+        "owner_id": a.owner_id if a.owner_id == user.id else None,
+        "is_mine": a.owner_id == user.id,
         "name": a.name,
         "asset_type": a.asset_type,
         "status": a.status,
@@ -280,12 +313,14 @@ async def get_my_assets(
         "size_class": a.size_class,
         "size_label": size_label(a.size_class),
         "seat_count": a.seat_count,
+        "fuel_type": a.fuel_type,
         "registration_number": getattr(a, 'registration_number', None),
         "vehicle_make": getattr(a, 'vehicle_make', None),
         "vehicle_model": getattr(a, 'vehicle_model', None),
         "vehicle_year": getattr(a, 'vehicle_year', None),
         "last_service_date": str(getattr(a, 'last_service_date', None)) if getattr(a, 'last_service_date', None) else None,
         "next_service_due": str(getattr(a, 'next_service_due', None)) if getattr(a, 'next_service_due', None) else None,
+        "photos": a.photos or [],
         "created_at": a.created_at.isoformat() if a.created_at else None
     } for a in assets]
 
@@ -322,6 +357,7 @@ async def get_fleet(
             "size_class": v.size_class,
             "size_label": size_label(v.size_class),
             "seat_count": v.seat_count,
+            "fuel_type": v.fuel_type,
             "registration_number": getattr(v, 'registration_number', None),
             "vehicle_make": getattr(v, 'vehicle_make', None),
             "vehicle_model": getattr(v, 'vehicle_model', None),
@@ -394,6 +430,7 @@ async def get_asset(asset_id: str, db: AsyncSession = Depends(get_db)):
         "size_class": asset.size_class,
         "size_label": size_label(asset.size_class),
         "seat_count": asset.seat_count,
+        "fuel_type": asset.fuel_type,
         "registration_number": getattr(asset, 'registration_number', None),
         "vehicle_make": getattr(asset, 'vehicle_make', None),
         "vehicle_model": getattr(asset, 'vehicle_model', None),
@@ -457,6 +494,9 @@ async def update_asset(
             "seat_count": spec["seats"],
         })
     
+    if asset.asset_type in FLEET_VEHICLE_TYPES and asset_data.fuel_type:
+        update_data["fuel_type"] = _fuel_or_400(asset.asset_type, asset_data.fuel_type)
+
     await db.execute(update(Asset).where(Asset.id == asset_id).values(**update_data))
     await db.commit()
     
@@ -483,10 +523,16 @@ async def delete_asset(
 @router.put("/api/assets/{asset_id}/status")
 async def update_asset_status(
     asset_id: str,
-    new_status: str,
+    new_status: Optional[str] = None,
+    status: Optional[str] = None,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
+    """Set an asset's status (?status= or legacy ?new_status=)."""
+    new_status = (new_status or status or "").strip().lower()
+    allowed = {s.value for s in AssetStatus}
+    if new_status not in allowed:
+        raise HTTPException(status_code=422, detail=f"status must be one of: {', '.join(sorted(allowed))}")
     result = await db.execute(
         select(Asset).where(and_(Asset.id == asset_id, Asset.owner_id == user.id))
     )

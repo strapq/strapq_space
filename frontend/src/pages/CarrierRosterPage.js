@@ -11,6 +11,7 @@ import { Switch } from '@/components/ui/switch';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from '@/components/ui/dialog';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
+import { PartnerAdvisor } from '@/components/PartnerAdvisor';
 import { 
     Truck, 
     Building2,
@@ -31,7 +32,8 @@ import {
     Settings,
     AlertCircle,
     Link2,
-    Unlink
+    Unlink,
+    Sparkles
 } from 'lucide-react';
 import { toast } from 'sonner';
 
@@ -59,6 +61,7 @@ export default function CarrierRosterPage() {
     const [settingsDialogOpen, setSettingsDialogOpen] = useState(false);
     const [selectedApiKey, setSelectedApiKey] = useState(null);
     const [submitting, setSubmitting] = useState(false);
+    const [advisorOpen, setAdvisorOpen] = useState(false);
 
     useEffect(() => {
         fetchData();
@@ -185,12 +188,17 @@ export default function CarrierRosterPage() {
                         </p>
                     </div>
                     <div className="flex items-center gap-2">
+                        <Button onClick={() => setAdvisorOpen(true)} data-testid="open-partner-advisor"
+                            className="bg-gradient-to-r from-violet-600 to-[#0952b5] hover:opacity-95">
+                            <Sparkles className="w-4 h-4 mr-2" /> Partner Advisor
+                        </Button>
                         <Badge variant="outline" className="px-3 py-1">
                             <Users className="w-3 h-3 mr-1" />
                             {connections.filter(c => c.status === 'approved').length} Active Partners
                         </Badge>
                     </div>
                 </div>
+                <PartnerAdvisor open={advisorOpen} onOpenChange={setAdvisorOpen} onConnected={fetchData} />
 
                 {/* Wallet Balance Card */}
                 <Card className="rounded-sm bg-gradient-to-r from-[#0952b5] to-blue-700 text-white">

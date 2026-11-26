@@ -1,0 +1,37 @@
+# Keep the image small and free of secrets / local data.
+venv/
+.venv/
+env/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Secrets — configure env vars on the platform instead
+.env
+.env.*
+*.env
+!.env.example
+
+# Local databases and uploads
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+local_uploads/
+uploads/
+
+# Tests and legacy code (alembic/ is KEPT — migrations run from the image)
+tests/
+server_original.py
+
+# Tooling / VCS
+.git/
+.gitignore
+.vscode/
+.idea/
+*.log
+Dockerfile
+.dockerignore

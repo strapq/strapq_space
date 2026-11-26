@@ -52,8 +52,8 @@ async def get_dashboard_stats(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    if user.active_role == "merchant":
-        # Merchant stats
+    if user.active_role in ("merchant", "basic"):
+        # Sender stats (businesses and individuals)
         orders_result = await db.execute(
             select(func.count()).select_from(Order).where(Order.merchant_id == user.id)
         )
@@ -62,7 +62,7 @@ async def get_dashboard_stats(
         active_result = await db.execute(
             select(func.count()).select_from(Order).where(and_(
                 Order.merchant_id == user.id,
-                Order.status.in_(["pending", "matched", "in_transit"])
+                Order.status.in_(["pending", "dispatched", "matched", "in_transit"])
             ))
         )
         active_orders = active_result.scalar()
@@ -93,6 +93,7 @@ async def get_dashboard_stats(
             "active_assets": active_assets,
             "completed_jobs": 0,
             "total_earnings": 0,
+            "wallet_balance": user.wallet_balance,
             "rating": user.rating,
             "trust_tier": user.trust_tier
         }

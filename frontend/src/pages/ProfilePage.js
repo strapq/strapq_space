@@ -12,11 +12,14 @@ import {
     User, Mail, Phone, Building2, Shield, Wallet,
     Bell, MessageCircle, Save, Lock, Eye, EyeOff,
     CheckCircle2, AlertCircle, Loader2, Edit3,
-    Smartphone, Star, TrendingUp, Share2, Globe, Copy, MapPin
+    Smartphone, Star, TrendingUp, Share2, Globe, Copy, MapPin, Truck, Warehouse
 } from 'lucide-react';
+import { businessTypeGroups, businessTypeLabel } from '@/lib/businessTypes';
+import { useFeatures } from '@/hooks/usePublicConfig';
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 
+// #toggle: WhatsApp options are hidden while features.whatsapp is off (backend WHATSAPP_ENABLED)
 const NOTIFICATION_OPTIONS = [
     { id: 'push', label: 'Push Only', icon: Bell, description: 'Browser push notifications' },
     { id: 'push_and_whatsapp', label: 'Push + WhatsApp', icon: MessageCircle, description: 'Push notifications + WhatsApp messages' },
@@ -31,7 +34,7 @@ const TIER_COLOURS = {
 };
 
 export default function ProfilePage() {
-    const { user } = useAuth();
+    const { user, refreshUser } = useAuth();
     const [loading, setLoading] = useState(false);
     const [saving, setSaving] = useState(false);
     const [changingPassword, setChangingPassword] = useState(false);
@@ -52,6 +55,8 @@ export default function ProfilePage() {
         business_type: '',
         business_description: '',
         business_website: '',
+        offers_transportation: false,
+        offers_warehousing: false,
         notification_preference: 'push_and_whatsapp',
     });
 
@@ -64,6 +69,14 @@ export default function ProfilePage() {
 
     // Channel info
     const [channelInfo, setChannelInfo] = useState(null);
+    const { whatsapp: whatsappEnabled } = useFeatures();   // #toggle
+    const notificationOptions = NOTIFICATION_OPTIONS.filter(o => whatsappEnabled || !o.id.includes('whatsapp'));
+
+    // Same role/service-aware options as registration
+    const profileTypeGroups = businessTypeGroups(user?.active_role, {
+        transport: form.offers_transportation,
+        storage: form.offers_warehousing,
+    });
 
     const loadProfile = useCallback(() => {
         if (user) {
@@ -78,6 +91,8 @@ export default function ProfilePage() {
                 business_type: user.business_type || '',
                 business_description: user.business_description || '',
                 business_website: user.business_website || '',
+                offers_transportation: !!user.offers_transportation,
+                offers_warehousing: !!user.offers_warehousing,
                 notification_preference: user.notification_preference || 'push_and_whatsapp',
             });
         }
@@ -98,10 +113,16 @@ export default function ProfilePage() {
     }, [loadProfile, fetchChannelInfo]);
 
     const handleSave = async () => {
+        if (user?.active_role === 'provider' && !form.offers_transportation && !form.offers_warehousing) {
+            toast.error('Tick what you offer — Transportation, Storage or both');
+            return;
+        }
         setSaving(true);
         try {
             const res = await axios.put(`${API}/user/profile`, form);
             toast.success('Profile updated successfully');
+            // Services drive the sidebar (e.g. Carrier Listing) — refresh the session user
+            refreshUser?.().catch(() => {});
             // Update form with server response
             setForm(f => ({
                 ...f,
@@ -269,6 +290,8 @@ export default function ProfilePage() {
                                     placeholder="+234..."
                                 />
                             </div>
+                            {/* #toggle: WhatsApp number only matters once WhatsApp notifications work */}
+                            {whatsappEnabled && (
                             <div className="space-y-2">
                                 <Label htmlFor="whatsapp" className="flex items-center gap-1">
                                     <MessageCircle className="w-3.5 h-3.5 text-emerald-600" />
@@ -285,6 +308,7 @@ export default function ProfilePage() {
                                     Leave blank to use your phone number for WhatsApp notifications
                                 </p>
                             </div>
+                            )}
                         </div>
                         <div className="space-y-2">
                             <Label htmlFor="business_name" className="flex items-center gap-1">
@@ -342,15 +366,55 @@ export default function ProfilePage() {
                                     />
                                 </div>
                                 <div className="space-y-2">
-                                    <Label>Business Type</Label>
-                                    <Input
+                                    <Label>{user?.active_role === 'provider' ? 'Specialty' : 'Industry'}</Label>
+                                    <select
                                         value={form.business_type}
                                         onChange={e => setForm(f => ({ ...f, business_type: e.target.value }))}
                                         disabled={!editing}
-                                        placeholder="e.g. E-Commerce, Logistics"
-                                    />
+                                        className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm disabled:cursor-not-allowed disabled:opacity-50"
+                                        data-testid="profile-business-type"
+                                    >
+                                        <option value="">Select...</option>
+                                        {/* Keep a legacy/free-text value visible */}
+                                        {form.business_type && !profileTypeGroups.some(g => g.options.some(o => o.value === form.business_type)) && (
+                                            <option value={form.business_type}>{businessTypeLabel(form.business_type)}</option>
+                                        )}
+                                        {profileTypeGroups.map(({ group, options }) => {
+                                            const items = options.map(o => <option key={o.value} value={o.value}>{o.label}</option>);
+                                            return group ? <optgroup key={group} label={group}>{items}</optgroup> : items;
+                                        })}
+                                    </select>
                                 </div>
                             </div>
+                            {user?.active_role === 'provider' && (
+                                <div className="space-y-2">
+                                    <Label>What you offer</Label>
+                                    <div className="flex flex-wrap gap-2">
+                                        {[
+                                            { key: 'offers_transportation', label: 'Transportation', icon: Truck, on: 'border-emerald-500 bg-emerald-50 text-emerald-700 dark:bg-emerald-950/30' },
+                                            { key: 'offers_warehousing', label: 'Storage', icon: Warehouse, on: 'border-blue-500 bg-blue-50 text-blue-700 dark:bg-blue-950/30' },
+                                        ].map(({ key, label, icon: Icon, on }) => (
+                                            <button
+                                                key={key}
+                                                type="button"
+                                                disabled={!editing}
+                                                aria-pressed={form[key]}
+                                                onClick={() => setForm(f => ({ ...f, [key]: !f[key] }))}
+                                                className={cn(
+                                                    'flex items-center gap-2 rounded-full border-2 px-4 py-1.5 text-sm font-medium transition-all disabled:cursor-not-allowed',
+                                                    form[key] ? on : 'border-border text-muted-foreground',
+                                                    editing && 'hover:scale-105'
+                                                )}
+                                                data-testid={`profile-${key}`}
+                                            >
+                                                <Icon className="w-4 h-4" />
+                                                {label}
+                                                {form[key] && <CheckCircle2 className="w-3.5 h-3.5" />}
+                                            </button>
+                                        ))}
+                                    </div>
+                                </div>
+                            )}
                             <div className="space-y-2">
                                 <Label>Business Description</Label>
                                 <textarea
@@ -416,12 +480,12 @@ export default function ProfilePage() {
                         </h3>
                         {channelInfo && (
                             <Badge variant="outline" className="text-xs">
-                                {channelInfo.is_registered_provider ? 'Email available' : 'WhatsApp primary'}
+                                {channelInfo.is_registered_provider ? 'Email available' : whatsappEnabled ? 'WhatsApp primary' : 'Push & in-app'}
                             </Badge>
                         )}
                     </div>
 
-                    {channelInfo && !channelInfo.is_registered_provider && (
+                    {whatsappEnabled && channelInfo && !channelInfo.is_registered_provider && (
                         <div className="bg-emerald-50 border border-emerald-200 rounded-lg p-3 flex items-start gap-2">
                             <MessageCircle className="w-4 h-4 text-emerald-600 mt-0.5 flex-shrink-0" />
                             <p className="text-sm text-emerald-800">
@@ -435,13 +499,13 @@ export default function ProfilePage() {
                         <div className="bg-blue-50 border border-blue-200 rounded-lg p-3 flex items-start gap-2">
                             <Mail className="w-4 h-4 text-blue-600 mt-0.5 flex-shrink-0" />
                             <p className="text-sm text-blue-800">
-                                As a registered provider, you can receive email notifications via ZeptoMail in addition to push and WhatsApp.
+                                As a registered provider, you can receive email notifications via ZeptoMail in addition to push{whatsappEnabled ? ' and WhatsApp' : ''}.
                             </p>
                         </div>
                     )}
 
                     <div className="grid gap-2">
-                        {NOTIFICATION_OPTIONS.map(opt => {
+                        {notificationOptions.map(opt => {
                             const Icon = opt.icon;
                             const selected = form.notification_preference === opt.id;
                             const isEmailOption = opt.id.includes('email');

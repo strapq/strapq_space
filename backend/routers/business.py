@@ -89,17 +89,22 @@ async def get_business_page(
         "phone": user.phone,
     }
     
-    # If provider, include active schedules
+    # Active schedules (anyone offering transport may run them — not tied to active_role)
+    from routers.schedules import next_departure
     schedules = []
-    if user.active_role == "provider":
-        sched_result = await db.execute(
-            select(DeliverySchedule)
-            .where(and_(DeliverySchedule.provider_id == user.id, DeliverySchedule.is_active == True))
-            .order_by(DeliverySchedule.created_at.desc())
-            .limit(20)
-        )
-        for s in sched_result.scalars().all():
-            schedules.append(_serialize_schedule(s, user))
+    sched_result = await db.execute(
+        select(DeliverySchedule)
+        .where(and_(DeliverySchedule.provider_id == user.id, DeliverySchedule.is_active == True))
+        .order_by(DeliverySchedule.created_at.desc())
+        .limit(20)
+    )
+    for s in sched_result.scalars().all():
+        nxt = next_departure(s)
+        if nxt is None:
+            continue   # past one-time trip
+        data = _serialize_schedule(s, user)
+        data["next_departure"] = nxt.isoformat()
+        schedules.append(data)
     
     # Count completed orders
     completed_result = await db.execute(
@@ -118,19 +123,22 @@ async def get_business_page(
     )
     assets_summary = {row[0]: row[1] for row in assets_result.all()}
     
-    # Coverage zones (from logistics partner if exists)
-    coverage = []
+    # Coverage across the business's active carrier listings
+    coverage, states = [], set()
     partner_result = await db.execute(
-        select(LogisticsPartner).where(LogisticsPartner.owner_id == user.id)
+        select(LogisticsPartner).where(and_(
+            LogisticsPartner.user_id == user.id, LogisticsPartner.is_active == True
+        ))
     )
-    partner = partner_result.scalar_one_or_none()
-    if partner and partner.coverage_zones:
-        coverage = partner.coverage_zones
+    for partner in partner_result.scalars().all():
+        coverage.extend(partner.coverage_zones or [])
+        states.update(partner.coverage_states or [])
     
     profile["schedules"] = schedules
     profile["completed_orders"] = completed_count
     profile["assets_summary"] = assets_summary
     profile["coverage_zones"] = coverage
+    profile["coverage_states"] = sorted(states)
     
     return profile
 
@@ -151,9 +159,12 @@ async def request_partnership(
     if target.id == user.id:
         raise HTTPException(status_code=400, detail="Cannot partner with yourself")
     
-    # Find the target's logistics partner profile
+    # Find the target's logistics partner profile (first active listing)
     lp_result = await db.execute(
-        select(LogisticsPartner).where(LogisticsPartner.owner_id == target.id)
+        select(LogisticsPartner)
+        .where(and_(LogisticsPartner.user_id == target.id, LogisticsPartner.is_active == True))
+        .order_by(LogisticsPartner.created_at)
+        .limit(1)
     )
     partner = lp_result.scalar_one_or_none()
     if not partner:
@@ -162,7 +173,7 @@ async def request_partnership(
     # Check if connection already exists
     existing = await db.execute(
         select(PartnerConnection).where(and_(
-            PartnerConnection.merchant_id == user.id,
+            PartnerConnection.business_id == user.id,
             PartnerConnection.partner_id == partner.id
         ))
     )
@@ -171,7 +182,7 @@ async def request_partnership(
     
     # Create connection request
     connection = PartnerConnection(
-        merchant_id=user.id,
+        business_id=user.id,
         partner_id=partner.id,
         status="pending",
     )

@@ -1,4 +1,4 @@
-﻿import { useState, useEffect } from "react";
+import { useState, useEffect } from "react";
 import axios from "axios";
 import { DashboardLayout } from "@/components/layout/DashboardLayout";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -16,17 +16,19 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { DriversDispatchPanel } from "@/components/fleet/DriversDispatchPanel";
+import { FleetSystemCard } from "@/components/fleet/FleetSystemCard";
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 
 const vehicleIcons = {
   truck: Truck, minivan: Truck, van: Car, tanker: Truck,
-  reefer_truck: Truck, bike: Bike, bicycle: Bike, drone: Package
+  reefer_truck: Truck, bike: Bike, tricycle: Bike, bicycle: Bike, drone: Package
 };
 
 const vehicleLabels = {
   truck: "Truck", minivan: "Minivan", van: "Van", tanker: "Tanker",
-  reefer_truck: "Reefer Truck", bike: "Motorbike", bicycle: "Bicycle", drone: "Drone"
+  reefer_truck: "Reefer Truck", bike: "Motorbike", tricycle: "Tricycle", bicycle: "Bicycle", drone: "Drone"
 };
 
 const statusBadge = {
@@ -144,6 +146,7 @@ export default function FleetPage() {
                         <SelectItem value="tanker">Tanker</SelectItem>
                         <SelectItem value="reefer_truck">Reefer Truck</SelectItem>
                         <SelectItem value="bike">Motorbike</SelectItem>
+                        <SelectItem value="tricycle">Tricycle (Keke)</SelectItem>
                         <SelectItem value="bicycle">Bicycle</SelectItem>
                         <SelectItem value="drone">Drone</SelectItem>
                       </SelectContent>
@@ -234,6 +237,12 @@ export default function FleetPage() {
             </CardContent>
           </Card>
         )}
+
+        {/* Drivers & dispatch rules (logistics companies) */}
+        <DriversDispatchPanel />
+
+        {/* Bring-your-own fleet software (Onfleet, Tookan, in-house) */}
+        <FleetSystemCard />
 
         {/* Vehicles Grid */}
         {loading ? (

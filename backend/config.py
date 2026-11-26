@@ -35,6 +35,8 @@ ACCESS_TOKEN_EXPIRE_HOURS = 24
 
 # ====== Paystack ======
 PAYSTACK_SECRET_KEY = os.environ.get('PAYSTACK_SECRET_KEY', '')
+# Bank for Paystack Dedicated Virtual Accounts: wema-bank | titan-paystack (live), test-bank (test keys)
+PAYSTACK_DVA_BANK = os.environ.get('PAYSTACK_DVA_BANK', 'wema-bank')
 PAYSTACK_PUBLIC_KEY = os.environ.get('PAYSTACK_PUBLIC_KEY', '')
 if IS_PRODUCTION and not PAYSTACK_SECRET_KEY:
     # Without it every webhook signature check is meaningless and payouts fail
@@ -66,10 +68,12 @@ def get_cors_origins() -> list[str]:
         origins = [o.strip() for o in CORS_ORIGINS_ENV.split(',') if o.strip()]
     else:
         origins = []
-    # Always include local dev origins (safe — they only work on localhost)
-    for origin in LOCAL_DEV_ORIGINS:
-        if origin not in origins:
-            origins.append(origin)
+    # Local dev origins only outside production (a credentialed CORS allow-list
+    # should never trust localhost on a live deploy)
+    if not IS_PRODUCTION:
+        for origin in LOCAL_DEV_ORIGINS:
+            if origin not in origins:
+                origins.append(origin)
     # Also include FRONTEND_URL if set
     if FRONTEND_URL and FRONTEND_URL not in origins:
         origins.append(FRONTEND_URL)
@@ -119,6 +123,124 @@ AI_CACHE_TTL_SECONDS = int(os.environ.get('AI_CACHE_TTL_SECONDS', '3600'))
 # 'in_transit'; and the carrier can only mark 'delivered' by entering the
 # recipient's code (POST /api/orders/{id}/deliver). Keep false until the driver
 # app ships the code-entry screen.
-REQUIRE_DELIVERY_CODE = os.environ.get('REQUIRE_DELIVERY_CODE', 'false').strip().lower() in ('1', 'true', 'yes')
+# Default ON in production (the web + mobile driver apps both have the code-entry step), off for local dev.
+REQUIRE_DELIVERY_CODE = os.environ.get('REQUIRE_DELIVERY_CODE', 'true' if IS_PRODUCTION else 'false').strip().lower() in ('1', 'true', 'yes')
 DELIVERY_CODE_TTL_HOURS = int(os.environ.get('DELIVERY_CODE_TTL_HOURS', '72'))
 DELIVERY_CODE_MAX_ATTEMPTS = 5
+
+# ====== Dispatch cycle (P1-4: stale offer expiry + re-dispatch) ======
+# Driver offers left unanswered this long are expired and the slot is refilled.
+OFFER_TTL_SECONDS = int(os.environ.get('OFFER_TTL_SECONDS', '300'))
+# Only delivery orders created within this window are re-dispatched.
+REDISPATCH_MAX_AGE_HOURS = int(os.environ.get('REDISPATCH_MAX_AGE_HOURS', '24'))
+# Max orders topped up per cycle (keeps one cycle bounded).
+DISPATCH_BATCH_LIMIT = int(os.environ.get('DISPATCH_BATCH_LIMIT', '100'))
+# Shared secret for POST /api/scheduler/dispatch-cycle (X-Scheduler-Secret header).
+# Unset = endpoint disabled.
+SCHEDULER_SECRET = os.environ.get('SCHEDULER_SECRET', '')
+# Optional in-process loop (seconds between cycles). 0 = off; use an external cron instead.
+DISPATCH_LOOP_SECONDS = int(os.environ.get('DISPATCH_LOOP_SECONDS', '0'))
+
+# ====== Driver search (services/matching.py) ======
+# Expanding-radius search around the pickup, in km: the nearest ring with drivers wins;
+# wider rings are only searched when the inner ones can't fill the offer slots.
+# Default 100 m → 500 m → 1 → 2 → 5 → 10 → 25 → 50 km (50 km is the furthest a driver is offered a job).
+def _radius_tiers(raw: str) -> list[float]:
+    tiers = sorted({float(x) for x in raw.replace(" ", "").split(",") if x and float(x) > 0})
+    if not tiers:
+        raise RuntimeError("MATCH_RADIUS_TIERS_KM must list at least one radius in km, e.g. 0.1,0.5,1,5")
+    return tiers
+
+
+MATCH_RADIUS_TIERS_KM = _radius_tiers(os.environ.get('MATCH_RADIUS_TIERS_KM', '0.1,0.5,1,2,5,10,25,50'))
+# Drivers whose last GPS fix is older than this are not matched (their position is unreliable).
+MATCH_LOCATION_STALE_MINUTES = int(os.environ.get('MATCH_LOCATION_STALE_MINUTES', '30'))
+
+# ====== Negotiation & multi-order drivers ======
+# A counter-offer left unanswered this long expires (the offer TTL is paused while negotiating).
+NEGOTIATION_TTL_MINUTES = int(os.environ.get('NEGOTIATION_TTL_MINUTES', '10'))
+NEGOTIATION_MAX_ROUNDS = 3
+# Hard ceiling on accepted-but-unfinished orders a driver may carry at once.
+MAX_DRIVER_ACTIVE_ORDERS = 5
+
+
+# ====== Launch phases (feature flags) ======
+# Phase 1 ships businesses, individuals and independent drivers. Everything that
+# depends on logistics providers is behind these flags (default off) — the UI
+# hides it and the backend rejects writes with 403 feature_disabled.
+def _flag(name: str, default: str = 'false') -> bool:
+    return os.environ.get(name, default).strip().lower() in ('1', 'true', 'yes')
+
+
+PROVIDERS_ENABLED = _flag('PROVIDERS_ENABLED')   # logistics companies: listings, carrier pricing, roster
+STORAGE_ENABLED = _flag('STORAGE_ENABLED')       # warehouse / cold-storage booking
+FLEET_ENABLED = _flag('FLEET_ENABLED')           # fleet management, managed drivers, asset map
+IOT_ENABLED = _flag('IOT_ENABLED')               # IoT / telematics ingestion
+
+# Storage listings (Phase 1): storage owners list space for free; businesses send
+# requests; the owner accepts (subscription rules below). Payment for the space
+# itself happens off-platform. Independent of STORAGE_ENABLED (full booking flow).
+STORAGE_LISTINGS_ENABLED = _flag('STORAGE_LISTINGS_ENABLED', 'true')
+# Renters pay rent through strapQ (wallet) plus this service fee; owners receive the full rent.
+STORAGE_RENTER_FEE_RATE = float(os.environ.get('STORAGE_RENTER_FEE_RATE', '0.03'))
+# Legacy owner-side monthly subscription per listing (off: strapQ earns the renter fee instead)
+STORAGE_OWNER_SUBSCRIPTION_ENABLED = _flag('STORAGE_OWNER_SUBSCRIPTION_ENABLED', 'false')
+STORAGE_MIN_PHOTOS = int(os.environ.get('STORAGE_MIN_PHOTOS', '5'))
+# Monthly subscription per listing, charged from the owner's wallet when accepting a
+# customer request after the first customer (or once the free month ends).
+STORAGE_SUB_FEE_LARGE = float(os.environ.get('STORAGE_SUB_FEE_LARGE', '5000'))   # warehouse, cold storage, fulfilment centre
+STORAGE_SUB_FEE_SMALL = float(os.environ.get('STORAGE_SUB_FEE_SMALL', '2000'))   # mini store, mini storage
+STORAGE_SUB_PERIOD_DAYS = int(os.environ.get('STORAGE_SUB_PERIOD_DAYS', '30'))
+STORAGE_FREE_PERIOD_DAYS = int(os.environ.get('STORAGE_FREE_PERIOD_DAYS', '30'))  # after the first customer
+
+# Independent drivers need at least this much in their wallet to accept a job
+# (and the 2% commission must not exceed the balance).
+DRIVER_MIN_WALLET_BALANCE = float(os.environ.get('DRIVER_MIN_WALLET_BALANCE', '100'))
+
+
+# #toggle WhatsApp: OFF until WhatsApp notification sending is implemented and working.
+# Turn it on by setting WHATSAPP_ENABLED=true in the environment (no code change needed).
+# While off: no WhatsApp notification channel, no WhatsApp preference/number fields in the
+# UI, and no "send to recipient on WhatsApp" buttons (frontend reads features.whatsapp).
+WHATSAPP_ENABLED = _flag('WHATSAPP_ENABLED', 'false')  # #toggle
+
+
+# Everyone except individuals (personal accounts) must pass KYC before transacting:
+# businesses before sending deliveries, drivers before receiving jobs, storage owners
+# before their listing is approved.
+REQUIRE_BUSINESS_VERIFICATION = _flag('REQUIRE_BUSINESS_VERIFICATION', 'true')
+
+
+def feature_flags() -> dict:
+    return {
+        "providers": PROVIDERS_ENABLED,
+        "storage": STORAGE_ENABLED,
+        "fleet": FLEET_ENABLED,
+        "iot": IOT_ENABLED,
+        "storage_listings": STORAGE_LISTINGS_ENABLED,
+        "whatsapp": WHATSAPP_ENABLED,
+    }
+
+
+# ====== Deployment sanity ======
+# A Postgres (e.g. Supabase) database without ENVIRONMENT=production usually means a
+# misconfigured deploy: dev secret key, create_all instead of Alembic, local disk storage.
+_DB_URL = os.environ.get('DATABASE_URL', '')
+if not IS_PRODUCTION and _DB_URL and 'sqlite' not in _DB_URL:
+    logger.warning(
+        "DATABASE_URL points at a server database but ENVIRONMENT is '%s'. "
+        "Set ENVIRONMENT=production on live deploys (enforces SECRET_KEY, Paystack, R2, no localhost CORS).",
+        ENVIRONMENT,
+    )
+
+# Password reset links (minutes until the emailed link expires)
+PASSWORD_RESET_TTL_MINUTES = int(os.environ.get('PASSWORD_RESET_TTL_MINUTES', '60'))
+
+# ====== Data protection ======
+# NIN / licence / bank account numbers are encrypted at rest (services/field_crypto.py).
+# Fail at boot rather than at the first KYC submission.
+if IS_PRODUCTION and not os.environ.get('FIELD_ENCRYPTION_KEY', '').strip():
+    raise RuntimeError(
+        "FIELD_ENCRYPTION_KEY must be set when ENVIRONMENT=production. Generate one with: "
+        "python -c \"from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())\""
+    )

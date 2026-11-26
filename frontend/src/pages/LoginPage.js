@@ -6,6 +6,8 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { toast } from 'sonner';
 import { Package, ArrowRight, Loader2 } from 'lucide-react';
+import { afterLoginPath } from '@/lib/nextPath';
+import { apiError } from '@/lib/apiError';
 
 export default function LoginPage() {
     const [email, setEmail] = useState('');
@@ -25,9 +27,9 @@ export default function LoginPage() {
         try {
             await login(email, password);
             toast.success('Welcome back!');
-            navigate('/dashboard');
+            navigate(afterLoginPath());
         } catch (error) {
-            toast.error(error.response?.data?.detail || 'Login failed');
+            toast.error(apiError(error, 'Login failed'));
         } finally {
             setLoading(false);
         }
@@ -63,7 +65,12 @@ export default function LoginPage() {
                         </div>
 
                         <div className="space-y-2">
-                            <Label htmlFor="password">Password</Label>
+                            <div className="flex items-center justify-between">
+                                <Label htmlFor="password">Password</Label>
+                                <Link to="/forgot-password" className="text-xs text-primary hover:underline" data-testid="forgot-password-link">
+                                    Forgot password?
+                                </Link>
+                            </div>
                             <Input
                                 id="password"
                                 type="password"

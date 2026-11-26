@@ -1,0 +1,149 @@
+# Render Blueprint — strapQ API (+ dispatch cron).  Frontend is on Vercel (frontend/vercel.json).
+# Docs: https://render.com/docs/blueprint-spec      Full guide: docs/DEPLOYMENT.md
+#
+# Region: Frankfurt is Render's closest region to Nigeria — create the Supabase project in an
+# EU region too (eu-central-1 Frankfurt or eu-west-2 London) so DB round-trips stay low.
+# Secrets are `sync: false`: Render asks for them when the Blueprint is first applied.
+
+services:
+  - type: web
+    name: strapq-api
+    runtime: docker
+    region: frankfurt
+    plan: starter                      # no sleep; pick standard+ for more RAM / instances
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /api/health
+    # Schema is owned by Alembic — runs before each deploy goes live (needs a paid plan).
+    # On the free plan remove this and set RUN_MIGRATIONS=true instead.
+    preDeployCommand: alembic upgrade head
+    autoDeploy: true
+    envVars:
+      # ── runtime ──
+      - key: ENVIRONMENT
+        value: production
+      - key: WEB_CONCURRENCY
+        value: "2"
+      - key: RUN_MIGRATIONS
+        value: "false"
+      # ── database (Supabase) ──
+      - key: DATABASE_URL                # transaction pooler, port 6543
+        sync: false
+      - key: MIGRATIONS_DATABASE_URL     # optional: direct/session connection, port 5432
+        sync: false
+      # ── security ──
+      - key: SECRET_KEY
+        generateValue: true
+      - key: FIELD_ENCRYPTION_KEY        # Fernet key — generate locally and BACK IT UP
+        sync: false
+      # ── urls ──
+      - key: CORS_ORIGINS                # e.g. https://strapq.com,https://www.strapq.com
+        sync: false
+      - key: FRONTEND_URL                # e.g. https://strapq.com
+        sync: false
+      - key: API_PUBLIC_URL              # e.g. https://api.strapq.com
+        sync: false
+      # ── paystack ──
+      - key: PAYSTACK_SECRET_KEY
+        sync: false
+      - key: PAYSTACK_PUBLIC_KEY
+        sync: false
+      - key: PAYSTACK_DVA_BANK
+        value: wema-bank
+      # ── email (ZeptoMail) ──
+      - key: ZEPTOMAIL_TOKEN
+        sync: false
+      - key: ZEPTOMAIL_FROM_EMAIL
+        value: noreply@strapq.com
+      - key: ZEPTOMAIL_FROM_NAME
+        value: strapQ Logistics
+      # ── web push ──
+      - key: VAPID_PUBLIC_KEY
+        sync: false
+      - key: VAPID_PRIVATE_KEY
+        sync: false
+      - key: VAPID_SUBJECT
+        value: mailto:admin@strapq.com
+      # ── files (Cloudflare R2) ──
+      - key: STORAGE_BACKEND
+        value: r2
+      - key: R2_ACCOUNT_ID
+        sync: false
+      - key: R2_ACCESS_KEY_ID
+        sync: false
+      - key: R2_SECRET_ACCESS_KEY
+        sync: false
+      - key: R2_PUBLIC_BUCKET
+        value: strapq-public
+      - key: R2_PRIVATE_BUCKET
+        value: strapq-private
+      - key: R2_PUBLIC_BASE_URL          # e.g. https://cdn.strapq.com (custom domain on the public bucket)
+        sync: false
+      - key: PRIVATE_URL_TTL_SECONDS
+        value: "600"
+      # ── AI (optional) ──
+      - key: LITELLM_MODEL
+        sync: false
+      - key: LITELLM_API_KEY
+        sync: false
+      # ── dispatch ──
+      - key: SCHEDULER_SECRET
+        generateValue: true
+      - key: DISPATCH_LOOP_SECONDS       # the cron below drives dispatch
+        value: "0"
+      - key: OFFER_TTL_SECONDS
+        value: "300"
+      - key: MATCH_RADIUS_TIERS_KM       # driver search rings: 100 m → 500 m → … → 50 km max
+        value: "0.1,0.5,1,2,5,10,25,50"
+      - key: MATCH_LOCATION_STALE_MINUTES
+        value: "30"
+      - key: REQUIRE_DELIVERY_CODE       # driver must enter the recipient's 6-digit code to complete delivery
+        value: "true"
+      # ── accounts ──
+      - key: REQUIRE_BUSINESS_VERIFICATION
+        value: "true"
+      - key: DRIVER_MIN_WALLET_BALANCE
+        value: "100"
+      # ── launch flags (Phase 1) ──
+      - key: PROVIDERS_ENABLED
+        value: "false"
+      - key: STORAGE_ENABLED
+        value: "false"
+      - key: FLEET_ENABLED
+        value: "false"
+      - key: IOT_ENABLED
+        value: "false"
+      - key: STORAGE_LISTINGS_ENABLED
+        value: "true"
+      - key: WHATSAPP_ENABLED            # #toggle — true only once WhatsApp sending works
+        value: "false"
+      # ── storage marketplace ──
+      - key: STORAGE_MIN_PHOTOS
+        value: "5"
+      - key: STORAGE_RENTER_FEE_RATE
+        value: "0.03"
+      - key: STORAGE_OWNER_SUBSCRIPTION_ENABLED
+        value: "false"
+
+  # Every minute: expire unanswered driver offers and re-offer open jobs.
+  - type: cron
+    name: strapq-dispatch-cycle
+    runtime: docker
+    region: frankfurt
+    plan: starter
+    schedule: "* * * * *"
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    dockerCommand: >-
+      sh -c 'curl -fsS -X POST -H "X-Scheduler-Secret: $SCHEDULER_SECRET"
+      "$API_BASE/api/scheduler/dispatch-cycle"'
+    envVars:
+      - key: SCHEDULER_SECRET
+        fromService:
+          type: web
+          name: strapq-api
+          envVarKey: SCHEDULER_SECRET
+      - key: API_BASE                    # the API's public origin, e.g. https://api.strapq.com
+        sync: false

@@ -8,7 +8,7 @@ import { Badge } from '@/components/ui/badge';
 import { toast } from 'sonner';
 import {
     Calendar, MapPin, Clock, Truck, Plus, Loader2,
-    ArrowRight, Edit, Trash2, X, Users, ToggleLeft, ToggleRight
+    ArrowRight, Edit, Trash2, X, Users, ToggleLeft, ToggleRight, ClipboardList, Phone, CheckCircle2
 } from 'lucide-react';
 import axios from 'axios';
 
@@ -24,7 +24,7 @@ const DAYS = [
     { value: 7, label: 'Sun' },
 ];
 
-const VEHICLE_TYPES = ['truck', 'van', 'bus', 'car', 'motorcycle', 'minivan'];
+const VEHICLE_TYPES = ['truck', 'van', 'bus', 'car', 'motorcycle', 'tricycle', 'minivan'];
 
 const emptyForm = {
     route_name: '',
@@ -130,13 +130,45 @@ export default function ManageSchedulesPage() {
     };
 
     const handleDeactivate = async (id) => {
-        if (!window.confirm('Deactivate this schedule? Users won\'t be able to book it anymore.')) return;
+        if (!window.confirm('Deactivate this schedule? Upcoming bookings will be refunded.')) return;
         try {
-            await axios.delete(`${API}/schedules/${id}`);
-            toast.success('Schedule deactivated');
+            const res = await axios.delete(`${API}/schedules/${id}`);
+            const n = res.data.refunded_bookings || 0;
+            toast.success(n ? `Schedule deactivated — ${n} booking(s) refunded` : 'Schedule deactivated');
             fetchSchedules();
         } catch (error) {
             toast.error('Failed to deactivate schedule');
+        }
+    };
+
+    // ── Bookings manifest ──
+    const [manifest, setManifest] = useState(null); // { schedule, bookings, loading }
+    const [actingId, setActingId] = useState(null);
+
+    const openManifest = async (schedule) => {
+        setManifest({ schedule, bookings: [], loading: true });
+        try {
+            const res = await axios.get(`${API}/schedules/${schedule.id}/bookings`);
+            setManifest({ schedule, bookings: res.data.bookings || [], loading: false });
+        } catch (error) {
+            toast.error('Failed to load bookings');
+            setManifest(null);
+        }
+    };
+
+    const actOnBooking = async (bookingId, action) => {
+        if (action === 'reject' && !window.confirm('Decline this booking? The customer is refunded in full.')) return;
+        setActingId(bookingId);
+        try {
+            const res = await axios.put(`${API}/schedule-bookings/${bookingId}/${action}`);
+            toast.success(action === 'complete'
+                ? `Delivered — ${formatPrice(res.data.payout)} added to your wallet`
+                : `Declined — ${formatPrice(res.data.refunded)} refunded to the customer`);
+            openManifest(manifest.schedule);
+        } catch (error) {
+            toast.error(error.response?.data?.detail || 'Action failed');
+        } finally {
+            setActingId(null);
         }
     };
 
@@ -229,6 +261,9 @@ export default function ManageSchedulesPage() {
                                             <p className="text-xs text-muted-foreground">{s.total_slots} slots</p>
                                         </div>
                                         <div className="flex gap-2">
+                                            <Button size="sm" variant="outline" onClick={() => openManifest(s)}>
+                                                <ClipboardList className="w-3 h-3 mr-1" /> Bookings
+                                            </Button>
                                             <Button size="sm" variant="outline" onClick={() => handleEdit(s)}>
                                                 <Edit className="w-3 h-3 mr-1" /> Edit
                                             </Button>
@@ -379,6 +414,78 @@ export default function ManageSchedulesPage() {
                                     {saving ? <Loader2 className="w-5 h-5 animate-spin" /> : (editingId ? 'Update Schedule' : 'Create Schedule')}
                                 </Button>
                             </div>
+                        </div>
+                    </div>
+                )}
+
+                {/* Bookings manifest */}
+                {manifest && (
+                    <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-4" onClick={() => setManifest(null)}>
+                        <div className="bg-background rounded-xl max-w-lg w-full p-6 shadow-2xl max-h-[85vh] overflow-y-auto" onClick={(e) => e.stopPropagation()}>
+                            <div className="flex justify-between items-start mb-4">
+                                <div>
+                                    <h2 className="font-heading font-bold text-xl">Bookings</h2>
+                                    <p className="text-sm text-muted-foreground">{manifest.schedule.route_name}</p>
+                                </div>
+                                <button onClick={() => setManifest(null)} className="p-1 hover:bg-muted rounded">
+                                    <X className="w-5 h-5" />
+                                </button>
+                            </div>
+
+                            {manifest.loading ? (
+                                <div className="flex justify-center py-10"><Loader2 className="w-6 h-6 animate-spin text-muted-foreground" /></div>
+                            ) : manifest.bookings.length === 0 ? (
+                                <p className="text-center text-sm text-muted-foreground py-10">No bookings yet — they'll show up here.</p>
+                            ) : (
+                                <div className="space-y-3">
+                                    {manifest.bookings.map((b) => (
+                                        <div key={b.id} className={`border rounded-lg p-3 ${b.status === 'cancelled' ? 'opacity-50' : ''}`}>
+                                            <div className="flex justify-between items-start gap-3">
+                                                <div className="min-w-0">
+                                                    <p className="font-medium truncate">{b.customer_name}</p>
+                                                    <p className="text-xs text-muted-foreground flex items-center gap-2 flex-wrap">
+                                                        <span className="flex items-center gap-1"><Calendar className="w-3 h-3" />{b.departure_date}</span>
+                                                        <span>{b.slots_booked} slot(s)</span>
+                                                        {b.customer_phone && (
+                                                            <a href={`tel:${b.customer_phone}`} className="flex items-center gap-1 text-primary">
+                                                                <Phone className="w-3 h-3" />{b.customer_phone}
+                                                            </a>
+                                                        )}
+                                                    </p>
+                                                    {b.package_description && <p className="text-xs mt-1">📦 {b.package_description}</p>}
+                                                    {b.pickup_address && <p className="text-xs text-muted-foreground">Pickup: {b.pickup_address}</p>}
+                                                    {b.recipient_name && (
+                                                        <p className="text-xs text-muted-foreground">To: {b.recipient_name}{b.recipient_phone ? ` · ${b.recipient_phone}` : ''}</p>
+                                                    )}
+                                                </div>
+                                                <div className="text-right shrink-0">
+                                                    <p className="font-semibold">{formatPrice(b.total_price)}</p>
+                                                    <Badge variant="secondary" className={b.status === 'completed' ? 'bg-emerald-100 text-emerald-800' : ''}>
+                                                        {b.status === 'completed' ? 'delivered' : b.status}
+                                                    </Badge>
+                                                </div>
+                                            </div>
+                                            {b.status === 'confirmed' && (
+                                                <div className="flex gap-2 mt-3">
+                                                    <Button size="sm" className="flex-1 bg-emerald-600 hover:bg-emerald-700"
+                                                        disabled={actingId === b.id}
+                                                        onClick={() => actOnBooking(b.id, 'complete')}>
+                                                        {actingId === b.id ? <Loader2 className="w-4 h-4 animate-spin" /> : <><CheckCircle2 className="w-3.5 h-3.5 mr-1" /> Delivered</>}
+                                                    </Button>
+                                                    <Button size="sm" variant="outline" className="text-red-600"
+                                                        disabled={actingId === b.id}
+                                                        onClick={() => actOnBooking(b.id, 'reject')}>
+                                                        Decline
+                                                    </Button>
+                                                </div>
+                                            )}
+                                        </div>
+                                    ))}
+                                    <p className="text-[11px] text-muted-foreground text-center pt-1">
+                                        Payment is held by strapQ and released to your wallet (less 2%) when you mark it delivered.
+                                    </p>
+                                </div>
+                            )}
                         </div>
                     </div>
                 )}

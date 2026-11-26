@@ -50,6 +50,7 @@ async def sync_driver_asset(db: AsyncSession, user: User, *, previous_plate: str
     asset.size_class = user.vehicle_size_class
     asset.wheeler_type = user.vehicle_wheels
     asset.seat_count = user.vehicle_seats
+    asset.fuel_type = user.vehicle_fuel_type
     asset.registration_number = user.vehicle_plate
     asset.vehicle_make = user.vehicle_make or None
     asset.vehicle_model = user.vehicle_model_name or None

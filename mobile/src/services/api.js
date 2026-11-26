@@ -1,135 +1,105 @@
+// strapQ driver API client. Every endpoint the app uses lives here (same routes as the web driver app).
 import axios from 'axios';
-import Constants from 'expo-constants';
-import AsyncStorage from '@react-native-async-storage/async-storage';
+import { API_BASE_URL } from '../config';
+import { getToken, clearToken } from './tokenStorage';
+import { emit, AUTH_EXPIRED } from './events';
 
-// API base comes from app.json → expo.extra.apiUrl (or EXPO_PUBLIC_API_URL at build time).
-// No hard-coded host: a build without a configured URL fails loudly instead of
-// silently talking to a stale preview server.
-const extra = Constants.expoConfig?.extra || Constants.manifest?.extra || {};
-const API_BASE_URL = (process.env.EXPO_PUBLIC_API_URL || extra.apiUrl || '').replace(/\/+$/, '');
-if (!API_BASE_URL) {
-  console.warn('strapQ: API URL is not configured (set expo.extra.apiUrl in app.json).');
-}
+const client = axios.create({
+  baseURL: API_BASE_URL, // `${origin}/api` — paths below are relative to /api
+  timeout: 20000,
+  headers: { 'Content-Type': 'application/json' },
+});
 
-class ApiService {
-  constructor() {
-    this.client = axios.create({
-      baseURL: API_BASE_URL,
-      timeout: 20000,
-      headers: {
-        'Content-Type': 'application/json',
-      },
-    });
-
-    // Background location tasks run without the in-memory auth header; read it from storage.
-    this.client.interceptors.request.use(async (config) => {
-      if (!config.headers?.Authorization) {
-        const token = await AsyncStorage.getItem('strapq_token');
-        if (token) config.headers = { ...config.headers, Authorization: `Bearer ${token}` };
-      }
-      return config;
-    });
-
-    // Add response interceptor for error handling
-    this.client.interceptors.response.use(
-      (response) => response,
-      async (error) => {
-        if (error.response?.status === 401) {
-          // Token expired, clear auth
-          await AsyncStorage.removeItem('strapq_token');
-        }
-        return Promise.reject(error);
-      }
-    );
+// Attach the bearer token (also works inside the background location task, which has no React state).
+client.interceptors.request.use(async (config) => {
+  const token = await getToken();
+  if (token) {
+    config.headers = config.headers || {};
+    config.headers.Authorization = `Bearer ${token}`;
   }
+  return config;
+});
 
-  setAuthToken(token) {
-    if (token) {
-      this.client.defaults.headers.common['Authorization'] = `Bearer ${token}`;
-    } else {
-      delete this.client.defaults.headers.common['Authorization'];
+// 401 on an authenticated call => session is gone: clear the token and tell the app to log out.
+client.interceptors.response.use(
+  (response) => response,
+  async (error) => {
+    const status = error?.response?.status;
+    const url = error?.config?.url || '';
+    const sentToken = Boolean(error?.config?.headers?.Authorization);
+    if (status === 401 && sentToken && !url.includes('/auth/login')) {
+      await clearToken();
+      emit(AUTH_EXPIRED);
     }
+    return Promise.reject(error);
   }
+);
 
-  // Auth
-  async login(email, password) {
-    const response = await this.client.post('/auth/login', { email, password });
-    return response.data;
-  }
+const data = (p) => p.then((r) => r.data);
 
-  async getMe() {
-    const response = await this.client.get('/auth/me');
-    return response.data;
-  }
+const api = {
+  // ── Auth ──
+  login: (email, password) => data(client.post('/auth/login', { email, password })),
+  getMe: () => data(client.get('/auth/me')),
+  switchRole: (role) => data(client.post('/auth/switch-role', { role })),
 
-  // Public feature flags (REQUIRE_DELIVERY_CODE etc.)
-  async getPublicConfig() {
-    const response = await this.client.get('/config/public');
-    return response.data;
-  }
+  // ── Config (require_delivery_code, features, vehicles) ──
+  getPublicConfig: () => data(client.get('/config/public')),
 
-  // Driver Jobs → { jobs, stats }; each job carries a `handover` summary
-  async getDriverJobs() {
-    const response = await this.client.get('/driver/jobs');
-    return response.data;
-  }
+  // ── Availability ──
+  getAvailability: () => data(client.get('/driver/availability')),
+  /** mode: 'available' | 'new_trip' | 'offline'; coords required unless offline */
+  setAvailability: (mode, coords) => {
+    const body = { mode };
+    if (mode !== 'offline' && coords) {
+      body.lat = coords.lat;
+      body.lng = coords.lng;
+    }
+    return data(client.post('/driver/availability', body));
+  },
+  getPreferences: () => data(client.get('/driver/preferences')),
+  updatePreferences: (maxActiveOrders) =>
+    data(client.put('/driver/preferences', { max_active_orders: maxActiveOrders })),
 
-  // Handover state for one order (viewer role + which step applies)
-  async getHandover(orderId) {
-    const response = await this.client.get(`/orders/${orderId}/handover`);
-    return response.data;
-  }
+  // ── Location: the ONE GPS endpoint (matching position + trail on every active order) ──
+  postLocation: ({ lat, lng, speed, heading }) => {
+    const body = { lat, lng };
+    if (speed != null && Number.isFinite(speed) && speed >= 0) body.speed = speed;
+    if (heading != null && Number.isFinite(heading) && heading >= 0) body.heading = heading;
+    return data(client.post('/driver/location', body));
+  },
 
-  // Step 1: driver declares the item count at the vendor
-  async declarePickup(orderId, itemCount) {
-    const response = await this.client.post(`/orders/${orderId}/pickup`, { item_count: itemCount });
-    return response.data;
-  }
+  // ── Offers ──
+  getPendingJobs: () => data(client.get('/driver/pending-jobs')),
+  acceptJob: (orderId) => data(client.post(`/driver/jobs/${orderId}/accept`)),
+  rejectJob: (orderId, reason) => data(client.post(`/driver/jobs/${orderId}/reject`, { reason: reason || null })),
 
-  // Step 2: driver enters the recipient's 6-digit code to complete delivery
-  async deliverWithCode(orderId, code) {
-    const response = await this.client.post(`/orders/${orderId}/deliver`, { code });
-    return response.data;
-  }
+  // ── Negotiation (mirrors web JobNegotiation) ──
+  negotiate: (orderId, price) => data(client.post(`/orders/${orderId}/negotiate`, { price })),
+  acceptNegotiation: (orderId, negotiationId) =>
+    data(client.post(`/orders/${orderId}/negotiate/${negotiationId}/accept`)),
+  declineNegotiation: (orderId, negotiationId) =>
+    data(client.post(`/orders/${orderId}/negotiate/${negotiationId}/decline`)),
 
-  // Hand an accepted job back before pickup (replaces driver cancel)
-  async releaseJob(orderId, reason) {
-    const response = await this.client.post(`/driver/jobs/${orderId}/release`, { reason: reason || null });
-    return response.data;
-  }
+  // ── Accepted jobs ──
+  getDriverJobs: () => data(client.get('/driver/jobs')), // { jobs, stats }
+  getDriverStats: () => data(client.get('/driver/stats')),
 
+  // ── Handover ──
+  getHandover: (orderId) => data(client.get(`/orders/${orderId}/handover`)),
+  // Live order view (sender contact, recipient, payment method, chat state) + order chat
+  getLiveOrder: (orderId) => data(client.get(`/orders/${orderId}/live`)),
+  getChat: (orderId, since) => data(client.get(`/orders/${orderId}/chat`, { params: since ? { since } : {} })),
+  sendChat: (orderId, message) => data(client.post(`/orders/${orderId}/chat`, { message })),
+  declarePickup: (orderId, itemCount) => data(client.post(`/orders/${orderId}/pickup`, { item_count: itemCount })),
+  deliverWithCode: (orderId, code) => data(client.post(`/orders/${orderId}/deliver`, { code })),
+  releaseJob: (orderId, reason) => data(client.post(`/driver/jobs/${orderId}/release`, { reason: reason || null })),
   // Legacy status update — only valid while REQUIRE_DELIVERY_CODE is off
-  async updateOrderStatus(orderId, status) {
-    const response = await this.client.put(`/orders/${orderId}/status`, null, { params: { new_status: status } });
-    return response.data;
-  }
+  updateOrderStatus: (orderId, status) =>
+    data(client.put(`/orders/${orderId}/status`, null, { params: { new_status: status } })),
 
-  // Live trip location → { distance_km, eta_minutes }
-  async updateOrderLocation(orderId, location) {
-    const { lat, lng, speed, heading } = location;
-    const params = { lat, lng };
-    if (speed != null) params.speed = speed;
-    if (heading != null) params.heading = heading;
-    const response = await this.client.post(`/track/${orderId}/location`, null, { params });
-    return response.data;
-  }
+  // ── Push ──
+  registerPushDevice: (token, platform) => data(client.post('/push/register-device', { token, platform })),
+};
 
-  // Stats (earnings, jobs, rating, assets)
-  async getProviderStats() {
-    const response = await this.client.get('/driver/stats');
-    return response.data;
-  }
-
-  // Push Notifications
-  async registerPushToken(token, platform) {
-    const response = await this.client.post('/push/register-device', {
-      token,
-      platform,
-    });
-    return response.data;
-  }
-}
-
-export const apiBaseUrl = API_BASE_URL;
-const api = new ApiService();
 export default api;

@@ -27,6 +27,7 @@ from dependencies import (
     get_slot_reference, notify_user,
     SLOT_MATRIX, VISUAL_PROXY_OPTIONS
 )
+from dependencies import Actor, as_actor, require_permission
 from schemas import *
 from config import (
     SECRET_KEY, ALGORITHM, ACCESS_TOKEN_EXPIRE_HOURS,
@@ -43,6 +44,9 @@ from services.commission import (
 )
 
 import uuid
+
+# Jumia / Konga-style marketplaces are multi-vendor: same behaviour, preset label only.
+MARKETPLACE_TYPES = ("multi_vendor", "jumia", "marketplace")
 
 router = APIRouter(tags=['E-Commerce'])
 
@@ -74,9 +78,10 @@ class CreateIntegrationRequest(BaseModel):
 
 @router.get("/api/ecommerce/integrations")
 async def list_integrations(
-    user: User = Depends(get_current_user),
+    actor: Actor = Depends(require_permission("integrations:manage")),
     db: AsyncSession = Depends(get_db)
 ):
+    user = as_actor(actor).owner
     """List all e-commerce integrations for the user"""
     
     result = await db.execute(
@@ -104,9 +109,10 @@ async def list_integrations(
 @router.post("/api/ecommerce/integrations")
 async def create_integration(
     data: CreateIntegrationRequest,
-    user: User = Depends(get_current_user),
+    actor: Actor = Depends(require_permission("integrations:manage")),
     db: AsyncSession = Depends(get_db)
 ):
+    user = as_actor(actor).owner
     """Create a new e-commerce integration"""
     
     api_key = generate_api_key()
@@ -144,9 +150,10 @@ async def create_integration(
 @router.delete("/api/ecommerce/integrations/{integration_id}")
 async def delete_integration(
     integration_id: str,
-    user: User = Depends(get_current_user),
+    actor: Actor = Depends(require_permission("integrations:manage")),
     db: AsyncSession = Depends(get_db)
 ):
+    user = as_actor(actor).owner
     """Delete an e-commerce integration"""
     
     result = await db.execute(
@@ -181,9 +188,10 @@ class CreateVendorRequest(BaseModel):
 @router.get("/api/ecommerce/integrations/{integration_id}/vendors")
 async def list_vendors(
     integration_id: str,
-    user: User = Depends(get_current_user),
+    actor: Actor = Depends(require_permission("integrations:manage")),
     db: AsyncSession = Depends(get_db)
 ):
+    user = as_actor(actor).owner
     """List vendors for a multi-vendor integration"""
     
     # Verify ownership
@@ -216,21 +224,29 @@ async def list_vendors(
 async def create_vendor(
     integration_id: str,
     data: CreateVendorRequest,
-    user: User = Depends(get_current_user),
+    actor: Actor = Depends(require_permission("integrations:manage")),
     db: AsyncSession = Depends(get_db)
 ):
+    user = as_actor(actor).owner
     """Add a vendor to a multi-vendor integration"""
     
     int_result = await db.execute(
         select(EcommerceIntegration).where(and_(
             EcommerceIntegration.id == integration_id,
             EcommerceIntegration.user_id == user.id,
-            EcommerceIntegration.platform_type == "multi_vendor"
+            EcommerceIntegration.platform_type.in_(MARKETPLACE_TYPES)
         ))
     )
     integration = int_result.scalar_one_or_none()
     if not integration:
         raise HTTPException(status_code=404, detail="Multi-vendor integration not found")
+
+    # Every vendor is also a Store, so /v1 and the dashboard see the same pickup points
+    from services.stores import upsert_store_by_external
+    await upsert_store_by_external(db, user.id, data.vendor_id, {
+        "name": data.vendor_name, "phone": data.pickup_phone, "address": data.pickup_address,
+        "city": data.pickup_city, "state": data.pickup_state, "lat": data.pickup_lat, "lng": data.pickup_lng,
+    })
     
     vendor = EcommerceVendor(
         integration_id=integration_id,
@@ -297,167 +313,112 @@ class EcommerceOrderRequest(BaseModel):
     preferred_date: Optional[str] = None
 
 
-@router.post("/api/ecommerce/orders")
+@router.post("/api/ecommerce/orders", deprecated=True)
 async def create_ecommerce_order(
     order_data: EcommerceOrderRequest,
     integration: EcommerceIntegration = Depends(get_integration_by_api_key),
     db: AsyncSession = Depends(get_db)
 ):
     """
-    Create a delivery order from e-commerce platform.
-    
-    For multi-vendor orders with split shipments:
-    - Items can have different vendor_ids
-    - Each vendor's items become a separate delivery order
-    - Returns array of created orders
+    DEPRECATED — use POST /v1/shipments (or /v1/shipments/batch for multi-vendor carts).
+    Kept working as a thin wrapper over the same shipment service.
+
+    Multi-vendor / marketplace integrations: items with different vendor_ids become
+    separate shipments, each picked up from that vendor's store.
     """
-    
-    # Get integration owner for order assignment
-    owner_result = await db.execute(select(User).where(User.id == integration.user_id))
-    owner = owner_result.scalar_one_or_none()
+    from services.shipment_service import create_shipment
+    from services.stores import upsert_store_by_external
+    from models import Store
+
+    owner = await db.get(User, integration.user_id)
     if not owner:
         raise HTTPException(status_code=500, detail="Integration owner not found")
-    
+
+    # Group items by vendor for marketplaces (single-vendor stores ship everything together)
+    groups: dict = {}
+    split = integration.platform_type in MARKETPLACE_TYPES and integration.allow_split_shipments
+    for item in order_data.items:
+        key = (item.vendor_id or "default") if split else "default"
+        groups.setdefault(key, []).append(item)
+
     created_orders = []
-    
-    # Check for multi-vendor split shipments
-    if integration.platform_type == "multi_vendor" and integration.allow_split_shipments:
-        # Group items by vendor
-        vendor_items = {}
-        for item in order_data.items:
-            vid = item.vendor_id or "default"
-            if vid not in vendor_items:
-                vendor_items[vid] = []
-            vendor_items[vid].append(item)
-        
-        # Create separate order for each vendor
-        parent_ecom_order_id = None
-        for vendor_id, items in vendor_items.items():
-            # Get vendor pickup location
-            pickup_address = order_data.pickup_address
-            pickup_city = order_data.pickup_city
-            pickup_state = order_data.pickup_state
-            
-            if vendor_id != "default":
-                vendor_result = await db.execute(
-                    select(EcommerceVendor).where(and_(
-                        EcommerceVendor.integration_id == integration.id,
-                        EcommerceVendor.vendor_id == vendor_id
-                    ))
-                )
-                vendor = vendor_result.scalar_one_or_none()
-                if vendor:
-                    pickup_address = vendor.pickup_address or pickup_address
-                    pickup_city = vendor.pickup_city or pickup_city
-                    pickup_state = vendor.pickup_state or pickup_state
-            
-            # Create strapQ order
-            tracking_code = f"STQ{uuid.uuid4().hex[:8].upper()}"
-            
-            order = Order(
-                merchant_id=integration.user_id,
-                order_type="delivery",
-                tracking_code=tracking_code,
-                items=[{"name": i.name, "quantity": i.quantity, "unit": i.unit, 
-                       "weight_kg": i.weight_kg, "requires_refrigeration": i.requires_refrigeration}
-                      for i in items],
-                pickup_address=pickup_address,
-                pickup_city=pickup_city,
-                pickup_state=pickup_state,
-                delivery_address=order_data.delivery_address,
-                delivery_city=order_data.delivery_city,
-                delivery_state=order_data.delivery_state,
-                delivery_lat=order_data.delivery_lat,
-                delivery_lng=order_data.delivery_lng,
-                notes=f"E-commerce: {order_data.external_order_id} | Vendor: {vendor_id}" + (f"\n{order_data.notes}" if order_data.notes else ""),
-                preferred_date=order_data.preferred_date
-            )
-            
-            db.add(order)
-            await db.flush()
-            
-            # Create e-commerce order tracking
-            ecom_order = EcommerceOrder(
-                integration_id=integration.id,
-                external_order_id=order_data.external_order_id,
-                strapq_order_id=order.id,
-                parent_order_id=parent_ecom_order_id,
-                vendor_id=vendor_id if vendor_id != "default" else None,
-                customer_name=order_data.customer_name,
-                customer_phone=order_data.customer_phone,
-                customer_email=order_data.customer_email
-            )
-            db.add(ecom_order)
-            
-            if not parent_ecom_order_id:
-                await db.flush()
-                parent_ecom_order_id = ecom_order.id
-            
-            created_orders.append({
-                "order_id": order.id,
-                "tracking_code": tracking_code,
-                "vendor_id": vendor_id if vendor_id != "default" else None,
-                "items_count": len(items),
-                "pickup_city": pickup_city,
-                "delivery_city": order_data.delivery_city
-            })
-    else:
-        # Single vendor - create one order
-        tracking_code = f"STQ{uuid.uuid4().hex[:8].upper()}"
-        
-        order = Order(
-            merchant_id=integration.user_id,
+    parent_ecom_order_id = None
+    for vendor_id, items in groups.items():
+        store = None
+        if vendor_id != "default":
+            store = (await db.execute(select(Store).where(and_(
+                Store.account_id == owner.id, Store.external_id == vendor_id)))).scalar_one_or_none()
+            if store is None:
+                legacy = (await db.execute(select(EcommerceVendor).where(and_(
+                    EcommerceVendor.integration_id == integration.id,
+                    EcommerceVendor.vendor_id == vendor_id)))).scalar_one_or_none()
+                if legacy:
+                    store, _ = await upsert_store_by_external(db, owner.id, vendor_id, {
+                        "name": legacy.vendor_name, "phone": legacy.pickup_phone,
+                        "address": legacy.pickup_address, "city": legacy.pickup_city,
+                        "state": legacy.pickup_state, "lat": legacy.pickup_lat, "lng": legacy.pickup_lng,
+                    })
+
+        oc = OrderCreate(
             order_type="delivery",
-            tracking_code=tracking_code,
-            items=[{"name": i.name, "quantity": i.quantity, "unit": i.unit,
-                   "weight_kg": i.weight_kg, "requires_refrigeration": i.requires_refrigeration}
-                  for i in order_data.items],
-            pickup_address=order_data.pickup_address,
-            pickup_city=order_data.pickup_city,
-            pickup_state=order_data.pickup_state,
-            delivery_address=order_data.delivery_address,
-            delivery_city=order_data.delivery_city,
-            delivery_state=order_data.delivery_state,
-            delivery_lat=order_data.delivery_lat,
-            delivery_lng=order_data.delivery_lng,
-            notes=f"E-commerce: {order_data.external_order_id}" + (f"\n{order_data.notes}" if order_data.notes else ""),
-            preferred_date=order_data.preferred_date
+            items=[ItemModel(name=i.name, quantity=i.quantity, unit=i.unit, weight_kg=i.weight_kg) for i in items],
+            pickup_location=LocationModel(address=order_data.pickup_address, city=order_data.pickup_city,
+                                          state=order_data.pickup_state) if (order_data.pickup_address or order_data.pickup_city) else None,
+            delivery_location=LocationModel(address=order_data.delivery_address, city=order_data.delivery_city,
+                                            state=order_data.delivery_state, lat=order_data.delivery_lat,
+                                            lng=order_data.delivery_lng),
+            recipient_name=order_data.customer_name,
+            recipient_phone=order_data.customer_phone,
+            recipient_email=order_data.customer_email or None,
+            notes=order_data.notes,
+            preferred_date=order_data.preferred_date,
+            auto_dispatch=bool(integration.auto_assign),
         )
-        
-        db.add(order)
-        await db.flush()
-        
+        if store is None and oc.pickup_location is None:
+            raise HTTPException(status_code=422, detail=f"No pickup address for vendor '{vendor_id}'. Register the vendor or send pickup_address.")
+        order, result = await create_shipment(
+            db, owner, oc, source="legacy_ecommerce", dispatch=bool(integration.auto_assign), store=store,
+            external_order_id=order_data.external_order_id,
+        )
+
         ecom_order = EcommerceOrder(
             integration_id=integration.id,
             external_order_id=order_data.external_order_id,
             strapq_order_id=order.id,
+            parent_order_id=parent_ecom_order_id,
+            vendor_id=vendor_id if vendor_id != "default" else None,
             customer_name=order_data.customer_name,
             customer_phone=order_data.customer_phone,
             customer_email=order_data.customer_email
         )
         db.add(ecom_order)
-        
+        await db.flush()
+        if not parent_ecom_order_id:
+            parent_ecom_order_id = ecom_order.id
+
         created_orders.append({
             "order_id": order.id,
-            "tracking_code": tracking_code,
-            "items_count": len(order_data.items),
-            "pickup_city": order_data.pickup_city,
-            "delivery_city": order_data.delivery_city
+            "tracking_code": order.tracking_code,
+            "vendor_id": vendor_id if vendor_id != "default" else None,
+            "items_count": len(items),
+            "pickup_city": order.pickup_city,
+            "delivery_city": order.delivery_city,
+            "delivery_fee": order.delivery_fee,
+            "offered_to": len(result["new"]) if result else 0,
         })
-    
-    # Update integration stats
+
     await db.execute(
         update(EcommerceIntegration).where(EcommerceIntegration.id == integration.id)
         .values(total_orders=EcommerceIntegration.total_orders + len(created_orders))
     )
-    
     await db.commit()
-    
+
     return {
         "success": True,
         "external_order_id": order_data.external_order_id,
         "orders": created_orders,
-        "split_shipment": len(created_orders) > 1
+        "split_shipment": len(created_orders) > 1,
+        "deprecation": "Use POST /v1/shipments — see /developers",
     }
 
 
@@ -495,22 +456,20 @@ async def get_delivery_rates(
     total_weight = sum((item.weight_kg or 1) * item.quantity for item in rate_request.items)
     total_items = sum(item.quantity for item in rate_request.items)
     
+    from services.coverage import coverage_check, static_price
+    route = dict(
+        pickup_city=rate_request.pickup_city, pickup_state=rate_request.pickup_state,
+        delivery_city=rate_request.delivery_city, delivery_state=rate_request.delivery_state,
+    )
     for conn, partner in connections:
-        # Check coverage
-        covers_route = False
-        for zone in (partner.coverage_zones or []):
-            if (rate_request.pickup_city in (zone.get("origin_cities") or []) and
-                rate_request.delivery_city in (zone.get("destination_cities") or [])):
-                covers_route = True
-                break
-        
+        # Check coverage (states served, or a specific city route)
+        covers_route, _ = coverage_check(partner, strict=True, **route)
         if not covers_route:
             continue
         
         # Calculate price
         if partner.pricing_model == "static":
-            route_key = f"{rate_request.pickup_city}->{rate_request.delivery_city}"
-            price = (partner.static_rates or {}).get(route_key, 2000)
+            price = static_price(partner, **route)
         else:
             # Dynamic pricing estimate
             base_fee = partner.base_drop_fee or 1000

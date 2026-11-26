@@ -11,17 +11,21 @@ import {
     Store, Truck, User, ShieldCheck, Building2, Bike,
     CheckCircle2, MessageCircle, Warehouse
 } from 'lucide-react';
+import { businessTypeGroups } from '@/lib/businessTypes';
+import { useFeatures } from '@/hooks/usePublicConfig';
+import { apiError } from '@/lib/apiError';
+import { afterLoginPath } from '@/lib/nextPath';
 
 const ROLES = [
     {
         id: 'merchant',
         label: 'Business / Merchant',
         icon: Store,
-        description: 'Send goods, book storage, manage deliveries.',
+        description: 'Registered companies and sole proprietors / traders.',
         details: 'Create orders, track shipments, integrate your store.',
         color: 'from-blue-500 to-blue-700',
         badge: 'Most Popular',
-        requirements: 'Director name, NIN document & number',
+        requirements: 'Owner or director NIN; CAC documents if registered',
     },
     {
         id: 'provider',
@@ -41,30 +45,35 @@ const ROLES = [
         details: 'Like inDrive — accept jobs, negotiate prices, track earnings.',
         color: 'from-violet-500 to-violet-700',
         badge: null,
-        requirements: 'NIN, driver licence, vehicle details',
+        requirements: 'NIN, driver licence, selfie, vehicle details',
     },
     {
         id: 'basic',
-        label: 'Personal',
+        label: 'Personal sender',
         icon: User,
-        description: 'Receive deliveries and track packages.',
-        details: 'Minimal account — no verification needed.',
+        description: 'For yourself — not a business. Send, receive and track packages.',
+        details: 'Book a rider for anything you need moved. Selling or trading? Choose Business (sole proprietors included).',
         color: 'from-slate-500 to-slate-700',
         badge: null,
         requirements: 'Phone number only',
     },
 ];
 
-const BUSINESS_TYPES = [
-    { value: 'ecommerce', label: 'E-Commerce' },
-    { value: 'manufacturing', label: 'Manufacturing' },
-    { value: 'logistics', label: 'Logistics / 3PL' },
-    { value: 'agriculture', label: 'Agriculture' },
-    { value: 'fmcg', label: 'FMCG / Consumer Goods' },
-    { value: 'pharmaceutical', label: 'Pharmaceutical' },
-    { value: 'retail', label: 'Retail' },
-    { value: 'food_beverage', label: 'Food & Beverage' },
-    { value: 'other', label: 'Other' },
+const SERVICES = [
+    {
+        name: 'offers_transportation',
+        label: 'Transportation',
+        hint: 'Courier, last-mile, haulage — your own riders & vehicles',
+        icon: Truck,
+        tone: 'emerald',
+    },
+    {
+        name: 'offers_warehousing',
+        label: 'Storage',
+        hint: 'Warehouses, cold rooms, dark stores, fulfilment',
+        icon: Warehouse,
+        tone: 'blue',
+    },
 ];
 
 const NIGERIAN_STATES = [
@@ -87,7 +96,16 @@ const resolveRole = (roleStr) => {
 
 export default function RegisterPage() {
     const [searchParams] = useSearchParams();
-    const queryRole = resolveRole(searchParams.get('role'));
+    const features = useFeatures();
+    // Logistics providers join in launch Phase 2
+    const storageOnly = !features.providers && features.storage_listings;   // Phase 1: list storage space only
+    const roleAvailable = (id) => id !== 'provider' || features.providers || features.storage_listings;
+    const roleCard = (role) => (role.id === 'provider' && storageOnly
+        ? { ...role, label: 'Storage Owner', description: 'List your warehouse or storage space and earn rent.',
+            details: 'Businesses rent your space monthly or yearly — you receive the rent in your strapQ wallet.' }
+        : role);
+    const urlRole = resolveRole(searchParams.get('role'));
+    const queryRole = urlRole && roleAvailable(urlRole) ? urlRole : null;
     const [selectedRole, setSelectedRole] = useState(queryRole || null);
     const [step, setStep] = useState(queryRole ? 2 : 1); // Auto-advance to form if role passed in URL
     const [formData, setFormData] = useState({
@@ -97,6 +115,7 @@ export default function RegisterPage() {
         whatsapp_number: '',
         business_name: '',
         business_type: '',
+        business_structure: '',
         business_address: '',
         business_city: '',
         business_state: '',
@@ -114,6 +133,27 @@ export default function RegisterPage() {
         setFormData({ ...formData, [name]: type === 'checkbox' ? checked : value });
     };
 
+    // Business type options follow the role and (for providers) the ticked services
+    const typeGroups = useMemo(
+        () => businessTypeGroups(selectedRole, {
+            transport: formData.offers_transportation,
+            storage: formData.offers_warehousing,
+        }),
+        [selectedRole, formData.offers_transportation, formData.offers_warehousing]
+    );
+
+    const toggleService = (name) => {
+        setFormData(prev => {
+            const next = { ...prev, [name]: !prev[name] };
+            // Drop a specialty that no longer matches the services offered
+            const valid = businessTypeGroups(selectedRole, {
+                transport: next.offers_transportation,
+                storage: next.offers_warehousing,
+            }).some(g => g.options.some(o => o.value === next.business_type));
+            return valid ? next : { ...next, business_type: '' };
+        });
+    };
+
     const handleSubmit = async (e) => {
         e.preventDefault();
 
@@ -127,13 +167,18 @@ export default function RegisterPage() {
             return;
         }
 
+        if (selectedRole === 'merchant' && !formData.business_structure) {
+            toast.error('Choose your business type (sole proprietor, business name or company)');
+            return;
+        }
+
         if (selectedRole === 'provider' && !formData.business_name) {
             toast.error('Business name is required for logistics providers');
             return;
         }
 
-        if (selectedRole === 'provider' && !formData.offers_transportation && !formData.offers_warehousing) {
-            toast.error('Please select at least one service type (Transportation or Warehousing)');
+        if (selectedRole === 'provider' && !storageOnly && !formData.offers_transportation && !formData.offers_warehousing) {
+            toast.error('Tick what you offer — Transportation, Storage or both');
             return;
         }
 
@@ -150,7 +195,12 @@ export default function RegisterPage() {
         setLoading(true);
         try {
             const { confirm_password, ...data } = formData;
-            const result = await register({ ...data, intended_role: selectedRole });
+            if (!data.business_structure) delete data.business_structure;   // personal senders & drivers
+            const result = await register({
+                ...data,
+                intended_role: selectedRole,
+                ...(selectedRole === 'provider' && storageOnly ? { offers_warehousing: true, offers_transportation: false } : {}),
+            });
             toast.success('Account created successfully!');
             // Show DVA deferred toast for drivers/providers
             if (result?.dva_setup_deferred) {
@@ -159,15 +209,23 @@ export default function RegisterPage() {
                     { duration: 6000 }
                 );
             }
-            if (selectedRole === 'driver') {
+            if (searchParams.get('next')) {
+                // e.g. accepting a team invite: continue where the user came from
+                navigate(afterLoginPath());
+            } else if (selectedRole === 'driver') {
                 navigate('/driver/onboarding');
             } else if (selectedRole === 'basic') {
                 navigate('/dashboard');
+            } else if (selectedRole === 'provider' && storageOnly) {
+                navigate('/storage/listings?welcome=1');
+            } else if (selectedRole === 'provider' && formData.offers_transportation) {
+                // Straight into a short, prefilled carrier listing (skippable)
+                navigate('/partner-onboarding?welcome=1');
             } else {
                 navigate('/verification');
             }
         } catch (error) {
-            toast.error(error.response?.data?.detail || 'Registration failed');
+            toast.error(apiError(error, 'Registration failed'));
         } finally {
             setLoading(false);
         }
@@ -213,14 +271,20 @@ export default function RegisterPage() {
                         <div className="space-y-3">
                             {ROLES.map((role) => {
                                 const Icon = role.icon;
-                                const isSelected = selectedRole === role.id;
+                                const available = roleAvailable(role.id);
+                                role = roleCard(role);
+                                const isSelected = available && selectedRole === role.id;
                                 return (
                                     <button
                                         key={role.id}
                                         type="button"
-                                        onClick={() => setSelectedRole(role.id)}
+                                        onClick={() => available && setSelectedRole(role.id)}
+                                        disabled={!available}
+                                        aria-disabled={!available}
                                         className={`w-full text-left p-4 rounded-lg border-2 transition-all duration-200 group relative
-                                            ${isSelected 
+                                            ${!available
+                                                ? 'border-dashed border-border opacity-60 cursor-not-allowed'
+                                                : isSelected 
                                                 ? 'border-primary bg-primary/5 shadow-md shadow-primary/10' 
                                                 : 'border-border hover:border-primary/30 hover:bg-muted/50'
                                             }`}
@@ -233,7 +297,9 @@ export default function RegisterPage() {
                                             <div className="flex-1 min-w-0">
                                                 <div className="flex items-center gap-2 mb-1">
                                                     <span className="font-semibold text-sm">{role.label}</span>
-                                                    {role.badge && (
+                                                    {!available ? (
+                                                        <Badge variant="outline" className="text-[10px] px-1.5 py-0">Coming soon</Badge>
+                                                    ) : role.badge && (
                                                         <Badge variant="secondary" className="text-[10px] px-1.5 py-0">
                                                             {role.badge}
                                                         </Badge>
@@ -265,7 +331,7 @@ export default function RegisterPage() {
                             className="w-full rounded-sm h-11 mt-6"
                             data-testid="register-continue-btn"
                         >
-                            Continue as {ROLES.find(r => r.id === selectedRole)?.label || '...'}
+                            Continue as {(selectedRole && roleCard(ROLES.find(r => r.id === selectedRole) || {}).label) || '...'}
                             <ArrowRight className="w-4 h-4 ml-2" />
                         </Button>
 
@@ -282,12 +348,14 @@ export default function RegisterPage() {
     }
 
     // ── Step 2: Registration Form ──
-    const roleInfo = ROLES.find(r => r.id === selectedRole);
+    const found = ROLES.find(r => r.id === selectedRole);
+    const roleInfo = found ? roleCard(found) : undefined;
     const RoleIcon = roleInfo?.icon || Package;
     const showBusinessName = selectedRole === 'merchant' || selectedRole === 'provider';
     const showPhone = selectedRole !== 'basic';
     const showBusinessType = selectedRole === 'merchant' || selectedRole === 'provider';
-    const showServiceTypes = selectedRole === 'provider';
+    // Storage-only phase: storage is implied, no transport option
+    const showServiceTypes = selectedRole === 'provider' && !storageOnly;
 
     return (
         <div className="min-h-screen flex">
@@ -380,6 +448,8 @@ export default function RegisterPage() {
                                         data-testid="register-phone-input"
                                     />
                                 </div>
+                                {/* #toggle: WhatsApp number field shows only when features.whatsapp (backend WHATSAPP_ENABLED) */}
+                                {features.whatsapp && (
                                 <div className="space-y-2">
                                     <Label htmlFor="whatsapp_number" className="flex items-center gap-1.5">
                                         <MessageCircle className="w-3.5 h-3.5 text-green-600" />
@@ -396,6 +466,7 @@ export default function RegisterPage() {
                                         data-testid="register-whatsapp-input"
                                     />
                                 </div>
+                                )}
                             </>
                         )}
 
@@ -416,9 +487,73 @@ export default function RegisterPage() {
                             </div>
                         )}
 
+                        {showServiceTypes && (
+                            <div className="space-y-2">
+                                <Label className="text-sm font-semibold">
+                                    What do you offer? * <span className="font-normal text-xs text-muted-foreground">— tick one or both</span>
+                                </Label>
+                                <div className="grid grid-cols-2 gap-3">
+                                    {SERVICES.map(({ name, label, hint, icon: Icon, tone }) => {
+                                        const on = formData[name];
+                                        return (
+                                            <label
+                                                key={name}
+                                                className={`relative cursor-pointer rounded-lg border-2 p-3 transition-all duration-200 select-none
+                                                    ${on
+                                                        ? (tone === 'emerald' ? 'border-emerald-500 bg-emerald-50 dark:bg-emerald-950/30' : 'border-blue-500 bg-blue-50 dark:bg-blue-950/30') + ' shadow-sm scale-[1.02]'
+                                                        : 'border-border hover:border-primary/30 hover:bg-muted/50'}`}
+                                            >
+                                                <input
+                                                    type="checkbox"
+                                                    name={name}
+                                                    checked={on}
+                                                    onChange={() => toggleService(name)}
+                                                    className="sr-only"
+                                                    data-testid={name === 'offers_transportation' ? 'register-transport-checkbox' : 'register-warehouse-checkbox'}
+                                                />
+                                                {on && <CheckCircle2 className={`absolute top-2 right-2 w-4 h-4 ${tone === 'emerald' ? 'text-emerald-600' : 'text-blue-600'}`} />}
+                                                <Icon className={`w-6 h-6 mb-2 transition-transform ${on ? 'scale-110' : ''} ${tone === 'emerald' ? 'text-emerald-600' : 'text-blue-600'}`} />
+                                                <div className="text-sm font-semibold">{label}</div>
+                                                <p className="text-[11px] leading-snug text-muted-foreground mt-0.5">{hint}</p>
+                                            </label>
+                                        );
+                                    })}
+                                </div>
+                                {formData.offers_transportation && (
+                                    <p className="text-xs text-emerald-700 dark:text-emerald-400 flex items-center gap-1">
+                                        <Truck className="w-3 h-3" /> Next you&apos;ll set up your carrier listing so merchants can book you.
+                                    </p>
+                                )}
+                            </div>
+                        )}
+
                         {showBusinessType && (
                             <div className="space-y-2">
-                                <Label htmlFor="business_type">Business Type</Label>
+                                <Label htmlFor="business_structure">Business type {selectedRole === 'merchant' ? '*' : ''}</Label>
+                                <select
+                                    id="business_structure"
+                                    name="business_structure"
+                                    value={formData.business_structure}
+                                    onChange={handleChange}
+                                    className="flex h-11 w-full rounded-sm border border-input bg-background px-3 py-2 text-sm"
+                                    data-testid="register-business-structure"
+                                >
+                                    <option value="">Select...</option>
+                                    <option value="sole_proprietor">Sole proprietor / trader (not registered with CAC)</option>
+                                    <option value="business_name">Registered business name (BN)</option>
+                                    <option value="limited_company">Limited company (RC)</option>
+                                    <option value="partnership">Partnership</option>
+                                    <option value="ngo">NGO / association</option>
+                                </select>
+                                <p className="text-xs text-muted-foreground">Decides what we ask for at verification: owner's NIN for sole proprietors, plus CAC documents for registered businesses.</p>
+                            </div>
+                        )}
+
+                        {showBusinessType && typeGroups.length > 0 && (
+                            <div className="space-y-2">
+                                <Label htmlFor="business_type">
+                                    {selectedRole === 'provider' ? 'Specialty' : 'Industry'}
+                                </Label>
                                 <select
                                     id="business_type"
                                     name="business_type"
@@ -427,49 +562,16 @@ export default function RegisterPage() {
                                     className="flex h-11 w-full rounded-sm border border-input bg-background px-3 py-2 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
                                     data-testid="register-business-type"
                                 >
-                                    <option value="">Select type...</option>
-                                    {BUSINESS_TYPES.map(bt => (
-                                        <option key={bt.value} value={bt.value}>{bt.label}</option>
-                                    ))}
+                                    <option value="">Select...</option>
+                                    {typeGroups.map(({ group, options }) => {
+                                        const items = options.map(bt => (
+                                            <option key={bt.value} value={bt.value}>{bt.label}</option>
+                                        ));
+                                        return group
+                                            ? <optgroup key={group} label={group}>{items}</optgroup>
+                                            : items;
+                                    })}
                                 </select>
-                            </div>
-                        )}
-
-                        {showServiceTypes && (
-                            <div className="space-y-3 p-4 bg-muted/50 rounded-lg border">
-                                <Label className="text-sm font-semibold">What services do you offer? *</Label>
-                                <div className="space-y-2">
-                                    <label className="flex items-center gap-3 cursor-pointer p-2 rounded-md hover:bg-background transition-colors">
-                                        <input
-                                            type="checkbox"
-                                            name="offers_transportation"
-                                            checked={formData.offers_transportation}
-                                            onChange={handleChange}
-                                            className="w-4 h-4 rounded border-input accent-primary"
-                                            data-testid="register-transport-checkbox"
-                                        />
-                                        <Truck className="w-4 h-4 text-emerald-600" />
-                                        <div>
-                                            <span className="text-sm font-medium">Transportation</span>
-                                            <p className="text-xs text-muted-foreground">Fleet delivery, courier, last-mile</p>
-                                        </div>
-                                    </label>
-                                    <label className="flex items-center gap-3 cursor-pointer p-2 rounded-md hover:bg-background transition-colors">
-                                        <input
-                                            type="checkbox"
-                                            name="offers_warehousing"
-                                            checked={formData.offers_warehousing}
-                                            onChange={handleChange}
-                                            className="w-4 h-4 rounded border-input accent-primary"
-                                            data-testid="register-warehouse-checkbox"
-                                        />
-                                        <Warehouse className="w-4 h-4 text-blue-600" />
-                                        <div>
-                                            <span className="text-sm font-medium">Warehousing / Storage</span>
-                                            <p className="text-xs text-muted-foreground">Warehouses, dark stores, fulfillment centres, cold storage</p>
-                                        </div>
-                                    </label>
-                                </div>
                             </div>
                         )}
 

@@ -7,6 +7,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import relationship
 from database import Base
+from services.field_crypto import EncryptedString
 import enum
 
 # Money is stored exactly (NUMERIC) so balances/sums never drift. asdecimal=False keeps
@@ -159,7 +160,7 @@ class User(Base):
     driver_type = Column(String(20), default="independent")  # independent | managed
     company_id = Column(String(36), ForeignKey('users.id'), nullable=True)  # for managed drivers
     verification_status = Column(String(20), default="pending")  # pending|under_review|verified|rejected|suspended
-    licence_number = Column(String(100), nullable=True)
+    licence_number = Column(EncryptedString(512), nullable=True)   # encrypted at rest (services/field_crypto.py)
     driver_licence_verified = Column(Boolean, default=False)
     identity_verified = Column(Boolean, default=False)
     guarantor_verified = Column(Boolean, default=False)  # NIN / guarantor check
@@ -170,6 +171,7 @@ class User(Base):
     vehicle_size_class = Column(String(20), nullable=True)    # micro|mini|medium|large|x_large|xx_large (services/vehicle_class.py)
     vehicle_wheels = Column(Integer, nullable=True)           # 2, 3, 4, 6, 10, 12, 14, 18, 22
     vehicle_seats = Column(Integer, nullable=True)            # Passenger seats (required for buses)
+    vehicle_fuel_type = Column(String(20), nullable=True)     # petrol | diesel | cng | electric | hybrid | other | none
     vehicle_plate = Column(String(50), nullable=True)         # License plate number
     vehicle_make = Column(String(100), nullable=True)         # e.g. Toyota, Honda, Bajaj
     vehicle_model_name = Column(String(100), nullable=True)   # e.g. Corolla, Hilux, Boxer
@@ -181,12 +183,23 @@ class User(Base):
 
     # ── IDENTITY VERIFICATION DOCUMENTS (admin-reviewed) ──
     director_name = Column(String(255), nullable=True)       # Director/owner name (merchants & providers)
-    nin_number = Column(String(20), nullable=True)           # National Identity Number
+    nin_number = Column(EncryptedString(512), nullable=True)   # National Identity Number — encrypted at rest
     nin_doc_url = Column(String(500), nullable=True)         # Uploaded NIN document image
     cac_number = Column(String(50), nullable=True)           # CAC registration number
     selfie_photo_url = Column(String(500), nullable=True)    # Captured selfie image
     selfie_verified_at = Column(DateTime(timezone=True), nullable=True)
     selfie_liveness_passed = Column(Boolean, default=False)  # On-device liveness check result
+    # KYC v2 (services/kyc.py): profile + extra documents; photos carry their capture source in the key
+    kyc_profile = Column(String(30), nullable=True)            # business_registered | driver | provider_unregistered …
+    business_registered = Column(Boolean, nullable=True)       # registered with CAC (merchants & providers)
+    business_structure = Column(String(30), nullable=True)     # sole_proprietor | business_name | limited_company | partnership | ngo
+    legal_first_name = Column(String(100), nullable=True)      # as on NIN (drivers — wallet account name)
+    legal_last_name = Column(String(100), nullable=True)
+    nin_doc_back_url = Column(String(500), nullable=True)      # NIN card back
+    cac_doc_url = Column(String(500), nullable=True)           # CAC certificate / registration document
+    vehicle_reg_doc_url = Column(String(500), nullable=True)   # vehicle registration / proof of ownership
+    bvn = Column(EncryptedString(512), nullable=True)          # optional, drivers — Paystack identity check
+    kyc_checklist = Column(JSON, nullable=True)                # what the approving admin confirmed
 
     # Verification review tracking (admin workflow)
     verification_submitted_at = Column(DateTime(timezone=True), nullable=True)
@@ -199,6 +212,10 @@ class User(Base):
     fleet_id = Column(String(20), nullable=True)                # Display ID within fleet (e.g., "DRV-001")
     invitation_token = Column(String(64), nullable=True)        # Email invite token
     invitation_accepted = Column(Boolean, default=False)
+    # Fleet-system (FMS) sync: the company's own ID for this driver (unique per company_id).
+    # fms_only drivers have no strapQ app login; their company's FMS dispatches them via /v1.
+    external_id = Column(String(100), nullable=True, index=True)
+    fms_only = Column(Boolean, default=False)
 
     # ── DRIVER AVAILABILITY (real-time) ──
     driver_status = Column(String(20), default="offline")  # online | busy | away | offline
@@ -209,6 +226,9 @@ class User(Base):
     current_city_key = Column(String(100), nullable=True, index=True)  # Normalised city used for matching
     total_trips = Column(Integer, default=0)                # Lifetime completed trip count
     total_distance_km = Column(Float, default=0.0)          # Lifetime distance driven
+    # How many accepted-but-unfinished orders the driver is willing to carry at once
+    # (1-5). Managed drivers are further capped by their company's max_orders_per_driver.
+    max_active_orders = Column(Integer, default=1)
     
     # Ratings
     rating = Column(Float, default=0.0)
@@ -235,7 +255,7 @@ class User(Base):
 
     # Personal bank account for withdrawals (separate from DVA)
     bank_name = Column(String(100), nullable=True)
-    bank_account_number = Column(String(20), nullable=True)
+    bank_account_number = Column(EncryptedString(512), nullable=True)   # encrypted at rest
     bank_account_name = Column(String(255), nullable=True)
     bank_code = Column(String(10), nullable=True)              # Paystack bank code
     paystack_recipient_code = Column(String(50), nullable=True)  # For Transfer API
@@ -303,7 +323,8 @@ class Asset(Base):
     # Pricing
     price_per_km = Column(MONEY, nullable=True)     # For vehicles
     price_per_day = Column(MONEY, nullable=True)    # For storage (daily)
-    price_per_slot = Column(MONEY, nullable=True)   # Per slot pricing
+    price_per_slot = Column(MONEY, nullable=True)   # Per slot pricing (storage listings: per m² per month)
+    price_per_month = Column(MONEY, nullable=True)  # Storage listings: whole space per month
     
     # Features
     features = Column(JSON, default=[])  # e.g., ["refrigerated", "gps_tracking"]
@@ -338,6 +359,13 @@ class Asset(Base):
 
     # Photos / media (list of URLs)
     photos = Column(JSON, default=[])                  # Asset photos for marketplace
+    # Storage listings (camera-only photos, outside + inside), storage zones, facilities, access
+    fuel_type = Column(String(20), nullable=True)      # vehicles: petrol | diesel | cng | electric | hybrid | other | none
+    photos_outside = Column(JSON, nullable=True)
+    photos_inside = Column(JSON, nullable=True)
+    storage_types = Column(JSON, nullable=True)        # dry | cold | climate_controlled | hazmat (several)
+    facilities = Column(JSON, nullable=True)           # cctv, security_24_7, perimeter_fencing, …
+    vehicle_access = Column(JSON, nullable=True)       # vehicle types that can reach the site
     video_url = Column(String(500), nullable=True)     # Virtual tour / walkthrough
 
     # IoT device config for cold storage
@@ -400,11 +428,23 @@ class Order(Base):
     # Vehicle requirements for matching (optional): minimum size class and seats
     vehicle_size = Column(String(20), nullable=True)   # micro..xx_large — vehicle must be at least this size
     min_seats = Column(Integer, nullable=True)         # e.g. passenger/bus jobs
+    vehicle_type = Column(String(50), nullable=True)   # e.g. tricycle — only this type (or its synonyms) is offered
+    # Multi-select: any of these types (and synonyms) may take the job. vehicle_type = first one.
+    vehicle_types = Column(JSON, nullable=True)
+
+    # Commerce / API origin (services/shipment_service.py)
+    source = Column(String(20), nullable=True, default="web")   # web | api | bulk | legacy_ecommerce | legacy_external
+    store_id = Column(String(36), ForeignKey('stores.id', ondelete='SET NULL'), nullable=True, index=True)
+    external_order_id = Column(String(100), nullable=True, index=True)   # merchant's own order ref (e.g. JUM-123)
+    meta = Column(JSON, nullable=True)                 # free-form merchant metadata echoed in API + webhooks
     
     # Assignment
     assigned_assets = Column(JSON, default=[])            # Array of asset IDs
     assigned_partner_id = Column(String(36), nullable=True)   # Logistics partner
     assigned_driver_id = Column(String(36), ForeignKey('users.id'), nullable=True)  # Specific driver/rider
+    # True = keep offering to drivers automatically (re-dispatch cycle + background
+    # search) until one accepts. The merchant can switch it off per order.
+    auto_dispatch = Column(Boolean, default=False)
     
     # Tracking timeline events: [{status, timestamp, actor, note}]
     timeline_events = Column(JSON, default=[])
@@ -442,6 +482,11 @@ class Order(Base):
 
     # Off-platform delivery (recipient not on app)
     off_platform_recipient_name  = Column(String(255), nullable=True)
+    # Who receives it: the sender themselves, or an off-platform recipient with a tracker link
+    recipient_is_sender = Column(Boolean, nullable=True)
+    recipient_track_token = Column(String(64), nullable=True, unique=True, index=True)  # /r/{token}
+    recipient_track_attempts = Column(Integer, nullable=True, default=0)                # wrong last-4 tries
+    recipient_track_locked_until = Column(DateTime(timezone=True), nullable=True)
     off_platform_recipient_phone = Column(String(30), nullable=True)
     off_platform_confirmed       = Column(Boolean, default=False)
     off_platform_confirmed_at    = Column(DateTime(timezone=True), nullable=True)
@@ -567,7 +612,8 @@ class LogisticsPartner(Base):
     is_active = Column(Boolean, default=True)
     
     # Coverage zones
-    coverage_zones = Column(JSON, default=[])  # [{"origin": ["Agege", "Ikeja"], "destination": ["Lekki", "VI"]}]
+    coverage_states = Column(JSON, default=[])  # ["Lagos", "Ogun", "FCT"] — primary service area (see services/coverage.py)
+    coverage_zones = Column(JSON, default=[])  # optional city routes: [{"origin_cities": ["Agege", "Ikeja"], "destination_cities": ["Lekki", "VI"]}]
     
     # Pricing model
     pricing_model = Column(String(20), default="static")  # static / dynamic
@@ -583,6 +629,14 @@ class LogisticsPartner(Base):
     # Capacity
     max_concurrent_jobs = Column(Integer, default=10)
     current_active_jobs = Column(Integer, default=0)
+
+    # Dispatch settings for the company's own drivers
+    allow_driver_negotiation = Column(Boolean, default=True)   # drivers may counter the rate-card price
+    negotiation_max_markup_pct = Column(Integer, default=30)   # counter capped at rate card + this %
+    max_orders_per_driver = Column(Integer, default=3)         # cap on concurrent orders per driver
+    # strapq_app: offer jobs to drivers in the app | own_system: send jobs to the company's FMS (webhook)
+    # hybrid: both at once, first claim wins. See services/fms.py.
+    dispatch_mode = Column(String(20), default="strapq_app")
     
     # Stats
     completed_jobs = Column(Integer, default=0)
@@ -793,6 +847,42 @@ class EcommerceIntegration(Base):
     
     created_at = Column(DateTime(timezone=True), default=utc_now)
     updated_at = Column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+
+
+class Store(Base):
+    """
+    A pickup location / sub-vendor belonging to an account.
+
+    Single-vendor merchants may have zero or one store (or several branches).
+    Multi-vendor marketplaces (Jumia / Konga style) register each vendor as a
+    store, keyed by their own `external_id`, and send `store_id` (or the
+    external id) on each shipment so pickup details are filled in automatically.
+    """
+    __tablename__ = 'stores'
+
+    id = Column(String(36), primary_key=True, default=generate_uuid)
+    account_id = Column(String(36), ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True)
+    external_id = Column(String(100), nullable=True)   # marketplace's own vendor/store id
+
+    name = Column(String(200), nullable=False)
+    contact_name = Column(String(200), nullable=True)
+    phone = Column(String(30), nullable=True)
+    email = Column(String(255), nullable=True)
+
+    pickup_address = Column(String(500), nullable=True)
+    pickup_city = Column(String(100), nullable=True)
+    pickup_state = Column(String(100), nullable=True)
+    pickup_lat = Column(Float, nullable=True)
+    pickup_lng = Column(Float, nullable=True)
+
+    is_default = Column(Boolean, default=False)
+    status = Column(String(20), default="active")     # active | inactive
+    created_at = Column(DateTime(timezone=True), default=utc_now)
+    updated_at = Column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+
+    __table_args__ = (
+        UniqueConstraint('account_id', 'external_id', name='uq_store_account_external'),
+    )
 
 
 class EcommerceVendor(Base):
@@ -1010,6 +1100,21 @@ class DeliveryCode(Base):
     used_at           = Column(DateTime(timezone=True), nullable=True)
     revoked_at        = Column(DateTime(timezone=True), nullable=True)   # superseded by a reissue
     created_at        = Column(DateTime(timezone=True), default=utc_now)
+
+
+# ==================== IN-APP NOTIFICATIONS ====================
+
+class Notification(Base):
+    """In-app inbox entry. Written by `notify_user` alongside (optional) web push."""
+    __tablename__ = 'notifications'
+
+    id         = Column(String(36), primary_key=True, default=generate_uuid)
+    user_id    = Column(String(36), ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True)
+    title      = Column(String(200), nullable=False)
+    body       = Column(Text, nullable=True)
+    link       = Column(String(500), nullable=True)
+    read_at    = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utc_now, index=True)
 
 
 # ==================== ASSET VETTING DOCUMENTS ====================
@@ -1317,3 +1422,176 @@ class WebhookDeliveryLog(Base):
         Index('idx_webhook_log_sub', 'subscription_id', 'created_at'),
     )
 
+
+# ==================== TEAM MEMBERS & CUSTOM ROLES ====================
+
+class BusinessRole(Base):
+    """
+    A named permission set defined by a business owner (merchant or individual
+    account), e.g. "Agent" = [orders:view, orders:create, drivers:view].
+    Permission keys live in services.permissions.PERMISSIONS. is_system marks the
+    preset roles seeded for every owner (Manager / Agent / Dispatcher / Finance).
+    """
+    __tablename__ = 'business_roles'
+
+    id = Column(String(36), primary_key=True, default=generate_uuid)
+    owner_id = Column(String(36), ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True)
+    name = Column(String(80), nullable=False)
+    description = Column(String(255), nullable=True)
+    permissions = Column(JSON, default=list)
+    is_system = Column(Boolean, default=False)
+    created_at = Column(DateTime(timezone=True), default=utc_now)
+
+    __table_args__ = (
+        UniqueConstraint('owner_id', 'name', name='uq_business_role_owner_name'),
+    )
+
+
+class BusinessMember(Base):
+    """
+    A team member of a business. Created as 'pending' with an invite token;
+    member_user_id is set when the invite is accepted. Members act for the owner
+    via the X-Act-As header with the permissions of their role.
+    """
+    __tablename__ = 'business_members'
+
+    id = Column(String(36), primary_key=True, default=generate_uuid)
+    owner_id = Column(String(36), ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True)
+    member_user_id = Column(String(36), ForeignKey('users.id', ondelete='CASCADE'), nullable=True, index=True)
+    role_id = Column(String(36), ForeignKey('business_roles.id'), nullable=False, index=True)
+    invite_email = Column(String(255), nullable=True)
+    invite_token = Column(String(64), nullable=True, unique=True)
+    status = Column(String(20), default="pending", nullable=False)   # pending | active | revoked
+    label = Column(String(120), nullable=True)                       # e.g. "Ikeja front desk"
+    invited_by = Column(String(36), nullable=True)
+    invited_at = Column(DateTime(timezone=True), default=utc_now)
+    accepted_at = Column(DateTime(timezone=True), nullable=True)
+    revoked_at = Column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint('owner_id', 'member_user_id', name='uq_business_member_owner_user'),
+        Index('idx_business_member_user_status', 'member_user_id', 'status'),
+    )
+
+
+# ==================== STORAGE LISTINGS (Phase 1: list + request) ====================
+
+class StorageRequest(Base):
+    """
+    A business asking a storage owner for space in one of their listings.
+    The owner accepts or declines; accepting reveals both parties' contacts and
+    may require the listing's monthly subscription (see services.storage_billing).
+    Payment for the space itself is agreed off-platform in Phase 1.
+    """
+    __tablename__ = 'storage_requests'
+
+    id = Column(String(36), primary_key=True, default=generate_uuid)
+    asset_id = Column(String(36), ForeignKey('assets.id', ondelete='CASCADE'), nullable=False, index=True)
+    owner_id = Column(String(36), ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True)
+    requester_id = Column(String(36), ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True)
+
+    space_sqm = Column(Float, nullable=True)            # floor space wanted (m²); None = whole space
+    start_date = Column(Date, nullable=True)
+    duration_months = Column(Integer, nullable=True)
+    goods_description = Column(String(500), nullable=False)
+    notes = Column(Text, nullable=True)
+    contact_phone = Column(String(30), nullable=True)
+
+    # pending → accepted (owner said yes, awaiting renter payment) → active (paid; contacts shared)
+    #         → expired (paid period ended, not renewed) | declined | cancelled
+    status = Column(String(20), default="pending", nullable=False, index=True)
+    decline_reason = Column(String(255), nullable=True)
+    charged_amount = Column(MONEY, nullable=True)       # owner subscription charged when accepting (legacy, 0 = free)
+
+    # Rent paid through strapQ (services/storage_rent.py): renter pays rent + platform fee from wallet
+    billing_period = Column(String(10), default="monthly")   # monthly | yearly
+    rent_per_period = Column(MONEY, nullable=True)           # fixed when the owner accepts
+    platform_fee_rate = Column(RATE, nullable=True)          # e.g. 0.0300 (3%, paid by the renter)
+    paid_until = Column(DateTime(timezone=True), nullable=True)
+    total_rent_paid = Column(MONEY, default=0)               # credited to the owner
+    total_fees_paid = Column(MONEY, default=0)               # strapQ revenue
+    last_paid_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utc_now)
+    responded_at = Column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        Index('idx_storage_request_owner_status', 'owner_id', 'status'),
+    )
+
+
+class StorageSubscription(Base):
+    """
+    Billing state of one storage listing. Listing is free; the first accepted
+    customer is free; afterwards accepting a customer needs an active paid month
+    (₦5,000 warehouse-class / ₦2,000 smaller spaces, from the owner's wallet).
+    """
+    __tablename__ = 'storage_subscriptions'
+
+    id = Column(String(36), primary_key=True, default=generate_uuid)
+    asset_id = Column(String(36), ForeignKey('assets.id', ondelete='CASCADE'), nullable=False, unique=True)
+    owner_id = Column(String(36), ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True)
+    first_customer_at = Column(DateTime(timezone=True), nullable=True)
+    free_until = Column(DateTime(timezone=True), nullable=True)
+    paid_until = Column(DateTime(timezone=True), nullable=True)
+    last_fee = Column(MONEY, nullable=True)
+    last_paid_at = Column(DateTime(timezone=True), nullable=True)
+    total_paid = Column(MONEY, default=0)
+    created_at = Column(DateTime(timezone=True), default=utc_now)
+    updated_at = Column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+
+
+# Expanding-radius driver search: bounding-box pre-filter on online drivers' positions
+# (services/matching.search_drivers). Created in Postgres by migration c3e4f5a6b7d8.
+Index("ix_users_driver_geo", User.driver_status, User.current_lat, User.current_lng)
+
+
+class AdminAuditLog(Base):
+    """Every strapQ-admin action (KYC views/decisions, listing reviews, admin changes, issue handling)."""
+    __tablename__ = "admin_audit_logs"
+
+    id = Column(String(36), primary_key=True, default=generate_uuid)
+    actor_id = Column(String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    actor_email = Column(String(255), nullable=True)
+    action = Column(String(60), nullable=False, index=True)       # kyc.approve, kyc.view, admin.add, issue.update …
+    target_type = Column(String(30), nullable=True)               # user | listing | order | issue
+    target_id = Column(String(36), nullable=True, index=True)
+    summary = Column(String(500), nullable=True)
+    meta = Column(JSON, nullable=True)
+    ip = Column(String(64), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utc_now, index=True)
+
+
+class SupportIssue(Base):
+    """A problem reported by a user (delivery, payment, account …), worked by strapQ admins."""
+    __tablename__ = "support_issues"
+
+    id = Column(String(36), primary_key=True, default=generate_uuid)
+    reference = Column(String(20), unique=True, nullable=False, index=True)    # ISS-7F3K2Q
+    reporter_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    order_id = Column(String(36), ForeignKey("orders.id", ondelete="SET NULL"), nullable=True, index=True)
+    category = Column(String(30), nullable=False, default="other")
+    subject = Column(String(200), nullable=False)
+    description = Column(Text, nullable=False)
+    status = Column(String(20), nullable=False, default="open", index=True)   # open|in_progress|waiting_on_user|resolved|closed
+    priority = Column(String(10), nullable=False, default="normal")          # low|normal|high|urgent
+    assigned_to = Column(String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    resolution = Column(Text, nullable=True)
+    attachments = Column(JSON, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utc_now, index=True)
+    updated_at = Column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+    last_activity_at = Column(DateTime(timezone=True), default=utc_now)
+    resolved_at = Column(DateTime(timezone=True), nullable=True)
+    closed_at = Column(DateTime(timezone=True), nullable=True)
+
+
+class SupportIssueMessage(Base):
+    __tablename__ = "support_issue_messages"
+
+    id = Column(String(36), primary_key=True, default=generate_uuid)
+    issue_id = Column(String(36), ForeignKey("support_issues.id", ondelete="CASCADE"), nullable=False, index=True)
+    author_id = Column(String(36), ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    from_admin = Column(Boolean, default=False)
+    internal = Column(Boolean, default=False)       # admin-only note, never shown to the reporter
+    body = Column(Text, nullable=False)
+    attachments = Column(JSON, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utc_now)

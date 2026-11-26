@@ -38,8 +38,9 @@ export function useUpload() {
    * @param {File} file
    * @param {'image'|'document'|'video'} type
    * @param {string} category - photos, logos, vehicles, nin, licences, cac, selfies, vehicle_papers, ...
+   * @param {'camera'|'upload'} capture - 'camera' only for frames from <CameraCapture> (camera-only fields)
    */
-  const upload = useCallback(async (file, type = 'image', category = 'photos') => {
+  const upload = useCallback(async (file, type = 'image', category = 'photos', capture = 'upload') => {
     setUploading(true);
     setProgress(0);
     setError(null);
@@ -48,6 +49,7 @@ export function useUpload() {
       const formData = new FormData();
       formData.append('file', file);
       formData.append('category', category);
+      formData.append('capture', capture);
 
       const response = await axios.post(`${API}/uploads/${type}`, formData, {
         headers: { 'Content-Type': 'multipart/form-data' },

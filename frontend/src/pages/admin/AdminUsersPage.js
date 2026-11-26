@@ -28,7 +28,7 @@ const ROLE_BADGES = {
     merchant: { label: 'Merchant', className: 'bg-primary/10 text-primary hover:bg-primary/10' },
     provider: { label: 'Provider', className: 'bg-emerald-100 text-emerald-700 hover:bg-emerald-100' },
     driver: { label: 'Driver', className: 'bg-amber-100 text-amber-700 hover:bg-amber-100' },
-    basic: { label: 'Basic', className: 'bg-slate-100 text-slate-600 hover:bg-slate-100' },
+    basic: { label: 'Personal sender', className: 'bg-slate-100 text-slate-600 hover:bg-slate-100' },
     admin: { label: 'Admin', className: 'bg-purple-100 text-purple-700 hover:bg-purple-100' },
 };
 

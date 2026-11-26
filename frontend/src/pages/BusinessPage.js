@@ -280,14 +280,48 @@ export default function BusinessPage() {
                             <p className="text-xs text-muted-foreground">Storage available</p>
                         </div>
                     )}
-                    {business.coverage_zones?.length > 0 && (
+                    {(business.coverage_states?.length > 0 || business.coverage_zones?.length > 0) && (
                         <div className="bg-background border rounded-xl p-4 text-center">
                             <MapPin className="w-6 h-6 mx-auto mb-2 text-orange-500" />
-                            <p className="text-2xl font-bold">{business.coverage_zones.length}</p>
-                            <p className="text-xs text-muted-foreground">Coverage Zones</p>
+                            <p className="text-2xl font-bold">
+                                {business.coverage_states?.length === 37 ? 'All' : (business.coverage_states?.length || business.coverage_zones.length)}
+                            </p>
+                            <p className="text-xs text-muted-foreground">
+                                {business.coverage_states?.length > 0 ? 'States served' : 'Routes'}
+                            </p>
                         </div>
                     )}
                 </div>
+
+                {/* Where they deliver */}
+                {(business.coverage_states?.length > 0 || business.coverage_zones?.length > 0) && (
+                    <div className="mb-8" data-testid="biz-coverage">
+                        <h2 className="font-heading font-bold text-xl mb-4 flex items-center gap-2">
+                            <MapPin className="w-5 h-5" />
+                            Where we deliver
+                        </h2>
+                        {business.coverage_states?.length > 0 && (
+                            <div className="flex flex-wrap gap-2 mb-3">
+                                {business.coverage_states.length === 37 ? (
+                                    <Badge className="text-sm px-3 py-1">Nationwide · all 36 states + FCT</Badge>
+                                ) : business.coverage_states.map(s => (
+                                    <Badge key={s} variant="secondary" className="text-sm px-3 py-1 rounded-full">{s}</Badge>
+                                ))}
+                            </div>
+                        )}
+                        {business.coverage_zones?.length > 0 && (
+                            <div className="space-y-2">
+                                {business.coverage_zones.map((z, i) => (
+                                    <div key={i} className="flex items-center gap-2 text-sm text-muted-foreground">
+                                        <span>{(z.origin_cities || z.origin || []).join(', ')}</span>
+                                        <ArrowRight className="w-3 h-3" />
+                                        <span>{(z.destination_cities || z.destination || []).join(', ')}</span>
+                                    </div>
+                                ))}
+                            </div>
+                        )}
+                    </div>
+                )}
 
                 {/* Assets Breakdown */}
                 {business.assets_summary && Object.keys(business.assets_summary).length > 0 && (
@@ -337,17 +371,20 @@ export default function BusinessPage() {
                                                 )}
                                                 {s.vehicle_type && <Badge variant="outline" className="text-xs">{s.vehicle_type}</Badge>}
                                             </div>
+                                            {s.next_departure && (
+                                                <p className="text-xs text-emerald-700 mt-1.5 font-medium">
+                                                    Next departure: {new Date(`${s.next_departure}T00:00:00`).toLocaleDateString('en-NG', { weekday: 'short', day: 'numeric', month: 'short' })}
+                                                </p>
+                                            )}
                                         </div>
                                         <div className="text-right">
                                             <p className="font-bold text-lg text-primary">{formatPrice(s.price_per_slot)}</p>
                                             <p className="text-xs text-muted-foreground">per slot • {s.total_slots} total</p>
-                                            {user && (
-                                                <Link to="/schedules">
-                                                    <Button size="sm" className="mt-2">
-                                                        Book <ArrowRight className="w-3 h-3 ml-1" />
-                                                    </Button>
-                                                </Link>
-                                            )}
+                                            <Link to="/schedules">
+                                                <Button size="sm" className="mt-2">
+                                                    Book <ArrowRight className="w-3 h-3 ml-1" />
+                                                </Button>
+                                            </Link>
                                         </div>
                                     </div>
                                 </div>

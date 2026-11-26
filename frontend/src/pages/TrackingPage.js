@@ -5,6 +5,7 @@ import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { HandoverPanel } from '@/components/handover/HandoverPanel';
+import { LiveOrderPanel } from '@/components/orders/LiveOrderPanel';
 import { useAuth } from '@/contexts/AuthContext';
 import { 
     Package, 
@@ -67,13 +68,18 @@ const phaseConfig = {
     }
 };
 
+const DEFAULT_POLL_MS = 20000;
+const MIN_POLL_S = 10;
+const MAX_POLL_S = 30;
+const CLOSED_STATUSES = ['delivered', 'completed', 'cancelled'];
+
 export default function TrackingPage() {
     const { trackingCode } = useParams();
     const { user } = useAuth();
     const [tracking, setTracking] = useState(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState(null);
-    const [pollInterval, setPollInterval] = useState(30000); // Default 30s
+    const [pollInterval, setPollInterval] = useState(DEFAULT_POLL_MS); // Default 20s
     const pollTimerRef = useRef(null);
     const [lastUpdate, setLastUpdate] = useState(null);
 
@@ -83,8 +89,9 @@ export default function TrackingPage() {
             setTracking(response.data);
             setLastUpdate(new Date());
             
-            // Adaptive polling: update interval based on phase
-            const newInterval = (response.data.poll_interval || 30) * 1000;
+            // Adaptive polling: server suggests 15s near pickup/drop-off, clamp to 10–30s
+            const suggested = Number(response.data.poll_interval) || DEFAULT_POLL_MS / 1000;
+            const newInterval = Math.min(MAX_POLL_S, Math.max(MIN_POLL_S, suggested)) * 1000;
             if (newInterval !== pollInterval) {
                 setPollInterval(newInterval);
             }
@@ -106,18 +113,19 @@ export default function TrackingPage() {
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, []);
 
-    // Adaptive polling
+    // Adaptive polling while the order is still open; paused while the tab is hidden
     useEffect(() => {
-        // Only poll if order is in transit
-        if (tracking?.status === 'in_transit') {
-            pollTimerRef.current = setInterval(fetchTracking, pollInterval);
-            
-            return () => {
-                if (pollTimerRef.current) {
-                    clearInterval(pollTimerRef.current);
-                }
-            };
-        }
+        if (!tracking?.status || CLOSED_STATUSES.includes(tracking.status)) return undefined;
+        pollTimerRef.current = setInterval(() => {
+            if (!document.hidden) fetchTracking();
+        }, pollInterval);
+        // Catch up immediately when the user returns to the tab
+        const onVisibility = () => { if (!document.hidden) fetchTracking(); };
+        document.addEventListener('visibilitychange', onVisibility);
+        return () => {
+            if (pollTimerRef.current) clearInterval(pollTimerRef.current);
+            document.removeEventListener('visibilitychange', onVisibility);
+        };
     }, [tracking?.status, pollInterval, fetchTracking]);
 
     if (loading) {
@@ -340,6 +348,11 @@ export default function TrackingPage() {
                             </div>
                         )}
 
+                        {/* Live map, driver contact, cash/transfer choice and chat — people on the order only */}
+                        {user && tracking?.id && (
+                            <LiveOrderPanel orderId={tracking.id} onChanged={fetchTracking} />
+                        )}
+
                         {/* Secure handover (pickup count + delivery code) for logged-in parties */}
                         {user && tracking?.id && (
                             <HandoverPanel orderId={tracking.id} onChanged={fetchTracking} />
@@ -395,7 +408,7 @@ export default function TrackingPage() {
                     <p className="text-muted-foreground mb-4">
                         Need help with your order?
                     </p>
-                    <Link to="/">
+                    <Link to={user ? `/support?order=${tracking?.id || ''}` : '/login'}>
                         <Button variant="outline" className="rounded-sm">
                             Contact Support
                         </Button>
