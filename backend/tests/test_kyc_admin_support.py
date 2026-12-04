@@ -416,3 +416,50 @@ def test_live_tracking_starts_at_acceptance_toward_pickup():
             await env.db.commit()
             assert (await env.call("GET", url, env.biz)).json()["location"] is None
     run(go())
+
+
+def test_kyc_partial_rejection_and_progress_tracker():
+    """Admin can flag just 1 field to fix; approved fields stay accepted and user only fixes the flagged item."""
+    async def go():
+        async with Env() as env:
+            # 1. Unregistered business submits all required live-camera KYC items
+            f_front = ref(env.biz.id, "nin", "front")
+            f_back = ref(env.biz.id, "nin", "back")
+            f_selfie = ref(env.biz.id, "selfies", "selfie")
+            r = await env.call("POST", "/api/verification/submit", env.biz, json={
+                "registered": False, "owner_name": "Ada Okafor", "nin_number": "12345678901",
+                "nin_front": f_front, "nin_back": f_back, "selfie": f_selfie,
+            })
+            assert r.status_code == 200 and r.json()["status"] == "under_review"
+
+            # Progress tracker shows step 3 (Admin review) as current
+            st = (await env.call("GET", "/api/verification/status", env.biz)).json()
+            assert [s["state"] for s in st["steps"]] == ["done", "done", "current", "upcoming"]
+
+            # 2. Admin flags ONLY nin_back as blurry (no need to reject the whole submission)
+            r = await env.call("POST", f"/api/admin/verifications/{env.biz.id}/review", env.admin, json={
+                "action": "request_changes",
+                "flagged_fields": {"nin_back": "Blurry — retake in good light"},
+            })
+            assert r.status_code == 200 and r.json()["status"] == "changes_requested"
+
+            req = (await env.call("GET", "/api/verification/requirements", env.biz)).json()
+            assert req["flagged_fields"] == {"nin_back": "Blurry — retake in good light"}
+            assert req["field_statuses"]["nin_back"]["status"] == "needs_fix"
+            assert req["field_statuses"]["nin_front"]["status"] == "approved"
+            assert req["field_statuses"]["selfie"]["status"] == "approved"
+            assert req["steps"][1]["state"] == "action_needed"
+
+            # 3. Resubmitting without updating the flagged item is rejected (422)
+            r = await env.call("POST", "/api/verification/submit", env.biz, json={"registered": False})
+            assert r.status_code == 422
+
+            # 4. User retakes ONLY nin_back; previously approved items remain on file & accepted
+            f_back2 = ref(env.biz.id, "nin", "back2")
+            r = await env.call("POST", "/api/verification/submit", env.biz, json={
+                "registered": False, "nin_back": f_back2,
+            })
+            assert r.status_code == 200 and r.json()["status"] == "under_review"
+            detail = (await env.call("GET", f"/api/admin/verifications/{env.biz.id}", env.admin)).json()
+            assert "nin_front" in detail["approved_fields"] and detail["flagged_fields"] == {}
+    run(go())

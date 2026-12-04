@@ -95,8 +95,10 @@ class TokenResponse(BaseModel):
 
 class LocationModel(BaseModel):
     address: Optional[str] = None
+    landmark: Optional[str] = None
     city: Optional[str] = None
     state: Optional[str] = None
+    country: Optional[str] = "Nigeria"
     lat: Optional[float] = None
     lng: Optional[float] = None
 

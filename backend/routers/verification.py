@@ -38,6 +38,10 @@ async def verification_requirements(
         "registered": profile in ("business_registered", "provider_registered"),
         "fields": kyc.requirements(profile),
         "on_file": kyc.submission_view(user, profile),
+        "field_statuses": kyc.field_statuses(user, profile),
+        "flagged_fields": kyc.flagged_fields_of(user),
+        "approved_fields": kyc.approved_fields_of(user),
+        "steps": kyc.progress_steps(user, profile),
         "verification_status": user.verification_status,
         "reject_reason": user.verification_reject_reason,
     }
@@ -84,6 +88,18 @@ async def submit_verification(body: VerificationSubmit, user: User = Depends(get
     data.setdefault("nin_front", data.get("nin_doc_url"))
     data.setdefault("selfie", data.get("selfie_photo_url"))
 
+    # If the admin flagged specific fields to fix, make sure the user actually updated them
+    prev_flagged = kyc.flagged_fields_of(user) if user.verification_status == "changes_requested" else {}
+    valid_keys = {f["key"] for f in kyc.requirements(profile)}
+    labels = {f["key"]: f["label"] for f in kyc.requirements(profile)}
+    unfixed = [k for k in prev_flagged if k in valid_keys and data.get(k) in (None, "")]
+    if unfixed:
+        problems = [f"{labels.get(k, k)}: please update this flagged item ({prev_flagged[k]})" for k in unfixed]
+        raise HTTPException(status_code=422, detail={
+            "code": "verification_incomplete", "problems": problems,
+            "message": "Please fix: " + "; ".join(problems),
+        })
+
     problems = kyc.apply_submission(user, profile, data)
     if problems:
         await db.rollback()
@@ -99,10 +115,12 @@ async def submit_verification(body: VerificationSubmit, user: User = Depends(get
     if user.selfie_photo_url:
         user.selfie_verified_at = now
         user.selfie_liveness_passed = True     # captured with the in-app live camera
+    prev_approved = kyc.approved_fields_of(user)
     user.verification_status = "under_review"
     user.verification_submitted_at = now
     user.verification_reject_reason = None
-    user.kyc_checklist = None
+    # Preserve previously approved fields so the admin knows what was already checked
+    user.kyc_checklist = {"_approved": prev_approved, "_flagged": {}} if prev_approved else None
     await db.commit()
     return {
         "status": "under_review",
@@ -124,4 +142,8 @@ async def get_verification_status(user: User = Depends(get_current_user)):
         "reject_reason": user.verification_reject_reason,
         "can_submit": user.verification_status in RESUBMITTABLE and profile != "personal",
         "documents": kyc.submission_view(user, profile),
+        "field_statuses": kyc.field_statuses(user, profile),
+        "flagged_fields": kyc.flagged_fields_of(user),
+        "approved_fields": kyc.approved_fields_of(user),
+        "steps": kyc.progress_steps(user, profile),
     }

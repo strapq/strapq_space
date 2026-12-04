@@ -14,7 +14,7 @@
 #   - every view and decision is written to the admin activity log
 
 from datetime import datetime, timezone
-from typing import Optional, Dict
+from typing import Optional, Dict, List
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
@@ -55,7 +55,9 @@ def _detail(u: User) -> dict:
         **_summary(u),
         "fields": kyc.admin_view(u, profile),
         "checklist": kyc.checklist(profile),
-        "approved_checklist": u.kyc_checklist,
+        "approved_checklist": u.kyc_checklist if (u.verification_status == "verified") else None,
+        "flagged_fields": kyc.flagged_fields_of(u),
+        "approved_fields": kyc.approved_fields_of(u),
         "account_name": u.full_name,
     }
 
@@ -99,6 +101,9 @@ class VerificationReview(BaseModel):
     action: str = Field(..., pattern="^(approve|reject|request_changes|partial_approve|suspend)$")
     reject_reason: Optional[str] = Field(None, max_length=2000)
     checklist: Optional[Dict[str, bool]] = None
+    # Per-field partial rejection: {field_key: "reason to fix"} — keeps all other fields approved
+    flagged_fields: Optional[Dict[str, str]] = None
+    approved_fields: Optional[List[str]] = None
 
 
 @router.post("/api/admin/verifications/{user_id}/review")
@@ -147,12 +152,39 @@ async def admin_review_verification(
         title, msg, link = ("Verification approved ✅",
                             "Your identity has been verified. You now have full access.", "/dashboard")
     elif action in ("reject", "request_changes", "suspend"):
+        # Clean per-field flags (valid keys for this profile only)
+        profile_fields = {f["key"]: f for f in kyc.requirements(profile)}
+        clean_flagged: Dict[str, str] = {}
+        if action == "request_changes" and body.flagged_fields:
+            for k, note in body.flagged_fields.items():
+                if k in profile_fields:
+                    clean_flagged[k] = (note or "").strip() or "Please update and resubmit this item."
+        if not reason and clean_flagged:
+            reason = "Please update: " + "; ".join(
+                f"{profile_fields[k]['label']} ({n})" for k, n in clean_flagged.items()
+            )
         if not reason:
             raise HTTPException(status_code=400, detail="Tell the user what's wrong (reason is required).")
         target.verification_status = {"reject": "rejected", "request_changes": "changes_requested",
                                       "suspend": "suspended"}[action]
         target.verification_reject_reason = reason
-        target.kyc_checklist = None
+        if action == "request_changes" and clean_flagged:
+            if body.approved_fields is not None:
+                clean_approved = [k for k in body.approved_fields if k in profile_fields and k not in clean_flagged]
+            else:
+                # Every other provided field not flagged stays approved so the user doesn't re-upload it
+                clean_approved = [
+                    k for k in profile_fields
+                    if k not in clean_flagged and getattr(target, kyc.COLUMNS[k][0], None) not in (None, "")
+                ]
+            target.kyc_checklist = {
+                "_flagged": clean_flagged,
+                "_approved": clean_approved,
+                "_by": admin.id,
+                "_at": now.isoformat(),
+            }
+        else:
+            target.kyc_checklist = None
         if action == "suspend":
             target.kyc_verified = False
             target.identity_verified = False

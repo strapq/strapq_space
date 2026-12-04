@@ -295,12 +295,16 @@ def submission_view(user, profile: str) -> dict:
 
 def admin_view(user, profile: str) -> list[dict]:
     """Every field with its real value (decrypted) and a short-lived signed URL for files."""
+    flagged = flagged_fields_of(user)
+    approved = set(approved_fields_of(user))
     rows = []
     for field in requirements(profile):
         column = COLUMNS[field["key"]][0]
         value = getattr(user, column, None)
-        row = {"key": field["key"], "label": field["label"], "kind": field["kind"],
-               "required": field["required"], "capture_rule": field.get("capture")}
+        key = field["key"]
+        row = {"key": key, "label": field["label"], "kind": field["kind"],
+               "required": field["required"], "capture_rule": field.get("capture"),
+               "flagged_note": flagged.get(key), "previously_approved": key in approved}
         if field.get("capture"):
             row.update(provided=bool(value), url=storage.resolve_url(value) if value else None,
                        capture=storage.capture_source(value) if value else None,
@@ -309,3 +313,75 @@ def admin_view(user, profile: str) -> list[dict]:
             row.update(provided=bool(value), value=value)
         rows.append(row)
     return rows
+
+
+def flagged_fields_of(user) -> dict[str, str]:
+    cl = user.kyc_checklist if isinstance(user.kyc_checklist, dict) else {}
+    raw = cl.get("_flagged")
+    return {str(k): str(v) for k, v in raw.items()} if isinstance(raw, dict) else {}
+
+
+def approved_fields_of(user) -> list[str]:
+    cl = user.kyc_checklist if isinstance(user.kyc_checklist, dict) else {}
+    raw = cl.get("_approved")
+    return [str(k) for k in raw] if isinstance(raw, list) else []
+
+
+def field_statuses(user, profile: str) -> dict[str, dict]:
+    """Per-field review state so users only fix flagged items instead of starting over."""
+    flagged = flagged_fields_of(user)
+    approved = set(approved_fields_of(user))
+    vs = user.verification_status
+    out: dict[str, dict] = {}
+    for field in requirements(profile):
+        key = field["key"]
+        column = COLUMNS[key][0]
+        provided = bool(getattr(user, column, None))
+        if vs == "verified":
+            st, note = ("approved" if provided else "missing"), None
+        elif key in flagged:
+            st, note = "needs_fix", flagged[key]
+        elif key in approved and provided:
+            st, note = "approved", None
+        elif vs == "under_review" and provided:
+            st, note = "under_review", None
+        elif provided:
+            st, note = "provided", None
+        else:
+            st, note = "missing", None
+        out[key] = {"status": st, "note": note}
+    return out
+
+
+def progress_steps(user, profile: str) -> list[dict]:
+    """4-step verification progress tracker shown on /verification."""
+    vs = user.verification_status or "pending"
+    flagged_n = len(flagged_fields_of(user))
+    if vs == "verified":
+        return [
+            {"key": "account", "label": "Account created", "state": "done"},
+            {"key": "documents", "label": "Documents submitted", "state": "done"},
+            {"key": "review", "label": "Admin review", "state": "done"},
+            {"key": "verified", "label": "Verified", "state": "done"},
+        ]
+    if vs == "under_review":
+        return [
+            {"key": "account", "label": "Account created", "state": "done"},
+            {"key": "documents", "label": "Documents submitted", "state": "done"},
+            {"key": "review", "label": "Admin review", "state": "current"},
+            {"key": "verified", "label": "Verified", "state": "upcoming"},
+        ]
+    if vs in ("changes_requested", "rejected"):
+        doc_label = f"Fix {flagged_n} flagged item{'s' if flagged_n != 1 else ''}" if flagged_n else "Update documents"
+        return [
+            {"key": "account", "label": "Account created", "state": "done"},
+            {"key": "documents", "label": doc_label, "state": "action_needed"},
+            {"key": "review", "label": "Admin review", "state": "upcoming"},
+            {"key": "verified", "label": "Verified", "state": "upcoming"},
+        ]
+    return [
+        {"key": "account", "label": "Account created", "state": "done"},
+        {"key": "documents", "label": "Submit documents", "state": "current"},
+        {"key": "review", "label": "Admin review", "state": "upcoming"},
+        {"key": "verified", "label": "Verified", "state": "upcoming"},
+    ]
