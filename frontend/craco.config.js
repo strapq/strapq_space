@@ -2,6 +2,18 @@
 const path = require("path");
 require("dotenv").config();
 
+// Normalise the API origin once, before CRA bakes REACT_APP_* into the bundle: the app builds
+// URLs as `${REACT_APP_BACKEND_URL}/api/...`, so a trailing "/" or "/api" pasted into Vercel
+// produces "//api" or "/api/api" (404 / redirected preflight → CORS error).
+{
+  const raw = (process.env.REACT_APP_BACKEND_URL || "").trim().replace(/^["']|["']$/g, "");
+  const clean = raw.replace(/\/+$/, "").replace(/\/api$/i, "");
+  process.env.REACT_APP_BACKEND_URL = clean;
+  if (!clean && process.env.NODE_ENV === "production") {
+    console.warn("\n⚠️  REACT_APP_BACKEND_URL is not set — the web app will call 'undefined/api'. Set it in Vercel and redeploy.\n");
+  }
+}
+
 // Check if we're in development/preview mode (not production build)
 // Craco sets NODE_ENV=development for start, NODE_ENV=production for build
 const isDevServer = process.env.NODE_ENV !== "production";

@@ -156,8 +156,8 @@ export default function NewOrderPage() {
         order_type: 'delivery',
         items: [{ name: '', quantity: 1, unit: 'kg', requires_refrigeration: false }],
         // lat/lng stay null unless pinned via "Use my location"; the server geocodes the address
-        pickup_location: { address: '', city: '', state: '', lat: null, lng: null },
-        delivery_location: { address: '', city: '', state: '', lat: null, lng: null },
+        pickup_location: { address: '', landmark: '', city: '', state: '', country: 'Nigeria', lat: null, lng: null },
+        delivery_location: { address: '', landmark: '', city: '', state: '', country: 'Nigeria', lat: null, lng: null },
         storage_duration_days: 1,
         slots_needed: 1,
         storage_category: '',  // agricultural / non_agricultural
@@ -246,9 +246,26 @@ export default function NewOrderPage() {
         setCalculatedFee(num);
     };
 
+    // Combine street address + optional landmark so drivers always see it on web & mobile
+    const formatLocation = (loc) => {
+        const addr = (loc.address || '').trim();
+        const lm = (loc.landmark || '').trim();
+        const combined = addr && lm ? `${addr} (Landmark: ${lm})` : (addr || (lm ? `Near ${lm}` : ''));
+        return {
+            ...loc,
+            address: combined,
+            landmark: lm || null,
+            city: (loc.city || '').trim(),
+            state: loc.state || '',
+            country: 'Nigeria',
+        };
+    };
+
     // Blank recipient fields → null (the API validates email format)
     const orderPayload = () => ({
         ...formData,
+        pickup_location: formatLocation(formData.pickup_location),
+        delivery_location: formatLocation(formData.delivery_location),
         recipient_is_sender: !!formData.recipient_is_sender,
         recipient_name: formData.recipient_is_sender ? null : ((formData.recipient_name || '').trim() || null),
         recipient_phone: formData.recipient_is_sender ? null : ((formData.recipient_phone || '').trim() || null),
@@ -793,11 +810,39 @@ export default function NewOrderPage() {
                                             {formData.pickup_location.lat != null ? 'Pinned ✓' : 'Use my location'}
                                         </Button>
                                     </div>
-                                    <div className="grid grid-cols-2 gap-4">
+                                    <div className="space-y-1">
+                                        <Label>Street address *</Label>
+                                        <Input
+                                            placeholder="e.g. 14 Allen Avenue, Ikeja"
+                                            value={formData.pickup_location.address}
+                                            onChange={(e) => setFormData({
+                                                ...formData,
+                                                pickup_location: { ...formData.pickup_location, address: e.target.value, lat: null, lng: null }
+                                            })}
+                                            className="rounded-sm"
+                                            data-testid="pickup-address"
+                                        />
+                                    </div>
+                                    <div className="space-y-1">
+                                        <Label>
+                                            Landmark <span className="text-xs font-normal text-muted-foreground">(optional, recommended)</span>
+                                        </Label>
+                                        <Input
+                                            placeholder="e.g. Opposite First Bank / near Ikeja Underbridge"
+                                            value={formData.pickup_location.landmark}
+                                            onChange={(e) => setFormData({
+                                                ...formData,
+                                                pickup_location: { ...formData.pickup_location, landmark: e.target.value }
+                                            })}
+                                            className="rounded-sm"
+                                            data-testid="pickup-landmark"
+                                        />
+                                    </div>
+                                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                                         <div className="space-y-1">
-                                            <Label>City *</Label>
+                                            <Label>City / Town *</Label>
                                             <Input
-                                                placeholder="Lagos"
+                                                placeholder="e.g. Ikeja, Lekki, Wuse"
                                                 value={formData.pickup_location.city}
                                                 onChange={(e) => setFormData({
                                                     ...formData,
@@ -808,7 +853,7 @@ export default function NewOrderPage() {
                                             />
                                         </div>
                                         <div className="space-y-1">
-                                            <Label>State</Label>
+                                            <Label>State *</Label>
                                             <Select
                                                 value={formData.pickup_location.state || undefined}
                                                 onValueChange={(v) => setFormData({ ...formData, pickup_location: { ...formData.pickup_location, state: v, lat: null, lng: null } })}
@@ -819,29 +864,49 @@ export default function NewOrderPage() {
                                                 </SelectContent>
                                             </Select>
                                         </div>
-                                    </div>
-                                    <div className="space-y-1">
-                                        <Label>Address</Label>
-                                        <Input
-                                            placeholder="Full address"
-                                            value={formData.pickup_location.address}
-                                            onChange={(e) => setFormData({
-                                                ...formData,
-                                                pickup_location: { ...formData.pickup_location, address: e.target.value, lat: null, lng: null }
-                                            })}
-                                            className="rounded-sm"
-                                        />
+                                        <div className="space-y-1">
+                                            <Label>Country</Label>
+                                            <Input value="Nigeria" readOnly disabled className="rounded-sm bg-muted/50" />
+                                        </div>
                                     </div>
                                 </div>
 
                                 {(formData.order_type === 'delivery' || formData.order_type === 'bundled') && (
                                     <div className="space-y-4 pt-4 border-t">
-                                        <Label className="text-base font-medium">Delivery Location</Label>
-                                        <div className="grid grid-cols-2 gap-4">
+                                        <Label className="text-base font-medium">Destination / Delivery Location</Label>
+                                        <div className="space-y-1">
+                                            <Label>Street address *</Label>
+                                            <Input
+                                                placeholder="e.g. 22 Ahmadu Bello Way"
+                                                value={formData.delivery_location.address}
+                                                onChange={(e) => setFormData({
+                                                    ...formData,
+                                                    delivery_location: { ...formData.delivery_location, address: e.target.value, lat: null, lng: null }
+                                                })}
+                                                className="rounded-sm"
+                                                data-testid="delivery-address"
+                                            />
+                                        </div>
+                                        <div className="space-y-1">
+                                            <Label>
+                                                Landmark <span className="text-xs font-normal text-muted-foreground">(optional, recommended)</span>
+                                            </Label>
+                                            <Input
+                                                placeholder="e.g. Beside Shoprite / near Roundabout"
+                                                value={formData.delivery_location.landmark}
+                                                onChange={(e) => setFormData({
+                                                    ...formData,
+                                                    delivery_location: { ...formData.delivery_location, landmark: e.target.value }
+                                                })}
+                                                className="rounded-sm"
+                                                data-testid="delivery-landmark"
+                                            />
+                                        </div>
+                                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                                             <div className="space-y-1">
-                                                <Label>City</Label>
+                                                <Label>City / Town *</Label>
                                                 <Input
-                                                    placeholder="Kaduna"
+                                                    placeholder="e.g. Surulere, Gwarinpa"
                                                     value={formData.delivery_location.city}
                                                     onChange={(e) => setFormData({
                                                         ...formData,
@@ -852,7 +917,7 @@ export default function NewOrderPage() {
                                                 />
                                             </div>
                                             <div className="space-y-1">
-                                                <Label>State</Label>
+                                                <Label>State *</Label>
                                                 <Select
                                                     value={formData.delivery_location.state || undefined}
                                                     onValueChange={(v) => setFormData({ ...formData, delivery_location: { ...formData.delivery_location, state: v, lat: null, lng: null } })}
@@ -863,19 +928,10 @@ export default function NewOrderPage() {
                                                     </SelectContent>
                                                 </Select>
                                             </div>
-                                        </div>
-                                        <div className="space-y-1">
-                                            <Label>Address</Label>
-                                            <Input
-                                                placeholder="Full address"
-                                                value={formData.delivery_location.address}
-                                                onChange={(e) => setFormData({
-                                                    ...formData,
-                                                    delivery_location: { ...formData.delivery_location, address: e.target.value, lat: null, lng: null }
-                                                })}
-                                                className="rounded-sm"
-                                                data-testid="delivery-address"
-                                            />
+                                            <div className="space-y-1">
+                                                <Label>Country</Label>
+                                                <Input value="Nigeria" readOnly disabled className="rounded-sm bg-muted/50" />
+                                            </div>
                                         </div>
 
                                         {/* Recipient — receives the 6-digit delivery code */}

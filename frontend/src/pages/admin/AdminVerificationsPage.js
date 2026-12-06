@@ -40,10 +40,38 @@ function CaptureBadge({ capture, rule }) {
     );
 }
 
-function FieldTile({ f }) {
+function FieldTile({ f, canFlag, flaggedNote, onToggleFlag, onNoteChange }) {
+    const isFlagged = flaggedNote !== undefined;
+    const flagBar = (
+        <div className="px-3 pb-2.5 pt-1 space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+                {f.previously_approved && !isFlagged && (
+                    <span className="text-[10px] font-medium text-emerald-700 bg-emerald-100 px-1.5 py-0.5 rounded">Checked ✓</span>
+                )}
+                {canFlag && (
+                    <button
+                        type="button"
+                        onClick={() => onToggleFlag(f.key)}
+                        className={`text-[11px] font-medium px-2 py-0.5 rounded border ml-auto ${isFlagged ? 'bg-amber-100 border-amber-400 text-amber-900' : 'bg-background border-border text-muted-foreground hover:text-amber-700 hover:border-amber-300'}`}
+                    >
+                        {isFlagged ? 'Flagged to fix ✕' : 'Flag to fix'}
+                    </button>
+                )}
+            </div>
+            {isFlagged && (
+                <input
+                    type="text"
+                    value={flaggedNote}
+                    onChange={(e) => onNoteChange(f.key, e.target.value)}
+                    placeholder="What should the user fix? (e.g. blurry photo)"
+                    className="w-full text-xs px-2 py-1.5 rounded border border-amber-300 bg-white focus:outline-none focus:ring-1 focus:ring-amber-400"
+                />
+            )}
+        </div>
+    );
     if (f.url !== undefined) {
         return (
-            <div className="rounded-lg border bg-muted/30 overflow-hidden">
+            <div className={`rounded-lg border overflow-hidden ${isFlagged ? 'border-amber-400 bg-amber-50/40' : 'bg-muted/30'}`}>
                 <div className="px-3 pt-2 flex items-center justify-between gap-2">
                     <p className="text-xs text-muted-foreground">{f.label}{f.required ? '' : ' (optional)'}</p>
                     <CaptureBadge capture={f.capture} rule={f.capture_rule} />
@@ -61,15 +89,19 @@ function FieldTile({ f }) {
                 ) : (
                     <p className={`text-sm px-3 pb-3 pt-1 ${f.required ? 'text-red-600' : 'text-muted-foreground'}`}>Not provided</p>
                 )}
+                {(canFlag || f.previously_approved) && flagBar}
             </div>
         );
     }
     return (
-        <div className="bg-muted/50 rounded-lg p-3">
-            <p className="text-xs text-muted-foreground">{f.label}</p>
-            <p className={`text-sm mt-0.5 ${['nin', 'bvn', 'licence', 'cac_number'].includes(f.kind) ? 'font-mono' : 'font-medium'} ${f.value ? '' : 'text-red-600'}`}>
-                {f.value || (f.required ? 'Missing' : '—')}
-            </p>
+        <div className={`rounded-lg border ${isFlagged ? 'border-amber-400 bg-amber-50/40' : 'bg-muted/50 border-transparent'}`}>
+            <div className="p-3 pb-2">
+                <p className="text-xs text-muted-foreground">{f.label}</p>
+                <p className={`text-sm mt-0.5 ${['nin', 'bvn', 'licence', 'cac_number'].includes(f.kind) ? 'font-mono' : 'font-medium'} ${f.value ? '' : 'text-red-600'}`}>
+                    {f.value || (f.required ? 'Missing' : '—')}
+                </p>
+            </div>
+            {(canFlag || f.previously_approved) && flagBar}
         </div>
     );
 }
@@ -81,6 +113,7 @@ export default function AdminVerificationsPage() {
     const [expandedId, setExpandedId] = useState(null);
     const [reason, setReason] = useState('');
     const [ticks, setTicks] = useState({});
+    const [flags, setFlags] = useState({}); // { [fieldKey]: "note for user" }
     const [actionLoading, setActionLoading] = useState(null);
 
     const fetchVerifications = useCallback(async () => {
@@ -100,12 +133,27 @@ export default function AdminVerificationsPage() {
     const open = (id) => {
         setExpandedId(expandedId === id ? null : id);
         setTicks({});
+        setFlags({});
         setReason('');
     };
 
+    const toggleFlag = (key) => {
+        setFlags((prev) => {
+            if (prev[key] !== undefined) {
+                const next = { ...prev };
+                delete next[key];
+                return next;
+            }
+            return { ...prev, [key]: '' };
+        });
+    };
+
+    const setFlagNote = (key, note) => setFlags((prev) => ({ ...prev, [key]: note }));
+
     const act = async (v, action) => {
-        if (action !== 'approve' && !reason.trim()) {
-            toast.error('Write the reason the user will see');
+        const flaggedCount = Object.keys(flags).length;
+        if (action !== 'approve' && !reason.trim() && !(action === 'request_changes' && flaggedCount > 0)) {
+            toast.error('Write a reason or flag at least one item to fix');
             return;
         }
         if (action === 'suspend' && !window.confirm(`Suspend ${v.full_name}? They will lose verified access.`)) return;
@@ -113,8 +161,9 @@ export default function AdminVerificationsPage() {
         try {
             await axios.post(`${API}/admin/verifications/${v.id}/review`, {
                 action,
-                reject_reason: action === 'approve' ? null : reason.trim(),
+                reject_reason: action === 'approve' ? null : (reason.trim() || null),
                 checklist: action === 'approve' ? ticks : null,
+                flagged_fields: action === 'request_changes' && flaggedCount > 0 ? flags : null,
             });
             toast.success({ approve: 'Approved', reject: 'Rejected', request_changes: 'Changes requested', suspend: 'Suspended' }[action]);
             setExpandedId(null);
@@ -194,10 +243,14 @@ export default function AdminVerificationsPage() {
                                                     {v.reject_reason && <> · Last note to user: <span className="italic">{v.reject_reason}</span></>}
                                                 </div>
                                                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                                                    {fields.filter((f) => f.url === undefined).map((f) => <FieldTile key={f.key} f={f} />)}
+                                                    {fields.filter((f) => f.url === undefined).map((f) => (
+                                                        <FieldTile key={f.key} f={f} canFlag={v.verification_status === 'under_review'} flaggedNote={flags[f.key]} onToggleFlag={toggleFlag} onNoteChange={setFlagNote} />
+                                                    ))}
                                                 </div>
                                                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                                                    {fields.filter((f) => f.url !== undefined).map((f) => <FieldTile key={f.key} f={f} />)}
+                                                    {fields.filter((f) => f.url !== undefined).map((f) => (
+                                                        <FieldTile key={f.key} f={f} canFlag={v.verification_status === 'under_review'} flaggedNote={flags[f.key]} onToggleFlag={toggleFlag} onNoteChange={setFlagNote} />
+                                                    ))}
                                                 </div>
 
                                                 {v.verification_status === 'under_review' && (
@@ -230,7 +283,8 @@ export default function AdminVerificationsPage() {
                                                                     {busy ? <Loader2 className="w-4 h-4 animate-spin" /> : <CheckCircle2 className="w-4 h-4 mr-2" />} Approve
                                                                 </Button>
                                                                 <Button variant="outline" onClick={() => act(v, 'request_changes')} disabled={busy} className="border-amber-300 text-amber-700 hover:bg-amber-50">
-                                                                    <AlertCircle className="w-4 h-4 mr-2" /> Request changes
+                                                                    <AlertCircle className="w-4 h-4 mr-2" />
+                                                                    {Object.keys(flags).length > 0 ? `Request changes (${Object.keys(flags).length} flagged)` : 'Request changes'}
                                                                 </Button>
                                                                 <Button variant="outline" onClick={() => act(v, 'reject')} disabled={busy} className="border-red-300 text-red-700 hover:bg-red-50">
                                                                     <XCircle className="w-4 h-4 mr-2" /> Reject

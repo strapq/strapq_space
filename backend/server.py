@@ -22,22 +22,77 @@ app = FastAPI(
     description="Logistics infrastructure platform for African MSMEs",
 )
 
-# ==================== CORS MIDDLEWARE ====================
+# ==================== MIDDLEWARE ====================
+# Starlette runs middleware in REVERSE order of add_middleware(): the LAST one added is the
+# OUTERMOST. CORS must be outermost so that
+#   - OPTIONS preflights are answered before any other middleware / routing / auth runs, and
+#   - every response — including 4xx/5xx and unhandled crashes — carries Access-Control-Allow-Origin
+#     (otherwise the browser reports a misleading "CORS error" instead of the real error).
+
+from starlette.middleware.cors import CORSMiddleware as _StarletteCORS
+from starlette.responses import JSONResponse
+from config import CORS_ORIGIN_REGEX
 
 cors_origins = get_cors_origins()
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_credentials=True,
-    allow_origins=cors_origins,
-    allow_methods=["*"],
-    allow_headers=["*"],
-    expose_headers=["X-Request-ID"],
-)
 
-# ── V1 API Call Logging Middleware ──
+class LoggingCORSMiddleware(_StarletteCORS):
+    """CORSMiddleware that logs WHY a preflight was rejected (Starlette returns a bare 400)."""
+
+    def preflight_response(self, request_headers):
+        response = super().preflight_response(request_headers)
+        if response.status_code == 400:
+            logger.warning(
+                "CORS preflight REJECTED (400): origin=%r method=%r headers=%r. "
+                "Add this exact origin to CORS_ORIGINS on the API (no trailing slash). Allowed: %s",
+                request_headers.get("origin"), request_headers.get("access-control-request-method"),
+                request_headers.get("access-control-request-headers"), cors_origins,
+            )
+        return response
+
+
+class CatchAllErrorsMiddleware:
+    """Pure-ASGI: turn unhandled exceptions into JSON 500 INSIDE the CORS layer, so the browser
+    sees the real 500 (with CORS headers) instead of a CORS failure."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        started = False
+
+        async def _send(message):
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, _send)
+        except Exception:
+            logger.exception("Unhandled error on %s %s", scope.get("method"), scope.get("path"))
+            if started:
+                raise
+            await JSONResponse({"detail": "Internal server error. Please try again shortly."},
+                               status_code=500)(scope, receive, send)
+
+
+# Innermost → outermost
 from services.v1.api_logger import V1APILoggerMiddleware
 app.add_middleware(V1APILoggerMiddleware)
+app.add_middleware(CatchAllErrorsMiddleware)
+app.add_middleware(
+    LoggingCORSMiddleware,
+    allow_origins=cors_origins,
+    allow_origin_regex=CORS_ORIGIN_REGEX,
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
+    allow_headers=["*"],
+    expose_headers=["X-Request-ID", "Content-Disposition"],
+    max_age=86400,   # browsers cache the preflight for a day → fewer OPTIONS round-trips
+)
 
 
 # ==================== LIFECYCLE EVENTS ====================
@@ -85,6 +140,10 @@ async def startup():
     logger.info("CORS allowed origins (%d):", len(cors_origins))
     for origin in cors_origins:
         logger.info("  • %s", origin)
+    if CORS_ORIGIN_REGEX:
+        logger.info("  • regex: %s", CORS_ORIGIN_REGEX)
+    if IS_PRODUCTION and not cors_origins and not CORS_ORIGIN_REGEX:
+        logger.error("CORS_ORIGINS / FRONTEND_URL are empty — every browser request from the web app will be blocked!")
     logger.info("=" * 50)
 
 @app.on_event("shutdown")

@@ -1,5 +1,7 @@
 import "@/App.css";
+import { useEffect } from "react";
 import { BrowserRouter, Routes, Route, Navigate, useLocation } from "react-router-dom";
+import { Analytics } from "@vercel/analytics/react";
 import { Toaster } from "@/components/ui/sonner";
 import { AuthProvider, useAuth } from "@/contexts/AuthContext";
 
@@ -215,12 +217,20 @@ function AppRoutes() {
 }
 
 function App() {
+    // Wake the API as soon as the site opens (Render free tier sleeps after ~15 min idle and
+    // takes 30–60 s to boot). By the time the user submits a form, the server is usually up.
+    useEffect(() => {
+        const base = process.env.REACT_APP_BACKEND_URL;
+        if (base) fetch(`${base}/api/health`, { method: 'GET', mode: 'cors', cache: 'no-store' }).catch(() => {});
+    }, []);
+
     const AppContent = () => {
         const { user } = useAuth();
         return (
             <div className="App" data-role={user?.active_role || 'merchant'}>
                 <AppRoutes />
                 <Toaster position="top-right" richColors />
+                <Analytics />
             </div>
         );
     };

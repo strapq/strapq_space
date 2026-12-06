@@ -49,7 +49,10 @@ VAPID_SUBJECT = os.environ.get('VAPID_SUBJECT', 'mailto:admin@strapq.com')
 
 # ====== CORS ======
 CORS_ORIGINS_ENV = os.environ.get('CORS_ORIGINS', '')
-FRONTEND_URL = os.environ.get('FRONTEND_URL', '')
+FRONTEND_URL = os.environ.get('FRONTEND_URL', '').strip().strip('"\'').rstrip('/')
+# Optional regex for extra origins, e.g. Vercel preview deploys:
+#   CORS_ORIGIN_REGEX=https://strapq(-[a-z0-9-]+)?\.vercel\.app
+CORS_ORIGIN_REGEX = os.environ.get('CORS_ORIGIN_REGEX', '').strip().strip('"\'') or None
 
 LOCAL_DEV_ORIGINS = [
     "http://localhost:3000",
@@ -62,21 +65,49 @@ LOCAL_DEV_ORIGINS = [
     "http://127.0.0.1:8001",
 ]
 
+
+def normalize_origin(value: str) -> str:
+    """Browsers send Origin as scheme://host[:port] — no path, no trailing slash, lower-case.
+    Env values are often pasted as 'https://app.vercel.app/' or with quotes; an exact-match
+    allow-list then rejects every preflight with HTTP 400 'Disallowed CORS origin'."""
+    from urllib.parse import urlsplit
+    v = (value or "").strip().strip('"\'').strip()
+    if not v:
+        return ""
+    if "://" not in v:
+        v = "https://" + v
+    parts = urlsplit(v)
+    if not parts.netloc:
+        return ""
+    return f"{parts.scheme.lower()}://{parts.netloc.lower()}"
+
+
 def get_cors_origins() -> list[str]:
-    """Build the full CORS origins list from env + local dev defaults."""
-    if CORS_ORIGINS_ENV:
-        origins = [o.strip() for o in CORS_ORIGINS_ENV.split(',') if o.strip()]
-    else:
-        origins = []
+    """Build the full CORS origins list from env + local dev defaults (normalised, de-duplicated).
+    The www / apex counterpart of each custom domain is added too (strapq.com <-> www.strapq.com)."""
+    raw = [o for o in CORS_ORIGINS_ENV.replace(";", ",").split(",")]
+    if FRONTEND_URL:
+        raw.append(FRONTEND_URL)
+    origins: list[str] = []
+
+    def _add(o: str):
+        if o and o != "https://*" and o not in origins:
+            origins.append(o)
+
+    for item in raw:
+        o = normalize_origin(item)
+        if not o:
+            continue
+        _add(o)
+        scheme, host = o.split("://", 1)
+        # www <-> apex for custom domains (not for *.vercel.app / *.onrender.com / localhost)
+        if not any(host.endswith(s) for s in (".vercel.app", ".onrender.com", "localhost")) and ":" not in host:
+            _add(f"{scheme}://{host[4:]}" if host.startswith("www.") else f"{scheme}://www.{host}")
     # Local dev origins only outside production (a credentialed CORS allow-list
     # should never trust localhost on a live deploy)
     if not IS_PRODUCTION:
         for origin in LOCAL_DEV_ORIGINS:
-            if origin not in origins:
-                origins.append(origin)
-    # Also include FRONTEND_URL if set
-    if FRONTEND_URL and FRONTEND_URL not in origins:
-        origins.append(FRONTEND_URL)
+            _add(origin)
     return origins
 
 # ====== Environment ======

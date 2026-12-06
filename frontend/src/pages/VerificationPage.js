@@ -20,22 +20,55 @@ const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 const TEXT_KINDS = ['name', 'name_part', 'nin', 'bvn', 'cac_number', 'licence'];
 const FILE_KINDS = ['photo', 'document', 'selfie'];
 
-function StateCard({ icon: Icon, tone, title, children }) {
+function ProgressStepper({ steps = [] }) {
+    if (!steps.length) return null;
+    const dot = {
+        done: 'bg-emerald-600 text-white border-emerald-600',
+        current: 'bg-primary text-primary-foreground border-primary',
+        action_needed: 'bg-amber-500 text-white border-amber-500',
+        upcoming: 'bg-background text-muted-foreground border-border',
+    };
+    return (
+        <Card>
+            <CardContent className="pt-4 pb-4">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                    {steps.map((s, idx) => (
+                        <div key={s.key} className="flex items-center gap-2.5">
+                            <div className={`w-7 h-7 rounded-full border-2 flex items-center justify-center text-xs font-semibold shrink-0 ${dot[s.state] || dot.upcoming}`}>
+                                {s.state === 'done' ? <CheckCircle2 className="w-4 h-4" /> : s.state === 'action_needed' ? <AlertCircle className="w-4 h-4" /> : idx + 1}
+                            </div>
+                            <div className="min-w-0">
+                                <p className={`text-xs font-medium leading-tight ${s.state === 'action_needed' ? 'text-amber-700' : s.state === 'done' ? 'text-emerald-700' : 'text-foreground'}`}>
+                                    {s.label}
+                                </p>
+                            </div>
+                        </div>
+                    ))}
+                </div>
+            </CardContent>
+        </Card>
+    );
+}
+
+function StateCard({ icon: Icon, tone, title, steps, children }) {
     const tones = {
         green: 'bg-emerald-100 text-emerald-600', amber: 'bg-amber-100 text-amber-600',
         red: 'bg-red-100 text-red-600', blue: 'bg-blue-100 text-blue-600',
     };
     return (
         <DashboardLayout>
-            <Card className="max-w-lg mx-auto mt-12">
-                <CardContent className="pt-8 text-center space-y-3">
-                    <div className={`w-16 h-16 rounded-full flex items-center justify-center mx-auto ${tones[tone]}`}>
-                        <Icon className="w-8 h-8" />
-                    </div>
-                    <h2 className="font-heading font-bold text-2xl">{title}</h2>
-                    {children}
-                </CardContent>
-            </Card>
+            <div className="max-w-2xl mx-auto space-y-5 mt-4">
+                {steps?.length > 0 && <ProgressStepper steps={steps} />}
+                <Card>
+                    <CardContent className="pt-8 pb-8 text-center space-y-3">
+                        <div className={`w-16 h-16 rounded-full flex items-center justify-center mx-auto ${tones[tone]}`}>
+                            <Icon className="w-8 h-8" />
+                        </div>
+                        <h2 className="font-heading font-bold text-2xl">{title}</h2>
+                        {children}
+                    </CardContent>
+                </Card>
+            </div>
         </DashboardLayout>
     );
 }
@@ -51,6 +84,7 @@ export default function VerificationPage() {
     const [previews, setPreviews] = useState({});
     const [uploadingKey, setUploadingKey] = useState(null);
     const [uploadMode, setUploadMode] = useState({});      // key → 'camera' | 'upload' (camera_or_upload fields)
+    const [editingApproved, setEditingApproved] = useState({}); // key → true when user wants to edit an already-approved item
     const [problems, setProblems] = useState([]);
 
     const loadRequirements = useCallback(async (reg) => {
@@ -104,6 +138,12 @@ export default function VerificationPage() {
     }
 
     const vs = status?.verification_status;
+    const steps = status?.steps || req?.steps || [];
+    const fieldStatuses = req?.field_statuses || status?.field_statuses || {};
+    const flaggedFields = req?.flagged_fields || status?.flagged_fields || {};
+    const flaggedCount = Object.keys(flaggedFields).length;
+    const approvedCount = (req?.approved_fields || status?.approved_fields || []).length;
+
     if (req && !req.required) {
         return (
             <StateCard icon={ShieldCheck} tone="blue" title="No verification needed">
@@ -113,17 +153,38 @@ export default function VerificationPage() {
     }
     if (vs === 'verified') {
         return (
-            <StateCard icon={ShieldCheck} tone="green" title="Verified">
+            <StateCard icon={ShieldCheck} tone="green" title="Verified" steps={steps}>
                 <p className="text-muted-foreground">Your identity has been verified. You have full access.</p>
                 {status?.reviewed_at && <p className="text-xs text-muted-foreground">Verified on {new Date(status.reviewed_at).toLocaleDateString()}</p>}
             </StateCard>
         );
     }
     if (vs === 'under_review') {
+        const fieldsList = req?.fields || [];
         return (
-            <StateCard icon={Clock} tone="amber" title="Under review">
+            <StateCard icon={Clock} tone="amber" title="Under review" steps={steps}>
                 <p className="text-muted-foreground">A strapQ admin is checking your documents. We'll notify you once it's done.</p>
-                {status?.submitted_at && <p className="text-xs text-muted-foreground">Submitted on {new Date(status.submitted_at).toLocaleDateString()}</p>}
+                {status?.submitted_at && <p className="text-xs text-muted-foreground">Submitted on {new Date(status.submitted_at).toLocaleString()}</p>}
+                {fieldsList.length > 0 && (
+                    <div className="mt-4 pt-4 border-t text-left space-y-2 max-w-md mx-auto">
+                        <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">Submitted items</p>
+                        {fieldsList.map((f) => {
+                            const st = fieldStatuses[f.key]?.status;
+                            return (
+                                <div key={f.key} className="flex items-center justify-between text-sm py-1 border-b last:border-0">
+                                    <span className="truncate pr-2">{f.label}</span>
+                                    {st === 'approved' ? (
+                                        <span className="text-xs text-emerald-700 font-medium shrink-0">Accepted ✓</span>
+                                    ) : st === 'under_review' ? (
+                                        <span className="text-xs text-amber-700 font-medium shrink-0">In review</span>
+                                    ) : (
+                                        <span className="text-xs text-muted-foreground shrink-0">Optional</span>
+                                    )}
+                                </div>
+                            );
+                        })}
+                    </div>
+                )}
             </StateCard>
         );
     }
@@ -138,14 +199,18 @@ export default function VerificationPage() {
 
     const fields = req?.fields || [];
     const onFile = req?.on_file || {};
+    const isFlagged = (f) => vs === 'changes_requested' && fieldStatuses[f.key]?.status === 'needs_fix';
+    const isApproved = (f) => vs === 'changes_requested' && fieldStatuses[f.key]?.status === 'approved';
     const isProvided = (f) => {
         if (formData[f.key]) return true;
+        // Flagged items MUST be updated before resubmitting
+        if (isFlagged(f)) return false;
         const of = onFile[f.key];
         if (!of?.provided) return false;
         // Old uploads don't count for camera-only fields — they must be retaken live
         return !(f.capture === 'camera' && of.capture !== 'camera');
     };
-    const required = fields.filter((f) => f.required);
+    const required = fields.filter((f) => f.required || isFlagged(f));
     const done = required.filter(isProvided).length;
     const progressPct = required.length ? Math.round((done / required.length) * 100) : 0;
     const isDriver = req?.profile === 'driver';
@@ -237,13 +302,23 @@ export default function VerificationPage() {
                     </p>
                 </div>
 
+                <ProgressStepper steps={steps} />
+
                 {['rejected', 'changes_requested'].includes(vs) && (
-                    <Card className="border-red-200 bg-red-50/50">
+                    <Card className={vs === 'changes_requested' ? 'border-amber-300 bg-amber-50/60' : 'border-red-200 bg-red-50/50'}>
                         <CardContent className="pt-4 pb-4 flex items-start gap-3">
-                            <AlertCircle className="w-5 h-5 text-red-500 shrink-0 mt-0.5" />
+                            <AlertCircle className={`w-5 h-5 shrink-0 mt-0.5 ${vs === 'changes_requested' ? 'text-amber-600' : 'text-red-500'}`} />
                             <div>
-                                <p className="font-medium text-red-700 text-sm">{vs === 'rejected' ? 'Verification not approved' : 'Changes requested'}</p>
-                                <p className="text-red-600/80 text-sm mt-1">{status?.reject_reason || 'Please update your documents and submit again.'}</p>
+                                <p className={`font-medium text-sm ${vs === 'changes_requested' ? 'text-amber-800' : 'text-red-700'}`}>
+                                    {vs === 'rejected'
+                                        ? 'Verification not approved'
+                                        : flaggedCount > 0
+                                            ? `${approvedCount} item${approvedCount === 1 ? '' : 's'} accepted — only fix ${flaggedCount} highlighted item${flaggedCount === 1 ? '' : 's'} below`
+                                            : 'Changes requested'}
+                                </p>
+                                <p className={`text-sm mt-1 ${vs === 'changes_requested' ? 'text-amber-700' : 'text-red-600/80'}`}>
+                                    {status?.reject_reason || 'Please update your documents and submit again.'}
+                                </p>
                             </div>
                         </CardContent>
                     </Card>
@@ -283,28 +358,60 @@ export default function VerificationPage() {
                                 <CardTitle className="text-base flex items-center gap-2"><FileCheck className="w-5 h-5 text-primary" /> Details & documents</CardTitle>
                             </CardHeader>
                             <CardContent className="space-y-6">
-                                {fields.map((f) => (
-                                    <div key={f.key} className="space-y-2" data-testid={`kyc-field-${f.key}`}>
-                                        <Label className="flex items-center gap-1 flex-wrap">
-                                            {f.label}
-                                            {f.required ? <span className="text-red-500">*</span> : <span className="text-xs text-muted-foreground">(optional)</span>}
-                                            {f.capture === 'camera' && <span className="text-[10px] uppercase tracking-wide bg-primary/10 text-primary rounded px-1.5 py-0.5 ml-1">camera</span>}
-                                            {isProvided(f) && <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 ml-1" />}
-                                        </Label>
-                                        {f.help && <p className="text-xs text-muted-foreground">{f.help}</p>}
-                                        {TEXT_KINDS.includes(f.kind) && (
-                                            <Input
-                                                placeholder={onFile[f.key]?.masked || onFile[f.key]?.value || f.placeholder || ''}
-                                                value={formData[f.key] || ''}
-                                                inputMode={['nin', 'bvn'].includes(f.kind) ? 'numeric' : undefined}
-                                                maxLength={['nin', 'bvn'].includes(f.kind) ? 11 : undefined}
-                                                onChange={(e) => setFormData((p) => ({ ...p, [f.key]: e.target.value }))}
-                                                className="rounded-sm h-11"
-                                            />
-                                        )}
-                                        {FILE_KINDS.includes(f.kind) && renderFile(f)}
-                                    </div>
-                                ))}
+                                {fields.map((f) => {
+                                    const flagged = isFlagged(f);
+                                    const approved = isApproved(f) && !editingApproved[f.key];
+                                    const note = fieldStatuses[f.key]?.note;
+                                    return (
+                                        <div
+                                            key={f.key}
+                                            className={`space-y-2 ${flagged ? 'p-3.5 rounded-lg border-2 border-amber-400 bg-amber-50/40' : approved ? 'p-3 rounded-lg border border-emerald-200 bg-emerald-50/30' : ''}`}
+                                            data-testid={`kyc-field-${f.key}`}
+                                        >
+                                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                                                <Label className="flex items-center gap-1 flex-wrap">
+                                                    {f.label}
+                                                    {f.required ? <span className="text-red-500">*</span> : <span className="text-xs text-muted-foreground">(optional)</span>}
+                                                    {f.capture === 'camera' && <span className="text-[10px] uppercase tracking-wide bg-primary/10 text-primary rounded px-1.5 py-0.5 ml-1">camera</span>}
+                                                    {flagged && <span className="text-[10px] uppercase tracking-wide bg-amber-200 text-amber-900 rounded px-1.5 py-0.5 ml-1">needs update</span>}
+                                                    {approved && <span className="text-[10px] uppercase tracking-wide bg-emerald-100 text-emerald-800 rounded px-1.5 py-0.5 ml-1">accepted ✓</span>}
+                                                    {!approved && isProvided(f) && <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 ml-1" />}
+                                                </Label>
+                                                {approved && (
+                                                    <button type="button" onClick={() => setEditingApproved((p) => ({ ...p, [f.key]: true }))}
+                                                        className="text-xs text-primary hover:underline">
+                                                        Change
+                                                    </button>
+                                                )}
+                                            </div>
+                                            {flagged && note && (
+                                                <p className="text-xs text-amber-800 font-medium flex items-center gap-1.5">
+                                                    <AlertCircle className="w-3.5 h-3.5 shrink-0" /> {note}
+                                                </p>
+                                            )}
+                                            {approved ? (
+                                                <p className="text-xs text-emerald-700">
+                                                    Already accepted by reviewer — no need to refill.
+                                                </p>
+                                            ) : (
+                                                <>
+                                                    {f.help && <p className="text-xs text-muted-foreground">{f.help}</p>}
+                                                    {TEXT_KINDS.includes(f.kind) && (
+                                                        <Input
+                                                            placeholder={onFile[f.key]?.masked || onFile[f.key]?.value || f.placeholder || ''}
+                                                            value={formData[f.key] || ''}
+                                                            inputMode={['nin', 'bvn'].includes(f.kind) ? 'numeric' : undefined}
+                                                            maxLength={['nin', 'bvn'].includes(f.kind) ? 11 : undefined}
+                                                            onChange={(e) => setFormData((p) => ({ ...p, [f.key]: e.target.value }))}
+                                                            className="rounded-sm h-11"
+                                                        />
+                                                    )}
+                                                    {FILE_KINDS.includes(f.kind) && renderFile(f)}
+                                                </>
+                                            )}
+                                        </div>
+                                    );
+                                })}
                             </CardContent>
                         </Card>
 

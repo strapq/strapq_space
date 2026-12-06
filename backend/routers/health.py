@@ -49,6 +49,27 @@ router = APIRouter(tags=['Health'])
 
 @router.get("/api/health")
 async def health_check():
+    """Liveness + keep-alive target (Render health check, UptimeRobot / cron-job.org pings).
+    No DB call: it must stay instant and must not count against Supabase connections."""
     return {"status": "healthy", "version": "2.0.0", "database": "postgresql"}
+
+
+@router.head("/api/health", include_in_schema=False)
+async def health_check_head():
+    """HEAD variant — UptimeRobot's free monitors ping with HEAD by default."""
+    return None
+
+
+@router.get("/api/health/cors")
+async def health_cors(request: Request):
+    """Debug: shows which Origin this request came from and whether the API allows it."""
+    from config import get_cors_origins, normalize_origin, CORS_ORIGIN_REGEX
+    import re
+    origin = request.headers.get("origin")
+    allowed = get_cors_origins()
+    ok = bool(origin) and (normalize_origin(origin) in allowed
+                           or bool(CORS_ORIGIN_REGEX and re.fullmatch(CORS_ORIGIN_REGEX, origin)))
+    return {"request_origin": origin, "allowed": ok, "allowed_origins": allowed,
+            "origin_regex": CORS_ORIGIN_REGEX}
 
 
