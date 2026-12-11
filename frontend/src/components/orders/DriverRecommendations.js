@@ -22,6 +22,7 @@ import {
 import { toast } from 'sonner';
 import { Switch } from '@/components/ui/switch';
 import { MerchantNegotiationBubble } from '@/components/orders/NegotiationBubble';
+import { Countdown } from '@/components/Countdown';
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 
@@ -115,11 +116,11 @@ export function DriverRecommendationCard({ rec, rank, onRemove, removing, remove
                                     <Truck className="w-3.5 h-3.5" />
                                     <span className="capitalize">{vehicle || r.vehicle.type}</span>
                                     {r.vehicle.plate && <code className="bg-muted px-1.5 rounded">{r.vehicle.plate}</code>}
-                            {['electric', 'cng', 'hybrid'].includes(r.vehicle.fuel_type) && (
-                                <span className="text-[10px] uppercase tracking-wide rounded px-1.5 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-200">
-                                    {r.vehicle.fuel_type === 'cng' ? 'CNG' : r.vehicle.fuel_type}
-                                </span>
-                            )}
+                                    {['electric', 'cng', 'hybrid'].includes(r.vehicle.fuel_type) && (
+                                        <span className="text-[10px] uppercase tracking-wide rounded px-1.5 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-200">
+                                            {r.vehicle.fuel_type === 'cng' ? 'CNG' : r.vehicle.fuel_type}
+                                        </span>
+                                    )}
                                 </div>
                             )}
                         </div>
@@ -369,16 +370,31 @@ export function DriverOffersPanel({ orderId }) {
                         </span>
                     </div>
                     <div className="min-w-0 flex-1">
-                        <div className="font-semibold">Waiting for a driver to accept</div>
+                        <div className="font-semibold flex items-center gap-2 flex-wrap">
+                            {data.is_instant === false ? 'Posted to Delivery Requests' : 'Waiting for a driver to accept'}
+                            {data.is_instant === false && <Countdown to={data.closes_at} />}
+                        </div>
                         <div className="text-sm text-muted-foreground">
-                            Offered to {data.active_count} of {data.target} top {partnerName ? `${partnerName} ` : ''}drivers in {data.city || 'your city'} · first to accept gets the job
-                            {data.partner && !data.partner.allow_driver_negotiation && ' · fixed rate'}
+                            {data.is_instant === false ? (
+                                <>
+                                    {data.active_count} of {data.target} driver offers
+                                    {data.preferred_date ? ` · ${data.preferred_date}${data.date_window_end ? ` – ${data.date_window_end}` : ''}` : ''}
+                                    {' · accept, counter (2 each) or decline'}
+                                </>
+                            ) : (
+                                <>
+                                    Offered to {data.active_count} of {data.target} top {partnerName ? `${partnerName} ` : ''}drivers in {data.city || 'your city'} · first to accept gets the job
+                                    {data.partner && !data.partner.allow_driver_negotiation && ' · fixed rate'}
+                                </>
+                            )}
                         </div>
                     </div>
-                    <label className="flex flex-col items-center gap-1 shrink-0 cursor-pointer" title="Keep offering to new drivers automatically">
-                        <Switch checked={autoSearch} onCheckedChange={toggleAutoSearch} disabled={togglingAuto} data-testid="auto-search-switch" />
-                        <span className="text-[11px] text-muted-foreground">Auto-search</span>
-                    </label>
+                    {data.is_instant !== false && (
+                        <label className="flex flex-col items-center gap-1 shrink-0 cursor-pointer" title="Keep offering to new drivers automatically">
+                            <Switch checked={autoSearch} onCheckedChange={toggleAutoSearch} disabled={togglingAuto} data-testid="auto-search-switch" />
+                            <span className="text-[11px] text-muted-foreground">Auto-search</span>
+                        </label>
+                    )}
                 </CardContent>
             </Card>
 
@@ -405,7 +421,12 @@ export function DriverOffersPanel({ orderId }) {
                             />
                         </DriverRecommendationCard>
                     ))}
-                    {Array.from({ length: Math.min(empty, 1) }).map((_, i) => (
+                    {data.is_instant === false && data.active.length === 0 && (
+                        <div key="board-wait" className="rounded-sm border-2 border-dashed border-muted-foreground/20 p-4 text-sm text-muted-foreground flex items-center gap-2">
+                            <Radar className="w-4 h-4 animate-pulse" /> Drivers in the pickup and destination cities see this in Delivery Requests — their offers (name, rating, price) appear here.
+                        </div>
+                    )}
+                    {data.is_instant !== false && Array.from({ length: Math.min(empty, 1) }).map((_, i) => (
                         <EmptyDriverSlot
                             key={`empty-${i}`}
                             city={data.city}

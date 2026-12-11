@@ -4,6 +4,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import declarative_base
+from sqlalchemy.pool import NullPool
 
 # Load environment variables
 load_dotenv(Path(__file__).parent / '.env')
@@ -93,11 +94,50 @@ def normalize_database_url(url: str, driver: str = "async") -> tuple[str, dict]:
     return new_url, connect_args
 
 
-def _unique_prepared_statement_name() -> str:
-    # Unique names so asyncpg's prepared statements never collide across the server
-    # connections a transaction pooler (Supabase Supavisor / PgBouncer, port 6543) hands out.
-    import uuid
-    return f"__asyncpg_{uuid.uuid4().hex}__"
+def async_engine_options(url: str, connect_args: dict, pool_mode: str = "auto") -> dict:
+    """Build kwargs for create_async_engine() safe behind PgBouncer / Supabase Supavisor.
+
+    Two separate prepared-statement caches exist when using SQLAlchemy + asyncpg:
+      1. asyncpg's own cache: disabled by `statement_cache_size=0`.
+      2. SQLAlchemy's AsyncAdapt_asyncpg_connection LRU cache (defaults to 100!):
+         disabled by `prepared_statement_cache_size=0`.
+    Leaving #2 at 100 (even with a unique statement-name generator) caches named
+    statements per pooled connection and throws InvalidSQLStatementNameError as soon
+    as PgBouncer swaps the backend Postgres process between transactions.
+    Omitting prepared_statement_name_func + setting both caches to 0 makes asyncpg use
+    unnamed statements (`""` + mark_unprepared()), so nothing named lives on the server.
+    """
+    if url.startswith("sqlite"):
+        return {"echo": False}
+
+    # Drop any ?prepared_statement_cache_size=… from the URL? connect_args overrides url.query
+    # at dialect connect time, and setting both caches to 0 here guarantees it's off.
+    pg_connect_args = {
+        "statement_cache_size": 0,             # disables asyncpg statement cache
+        "prepared_statement_cache_size": 0,    # disables SQLAlchemy's asyncpg adapter LRU cache
+        "command_timeout": 30,
+        **connect_args,                        # e.g. ssl="require"
+    }
+
+    mode = (pool_mode or "auto").strip().lower()
+    if mode == "queue":
+        return {
+            "pool_size": 10,
+            "max_overflow": 5,
+            "pool_timeout": 30,
+            "pool_recycle": 1800,
+            "pool_pre_ping": True,
+            "echo": False,
+            "connect_args": pg_connect_args,
+        }
+
+    # Default ("auto" / "null"): NullPool prevents double-pooling on top of PgBouncer /
+    # Supavisor and avoids exhausting Supabase's pooler connection limit.
+    return {
+        "poolclass": NullPool,
+        "echo": False,
+        "connect_args": pg_connect_args,
+    }
 
 
 DATABASE_URL = os.environ.get('DATABASE_URL')
@@ -107,25 +147,14 @@ if not DATABASE_URL:
         "e.g. postgresql://user:password@host:5432/dbname"
     )
 ASYNC_DATABASE_URL, _url_connect_args = normalize_database_url(DATABASE_URL, driver="async")
-if ASYNC_DATABASE_URL.startswith("sqlite"):
-    engine = create_async_engine(ASYNC_DATABASE_URL, echo=False)
-else:
-    # Create async engine with transaction pooler settings
-    engine = create_async_engine(
+engine = create_async_engine(
+    ASYNC_DATABASE_URL,
+    **async_engine_options(
         ASYNC_DATABASE_URL,
-        pool_size=10,
-        max_overflow=5,
-        pool_timeout=30,
-        pool_recycle=1800,
-        pool_pre_ping=False,
-        echo=False,
-        connect_args={
-            "statement_cache_size": 0,  # CRITICAL: Required for transaction pooler
-            "prepared_statement_name_func": _unique_prepared_statement_name,
-            "command_timeout": 30,
-            **_url_connect_args,  # e.g. ssl="require" (stripped from ?sslmode=…)
-        }
-    )
+        _url_connect_args,
+        pool_mode=os.environ.get("DB_POOL_MODE", "auto"),
+    ),
+)
 
 # Session factory
 AsyncSessionLocal = async_sessionmaker(

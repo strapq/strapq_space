@@ -46,6 +46,7 @@ stripe>=10.0.0
 Jinja2>=3.1.0
 
 # ====== Utilities ======
+redis>=5.0.0          # optional: REDIS_URL (Render Key Value) for shared rate limits + cache
 python-dateutil>=2.9.0
 PyYAML>=6.0.0
 pillow>=10.0.0

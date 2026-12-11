@@ -71,11 +71,14 @@ const api = {
 
   // ── Offers ──
   getPendingJobs: () => data(client.get('/driver/pending-jobs')),
-  acceptJob: (orderId) => data(client.post(`/driver/jobs/${orderId}/accept`)),
+  /** upfrontPercent > 0 → sent to the sender to agree ({status: 'awaiting_sender'}), else claimed ({status: 'accepted'}) */
+  acceptJob: (orderId, upfrontPercent = 0) =>
+    data(client.post(`/driver/jobs/${orderId}/accept`, { upfront_percent: upfrontPercent || 0 })),
   rejectJob: (orderId, reason) => data(client.post(`/driver/jobs/${orderId}/reject`, { reason: reason || null })),
 
   // ── Negotiation (mirrors web JobNegotiation) ──
-  negotiate: (orderId, price) => data(client.post(`/orders/${orderId}/negotiate`, { price })),
+  negotiate: (orderId, price, upfrontPercent) =>
+    data(client.post(`/orders/${orderId}/negotiate`, upfrontPercent == null ? { price } : { price, upfront_percent: upfrontPercent })),
   acceptNegotiation: (orderId, negotiationId) =>
     data(client.post(`/orders/${orderId}/negotiate/${negotiationId}/accept`)),
   declineNegotiation: (orderId, negotiationId) =>
@@ -100,6 +103,19 @@ const api = {
 
   // ── Push ──
   registerPushDevice: (token, platform) => data(client.post('/push/register-device', { token, platform })),
+
+  // ── Delivery Requests ("Later" deliveries senders posted; same API as web) ──
+  /** params: pickup_city, pickup_state, delivery_state, vehicle_type → { recommended, all, driver_city, can_offer } */
+  getBoard: (params) => data(client.get('/driver/board', { params })),
+  boardOffer: (orderId, price, upfrontPercent = 0) =>
+    data(client.post(`/driver/board/${orderId}/offer`, { price, upfront_percent: upfrontPercent || 0 })),
+  // Driver confirms the sender paid the agreed upfront amount
+  confirmUpfront: (orderId) => data(client.post(`/orders/${orderId}/upfront-received`)),
+
+  // ── Return trips (any vehicle) ──
+  getMyReturnTrips: () => data(client.get('/driver/return-trips')), // { eligible, reason, cargo_options, trips }
+  postReturnTrip: (body) => data(client.post('/driver/return-trips', body)),
+  closeReturnTrip: (tripId) => data(client.post(`/driver/return-trips/${tripId}/close`)),
 };
 
 export default api;

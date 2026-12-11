@@ -147,7 +147,8 @@ async def charge_for_acceptance(db: AsyncSession, asset: Asset) -> float:
         s.first_customer_at = now
         s.free_until = now + timedelta(days=STORAGE_FREE_PERIOD_DAYS)
         return 0.0
-    if _utc(s.paid_until) and _utc(s.paid_until) > now:
+    paid_until = _utc(s.paid_until)
+    if paid_until is not None and paid_until > now:
         return 0.0
     return await _charge(db, asset, s, reason="new customer")
 

@@ -3,6 +3,7 @@ import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import axios from 'axios';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { PasswordInput } from '@/components/PasswordInput';
 import { Label } from '@/components/ui/label';
 import { toast } from 'sonner';
 import { Package, Loader2, MailCheck, KeyRound } from 'lucide-react';
@@ -122,12 +123,12 @@ export function ResetPasswordPage() {
             <form onSubmit={submit} className="space-y-6">
                 <div className="space-y-2">
                     <Label htmlFor="password">New password</Label>
-                    <Input id="password" type="password" value={password} onChange={(e) => setPassword(e.target.value)}
+                    <PasswordInput id="password" value={password} onChange={(e) => setPassword(e.target.value)}
                         className="rounded-sm h-11" data-testid="reset-password-input" />
                 </div>
                 <div className="space-y-2">
                     <Label htmlFor="confirm">Confirm password</Label>
-                    <Input id="confirm" type="password" value={confirm} onChange={(e) => setConfirm(e.target.value)}
+                    <PasswordInput id="confirm" value={confirm} onChange={(e) => setConfirm(e.target.value)}
                         className="rounded-sm h-11" />
                 </div>
                 <Button type="submit" className="w-full rounded-sm h-11" disabled={loading} data-testid="reset-submit-btn">

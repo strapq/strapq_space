@@ -4,7 +4,7 @@
 from fastapi import APIRouter, HTTPException, Depends, Query, Header, Request
 from typing import List, Optional, Dict, Any
 from datetime import datetime, timezone, timedelta
-from sqlalchemy import select, update, delete, and_, or_, func
+from sqlalchemy import select, update, delete, and_, or_, func, cast, String
 from sqlalchemy.ext.asyncio import AsyncSession
 import logging
 
@@ -46,6 +46,211 @@ from routers.schedules import _serialize_schedule
 
 router = APIRouter(tags=['Business'])
 
+from pydantic import BaseModel as _BaseModel, Field as _Field
+from services import business_profile as bp
+from services.rate_limit import rate_limit
+
+
+# ==================== MY BUSINESS PAGE (owner) ====================
+# Declared before /api/business/{slug} so "me" / "directory" are never read as a slug.
+
+class BusinessPageUpdate(_BaseModel):
+    business_description: Optional[str] = _Field(None, max_length=2000)
+    business_website: Optional[str] = _Field(None, max_length=300)
+    business_logo_url: Optional[str] = _Field(None, max_length=500)
+    business_city: Optional[str] = _Field(None, max_length=100)
+    business_state: Optional[str] = _Field(None, max_length=100)
+    operating_hours: Optional[str] = _Field(None, max_length=30)
+    social_links: Optional[Dict[str, str]] = None
+
+
+def _page_owner_view(user: User) -> dict:
+    verified = user.verification_status == "verified"
+    return {
+        "business_name": user.business_name,
+        "business_slug": user.business_slug,
+        "share_url": bp.share_url(user.business_slug),
+        "verified": verified,
+        "can_edit": verified,
+        "listed_in_directory": verified and bool(user.business_slug),
+        "business_type": user.business_type,
+        "business_description": user.business_description,
+        "business_website": user.business_website,
+        "business_logo_url": user.business_logo_url,
+        "business_city": user.business_city,
+        "business_state": user.business_state,
+        "operating_hours": user.operating_hours,
+        "social_links": user.social_links or {},
+    }
+
+
+async def _ensure_slug(db: AsyncSession, user: User) -> None:
+    if user.business_slug or not user.business_name:
+        return
+    import uuid as _uuid
+    base = generate_slug(user.business_name)
+    taken = (await db.execute(select(User.id).where(User.business_slug == base))).first()
+    user.business_slug = f"{base}-{_uuid.uuid4().hex[:6]}" if taken else base
+    await db.commit()
+
+
+@router.get("/api/business/me")
+async def my_business_page(user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)):
+    """The owner's public page settings + shareable link."""
+    if not bp.is_business_account(user):
+        raise HTTPException(status_code=403, detail="Business pages are for business and provider accounts")
+    await _ensure_slug(db, user)
+    return _page_owner_view(user)
+
+
+@router.put("/api/business/me")
+async def update_my_business_page(body: BusinessPageUpdate, user: User = Depends(get_current_user),
+                                  db: AsyncSession = Depends(get_db)):
+    """Edit the public page (description, website, logo, location, hours, social links). Verified businesses only."""
+    if not bp.is_business_account(user):
+        raise HTTPException(status_code=403, detail="Business pages are for business and provider accounts")
+    if user.verification_status != "verified":
+        raise HTTPException(status_code=403, detail={
+            "code": "verification_required",
+            "message": "Get your business verified to edit your public page and appear in the business directory."})
+    data = body.model_dump(exclude_unset=True)
+    if "social_links" in data:
+        user.social_links = bp.normalize_social_links(data.pop("social_links")) or None
+    if "business_website" in data:
+        user.business_website = bp.normalize_website(data.pop("business_website"))
+    for key, value in data.items():
+        setattr(user, key, (value or "").strip() or None)
+    await db.commit()
+    await _ensure_slug(db, user)
+    from services import cache
+    await cache.delete_prefix(f"biz:{user.business_slug}")
+    await cache.delete_prefix("dir:")
+    return _page_owner_view(user)
+
+
+# ==================== BUSINESS DIRECTORY ====================
+
+DIRECTORY_PAGE_SIZE = 20
+DIRECTORY_CACHE_TTL_S = 60
+PUBLIC_PAGE_CACHE_TTL_S = 60
+
+
+def _roles_text():
+    # roles is a JSON array; its text form ('["merchant", "provider"]') is searchable on SQLite and Postgres
+    return func.lower(cast(User.roles, String))
+
+
+def _has_role(role: str):
+    return or_(User.active_role == role, _roles_text().like(f'%"{role}"%'))
+
+
+@router.get("/api/business/directory", dependencies=[Depends(rate_limit("directory", 60, 60))])
+async def business_directory(
+    q: Optional[str] = Query(None, max_length=100),
+    categories: Optional[str] = Query(None, description="comma list: business,logistics,storage"),
+    business_types: Optional[str] = Query(None, description="comma list of business_type values"),
+    state: Optional[str] = Query(None, max_length=100),
+    limit: int = Query(DIRECTORY_PAGE_SIZE, ge=1, le=DIRECTORY_PAGE_SIZE),
+    offset: int = Query(0, ge=0, le=10_000),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Search verified businesses for partnerships, 20 per page. Multi-select filters match ANY value.
+
+    All filtering, counting and paging happens in SQL (only the page's columns are loaded), and the
+    page is cached for a minute (Redis when configured) because it is the same for every viewer."""
+    from services import storage_billing as _billing
+    from services import cache
+    from routers.storage_listings import APPROVED_VETTING
+
+    cats = bp.parse_multi(categories, bp.CATEGORIES)
+    types = bp.parse_multi(business_types)
+    qn = (q or "").strip().lower()
+    st = (state or "").strip().lower()
+    cache_key = "dir:" + "|".join([qn, ",".join(sorted(cats)), ",".join(sorted(types)), st, str(limit), str(offset)])
+
+    page = await cache.get_json(cache_key)
+    if page is None:
+        live_storage = select(Asset.owner_id).where(and_(
+            Asset.asset_type.in_(_billing.STORAGE_TYPES), Asset.status == "available",
+            Asset.vetting_status.in_(APPROVED_VETTING)))
+        active_carriers = select(LogisticsPartner.user_id).where(LogisticsPartner.is_active == True)  # noqa: E712
+        conds = [
+            User.verification_status == "verified",
+            User.business_slug.isnot(None),
+            User.business_name.isnot(None),
+            or_(_has_role("merchant"), _has_role("provider")),
+        ]
+        if qn:
+            like = f"%{qn}%"
+            conds.append(or_(func.lower(User.business_name).like(like),
+                             func.lower(func.coalesce(User.business_description, "")).like(like),
+                             func.lower(func.coalesce(User.business_city, "")).like(like)))
+        if st:
+            conds.append(func.lower(User.business_state) == st)
+        if types:
+            conds.append(User.business_type.in_(types))
+        if cats:
+            cat_conds = []
+            if "business" in cats:
+                cat_conds.append(_has_role("merchant"))
+            if "logistics" in cats:
+                cat_conds.append(or_(User.offers_transportation == True, User.id.in_(active_carriers)))  # noqa: E712
+            if "storage" in cats:
+                cat_conds.append(or_(User.offers_warehousing == True, User.id.in_(live_storage)))  # noqa: E712
+            conds.append(or_(*cat_conds))
+        where = and_(*conds)
+
+        total = (await db.execute(select(func.count(User.id)).where(where))).scalar() or 0
+        rows = (await db.execute(
+            select(User.id, User.business_name, User.business_slug, User.business_type,
+                   User.business_description, User.business_logo_url, User.business_city,
+                   User.business_state, User.rating, User.total_ratings, User.trust_tier,
+                   User.social_links, User.roles, User.active_role,
+                   User.offers_transportation, User.offers_warehousing)
+            .where(where).order_by(User.business_name, User.id).offset(offset).limit(limit)
+        )).all()
+
+        ids = [r.id for r in rows]
+        storage_owners, carriers = set(), set()
+        if ids:
+            storage_owners = set((await db.execute(live_storage.where(Asset.owner_id.in_(ids)))).scalars().all())
+            carriers = set((await db.execute(active_carriers.where(LogisticsPartner.user_id.in_(ids)))).scalars().all())
+
+        results = [{
+            "business_name": r.business_name,
+            "business_slug": r.business_slug,
+            "share_url": bp.share_url(r.business_slug),
+            "business_type": r.business_type,
+            "business_description": (r.business_description or "")[:220] or None,
+            "business_logo_url": r.business_logo_url,
+            "business_city": r.business_city,
+            "business_state": r.business_state,
+            "categories": bp.categories_for(r, has_live_storage=r.id in storage_owners,
+                                            has_carrier_listing=r.id in carriers),
+            "rating": r.rating or 0,
+            "total_ratings": r.total_ratings or 0,
+            "trust_tier": r.trust_tier or "newbie",
+            "verified": True,
+            "has_social": bool(r.social_links),
+        } for r in rows]
+        page = {"total": total, "results": results}
+        await cache.set_json(cache_key, page, DIRECTORY_CACHE_TTL_S)
+
+    for item in page["results"]:
+        item["is_you"] = bool(user.business_slug) and item["business_slug"] == user.business_slug
+    next_offset = offset + len(page["results"])
+    return {
+        "total": page["total"],
+        "results": page["results"],
+        "limit": limit,
+        "offset": offset,
+        "has_more": next_offset < page["total"],
+        "next_offset": next_offset if next_offset < page["total"] else None,
+        "filters": {"categories": list(bp.CATEGORIES)},
+    }
+
+
 # ==================== PUBLIC BUSINESS PAGE ====================
 
 @router.get("/api/business/{slug}")
@@ -53,7 +258,12 @@ async def get_business_page(
     slug: str,
     db: AsyncSession = Depends(get_db)
 ):
-    """Public business page — no auth required. Returns business profile + schedules."""
+    """Public business page — no auth required. Returns business profile + schedules.
+    Cached for a minute (Redis when configured): shared links can get bursts of visitors."""
+    from services import cache
+    cached = await cache.get_json(f"biz:{slug}")
+    if cached is not None:
+        return cached
     result = await db.execute(select(User).where(User.business_slug == slug))
     user = result.scalar_one_or_none()
     if not user:
@@ -71,6 +281,8 @@ async def get_business_page(
         "business_logo_url": user.business_logo_url,
         "business_website": user.business_website,
         "business_slug": user.business_slug,
+        "share_url": bp.share_url(user.business_slug),
+        "social_links": (user.social_links or {}) if user.verification_status == "verified" else {},
         "active_role": user.active_role,
         "trust_tier": user.trust_tier,
         "rating": user.rating,
@@ -139,7 +351,8 @@ async def get_business_page(
     profile["assets_summary"] = assets_summary
     profile["coverage_zones"] = coverage
     profile["coverage_states"] = sorted(states)
-    
+
+    await cache.set_json(f"biz:{slug}", profile, PUBLIC_PAGE_CACHE_TTL_S)
     return profile
 
 

@@ -188,6 +188,21 @@ export function LiveOrderPanel({ orderId, onChanged }) {
         }
     };
 
+    const confirmUpfront = async () => {
+        setSavingPay(true);
+        try {
+            await axios.post(`${API}/orders/${orderId}/upfront-received`);
+            toast.success('Upfront payment confirmed');
+            load();
+            onChanged?.();
+        } catch (e) {
+            const d = e.response?.data?.detail;
+            toast.error(typeof d === 'string' ? d : 'Could not confirm the upfront payment');
+        } finally {
+            setSavingPay(false);
+        }
+    };
+
     const fee = Number(live.payment?.delivery_fee || 0).toLocaleString('en-NG');
     const lastSeen = live.location?.timestamp ? new Date(live.location.timestamp) : null;
 
@@ -271,6 +286,27 @@ export function LiveOrderPanel({ orderId, onChanged }) {
                             {live.payment.method === 'cash' ? <Banknote className="w-4 h-4" /> : <Landmark className="w-4 h-4" />}
                             {live.payment.method === 'cash' ? 'Cash' : 'Bank transfer'}
                         </p>
+                    )}
+                    {live.payment.upfront_required && (
+                        <div className={`mt-3 rounded-md border px-3 py-2 text-xs ${live.payment.upfront_paid ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-amber-200 bg-amber-50 text-amber-900'}`}
+                            data-testid="live-upfront">
+                            <p className="font-medium">
+                                Upfront: {live.payment.upfront_percent}% · ₦{Number(live.payment.upfront_amount || 0).toLocaleString('en-NG')}
+                                {live.payment.upfront_paid ? ' — received ✓' : ' — before pickup'}
+                            </p>
+                            {!live.payment.upfront_paid && (
+                                <p className="mt-0.5">
+                                    {live.my_role === 'driver'
+                                        ? 'Confirm once the sender has paid you the upfront amount.'
+                                        : `Pay this to the driver before pickup; the remaining ₦${(Number(live.payment.delivery_fee || 0) - Number(live.payment.upfront_amount || 0)).toLocaleString('en-NG')} on delivery.`}
+                                </p>
+                            )}
+                            {live.payment.can_confirm_upfront && (
+                                <Button size="sm" className="mt-2 h-8 rounded-sm" disabled={savingPay} onClick={confirmUpfront} data-testid="confirm-upfront-btn">
+                                    I've received the upfront payment
+                                </Button>
+                            )}
+                        </div>
                     )}
                     <p className="text-[11px] text-muted-foreground mt-2">
                         {live.my_role === 'driver' ? 'Collect this from the sender as agreed.' : 'Pay the driver directly once the price is agreed. You can switch until delivery.'}

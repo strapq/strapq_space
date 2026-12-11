@@ -3,6 +3,7 @@ import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useAuth } from '@/contexts/AuthContext';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { PasswordInput } from '@/components/PasswordInput';
 import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
 import { toast } from 'sonner';
@@ -578,10 +579,9 @@ export default function RegisterPage() {
                         <div className="grid grid-cols-2 gap-4">
                             <div className="space-y-2">
                                 <Label htmlFor="password">Password *</Label>
-                                <Input
+                                <PasswordInput
                                     id="password"
                                     name="password"
-                                    type="password"
                                     placeholder="Min 6 chars"
                                     value={formData.password}
                                     onChange={handleChange}
@@ -591,10 +591,9 @@ export default function RegisterPage() {
                             </div>
                             <div className="space-y-2">
                                 <Label htmlFor="confirm_password">Confirm *</Label>
-                                <Input
+                                <PasswordInput
                                     id="confirm_password"
                                     name="confirm_password"
-                                    type="password"
                                     placeholder="Repeat"
                                     value={formData.confirm_password}
                                     onChange={handleChange}

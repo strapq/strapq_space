@@ -156,9 +156,9 @@ export function DriverDataProvider({ children }) {
   );
 
   const acceptJob = useCallback(
-    async (job) => {
+    async (job, upfrontPercent = 0) => {
       try {
-        return await api.acceptJob(job.id);
+        return await api.acceptJob(job.id, upfrontPercent);
       } finally {
         refreshLive();
       }

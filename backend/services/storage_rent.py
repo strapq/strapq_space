@@ -136,7 +136,8 @@ async def pay(db: AsyncSession, r: StorageRequest, renter: User, periods: int = 
 
 def effective_status(r: StorageRequest) -> str:
     """'active' rentals whose paid period has ended read as 'expired' until renewed."""
-    if r.status == "active" and r.paid_until and _utc(r.paid_until) < datetime.now(timezone.utc):
+    paid_until = _utc(r.paid_until) if r.paid_until else None
+    if r.status == "active" and paid_until is not None and paid_until < datetime.now(timezone.utc):
         return "expired"
     return r.status
 

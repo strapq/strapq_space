@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from sqlalchemy import select, and_
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from config import NEGOTIATION_MAX_ROUNDS
+from config import NEGOTIATION_MAX_ROUNDS, NEGOTIATION_MAX_COUNTERS  # noqa: F401
 from models import User, Order, LogisticsPartner, PriceNegotiation
 from services.job_claim import ACTIVE_NEGOTIATION_STATUSES, company_partner_for_driver
 from services.money import money
@@ -77,11 +77,23 @@ def is_live(neg: PriceNegotiation | None, now: datetime | None = None) -> bool:
     return exp is None or exp > (now or datetime.now(timezone.utc))
 
 
+def counters_used(neg: PriceNegotiation, side: str) -> int:
+    return int((neg.merchant_counters if side == "merchant" else neg.driver_counters) or 0)
+
+
+def counters_left(neg: PriceNegotiation, side: str) -> int:
+    return max(0, NEGOTIATION_MAX_COUNTERS - counters_used(neg, side))
+
+
+from services import upfront as _upfront  # noqa: E402
+
+
 def serialize(neg: PriceNegotiation | None, viewer: str) -> dict | None:
-    """Compact negotiation state for the driver ('driver') or merchant ('merchant') UI."""
+    """Compact negotiation state for the driver ('driver') or merchant ('merchant') UI.
+    Each side may send NEGOTIATION_MAX_COUNTERS counter-offers; rounds_left is the viewer's own."""
     if not neg:
         return None
-    rounds_left = max(0, NEGOTIATION_MAX_ROUNDS - (neg.round_count or 0))
+    rounds_left = counters_left(neg, viewer)
     waiting_on = "merchant" if neg.latest_by == "driver" else "driver"
     return {
         "id": neg.id,
@@ -91,8 +103,14 @@ def serialize(neg: PriceNegotiation | None, viewer: str) -> dict | None:
         "merchant_price": float(neg.merchant_price) if neg.merchant_price is not None else None,
         "driver_price": float(neg.driver_price) if neg.driver_price is not None else None,
         "round": neg.round_count or 0,
+        "merchant_counters": counters_used(neg, "merchant"),
+        "driver_counters": counters_used(neg, "driver"),
+        "max_counters": NEGOTIATION_MAX_COUNTERS,
         "rounds_left": rounds_left,
         "your_turn": waiting_on == viewer,
         "can_counter": waiting_on == viewer and rounds_left > 0,
         "expires_at": _aware(neg.expires_at).isoformat() if neg.expires_at else None,
+        # driver's upfront condition on the latest price (0 = none)
+        "upfront_percent": int(getattr(neg, "upfront_percent", None) or 0),
+        "upfront_amount": _upfront.amount(neg.latest_price, getattr(neg, "upfront_percent", None)) or 0,
     }

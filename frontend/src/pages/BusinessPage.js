@@ -25,6 +25,8 @@ const TRUST_TIER_COLORS = {
 };
 
 const DAYS_MAP = { 1: 'Mon', 2: 'Tue', 3: 'Wed', 4: 'Thu', 5: 'Fri', 6: 'Sat', 7: 'Sun' };
+const SOCIAL_LABELS = { instagram: 'Instagram', facebook: 'Facebook', x: 'X (Twitter)', linkedin: 'LinkedIn',
+    tiktok: 'TikTok', youtube: 'YouTube', whatsapp: 'WhatsApp' };
 
 export default function BusinessPage() {
     const { slug } = useParams();
@@ -255,6 +257,17 @@ export default function BusinessPage() {
                                     </span>
                                 )}
                             </div>
+                            {Object.keys(business.social_links || {}).length > 0 && (
+                                <div className="flex flex-wrap gap-2 mt-3" data-testid="business-social-links">
+                                    {Object.entries(business.social_links).map(([network, url]) => (
+                                        <a key={network} href={url} target="_blank" rel="noopener noreferrer"
+                                            className="inline-flex items-center gap-1 px-3 py-1 rounded-full border text-xs font-medium hover:border-primary/50 hover:text-primary transition-colors">
+                                            {SOCIAL_LABELS[network] || network}
+                                            <ExternalLink className="w-3 h-3" />
+                                        </a>
+                                    ))}
+                                </div>
+                            )}
                         </div>
                     </div>
                 </div>

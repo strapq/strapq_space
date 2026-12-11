@@ -219,6 +219,18 @@ async def resolve_delivery_locations(order_data) -> None:
 PAYMENT_METHODS = ("cash", "transfer")
 
 
+def _landmark(loc) -> Optional[str]:
+    """The landmark the sender typed (or the one embedded as "… (Landmark: X)" in the address)."""
+    if loc is None:
+        return None
+    lm = (getattr(loc, "landmark", None) or "").strip()
+    if not lm and loc.address:
+        import re as _re
+        m = _re.search(r"\(Landmark:\s*([^)]+)\)", loc.address) or _re.match(r"^Near\s+(.+)$", loc.address.strip())
+        lm = m.group(1).strip() if m else ""
+    return lm[:255] or None
+
+
 def normalize_payment_method(method: Optional[str]) -> str:
     m = (method or "transfer").strip().lower()
     if m in ("bank_transfer", "bank", "online"):
@@ -344,7 +356,15 @@ async def create_shipment(
         total_price = delivery_fee
 
     pick, drop = order_data.pickup_location, order_data.delivery_location
-    auto = order_data.auto_dispatch if order_data.auto_dispatch is not None else bool(dispatch)
+    is_later = order_data.is_instant is False and order_type in DELIVERY_TYPES
+    audience = (getattr(order_data, "delivery_audience", None) or "general").lower()
+    targets = list(dict.fromkeys(getattr(order_data, "target_driver_ids", None) or [])) or None
+    if audience in ("my_drivers", "both") and not targets:
+        raise HTTPException(status_code=422, detail="Pick at least one driver from My Drivers, or send to all drivers.")
+    if is_later and not order_data.preferred_date:
+        raise HTTPException(status_code=422, detail="Choose the date (or date window) for this delivery.")
+    # 'Later' deliveries sit on the board — no automatic proximity re-dispatch
+    auto = False if is_later else (order_data.auto_dispatch if order_data.auto_dispatch is not None else bool(dispatch))
 
     order = Order(
         merchant_id=user.id,
@@ -356,11 +376,13 @@ async def create_shipment(
         pickup_state=pick.state if pick else None,
         pickup_lat=pick.lat if pick else None,
         pickup_lng=pick.lng if pick else None,
+        pickup_landmark=_landmark(pick),
         delivery_address=drop.address if drop else None,
         delivery_city=drop.city if drop else None,
         delivery_state=drop.state if drop else None,
         delivery_lat=drop.lat if drop else None,
         delivery_lng=drop.lng if drop else None,
+        delivery_landmark=_landmark(drop),
         storage_duration_days=order_data.storage_duration_days,
         slots_booked=order_data.slots_needed,
         delivery_fee=delivery_fee,
@@ -368,6 +390,10 @@ async def create_shipment(
         assigned_partner_id=assigned_partner_id,
         notes=order_data.notes,
         preferred_date=order_data.preferred_date,
+        date_window_end=getattr(order_data, "date_window_end", None) if is_later else None,
+        delivery_audience=audience,
+        target_driver_ids=targets if audience != "general" else None,
+        return_trip_id=getattr(order_data, "return_trip_id", None),
         is_instant=order_data.is_instant if order_data.is_instant is not None else True,
         payment_bearer=order_data.payment_bearer or "sender",
         payment_method=normalize_payment_method(getattr(order_data, "payment_method", None)),
@@ -391,6 +417,8 @@ async def create_shipment(
     await notify_recipient(order, user, db)
 
     result = None
-    if dispatch and order_type in DELIVERY_TYPES:
+    if order_type in DELIVERY_TYPES and (dispatch or (is_later and order.target_driver_ids)):
+        # Instant: nearby drivers (+ chosen saved drivers). Later: only the chosen saved drivers get
+        # a direct offer; everyone else finds it on the delivery board.
         result = await fill_offers(order, db, exclude_driver_ids=order_data.exclude_driver_ids or [])
     return order, result

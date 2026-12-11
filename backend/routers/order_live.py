@@ -19,6 +19,7 @@ from database import get_db
 from dependencies import Actor, get_actor
 from models import ChatMessage, Order, OrderLocation, User
 from services import recipient_tracker as rt
+from services import upfront as upfront_rules
 
 router = APIRouter(tags=["Tracking"])
 
@@ -120,6 +121,10 @@ async def live_order(order_id: str, actor: Actor = Depends(get_actor), db: Async
             "delivery_fee": order.delivery_fee or order.total_price or 0,
             "bearer": order.payment_bearer or "sender",
             "can_change": role == "sender" and order.status not in CLOSED,
+            # driver's upfront condition (paid before pickup) and whether the driver confirmed it
+            **upfront_rules.order_view(order),
+            "can_confirm_upfront": role == "driver" and bool(order.upfront_percent) and not order.upfront_paid_at
+                                   and order.status not in CLOSED,
         },
         "chat": {"enabled": accepted and order.status != "cancelled", "unread": unread},
         # self | on_platform | off_platform | email_only — drives the "recipient" box on the panel
@@ -137,3 +142,27 @@ async def live_order(order_id: str, actor: Actor = Depends(get_actor), db: Async
         "delivered_at": _iso(order.delivery_verified_at),
         "created_at": _iso(order.created_at),
     }
+
+
+@router.post("/api/orders/{order_id}/upfront-received")
+async def confirm_upfront_received(order_id: str, actor: Actor = Depends(get_actor),
+                                   db: AsyncSession = Depends(get_db)):
+    """Assigned driver confirms the sender paid the agreed upfront amount."""
+    from datetime import datetime, timezone
+    from dependencies import notify_user
+    order = await db.get(Order, order_id)
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    if order.assigned_driver_id != actor.user.id or not order.job_accepted_at:
+        raise HTTPException(status_code=403, detail="Only the assigned driver can confirm this")
+    if not order.upfront_percent:
+        raise HTTPException(status_code=400, detail="This delivery has no upfront payment")
+    if order.status in CLOSED:
+        raise HTTPException(status_code=409, detail="This delivery is closed")
+    if not order.upfront_paid_at:
+        order.upfront_paid_at = datetime.now(timezone.utc)
+        await db.commit()
+        await notify_user(order.merchant_id, "Upfront payment received ✅",
+                          f"Your driver confirmed the upfront payment for {order.tracking_code}.",
+                          f"/track/{order.tracking_code}", db)
+    return {"status": "confirmed", **upfront_rules.order_view(order)}

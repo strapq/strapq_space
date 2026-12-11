@@ -74,7 +74,8 @@ DELIVERY_ASSET_TYPES = set(VEHICLE_TYPES)
 # Expanding-radius search (km): 100 m → 500 m → 1 km → 5 km by default (config.MATCH_RADIUS_TIERS_KM).
 # The nearest ring that has drivers wins; a wider ring is only searched when the
 # inner rings can't fill the offer slots. Drivers beyond the last ring are never matched.
-from config import MATCH_RADIUS_TIERS_KM, MATCH_LOCATION_STALE_MINUTES  # noqa: E402
+from config import MATCH_RADIUS_TIERS_KM, MATCH_LOCATION_STALE_MINUTES, BOARD_MAX_OFFERS  # noqa: E402
+from services.job_view import closes_at  # noqa: E402
 
 # Kept for callers that still pass/compare it: the outermost ring.
 DEFAULT_MAX_RADIUS_KM = MATCH_RADIUS_TIERS_KM[-1]
@@ -103,6 +104,18 @@ def bounding_box(lat: float, lng: float, radius_km: float) -> tuple[float, float
     dlat = radius_km / _KM_PER_DEG_LAT
     dlng = radius_km / (_KM_PER_DEG_LAT * max(math.cos(math.radians(lat)), 0.01))
     return lat - dlat, lat + dlat, lng - dlng, lng + dlng
+
+
+_DRIVER_COLS = (
+    User.id, User.full_name, User.phone, User.rating, User.total_ratings, User.trust_tier,
+    User.total_trips, User.current_lat, User.current_lng, User.driver_type, User.company_id,
+    User.wallet_balance, User.max_debt_allowed, User.vehicle_make, User.vehicle_model_name,
+    User.vehicle_plate, User.vehicle_color, User.vehicle_fuel_type,
+)
+_ASSET_COLS = (
+    Asset.id, Asset.owner_id, Asset.asset_type, Asset.size_class, Asset.seat_count,
+    Asset.vehicle_make, Asset.vehicle_model, Asset.registration_number, Asset.fuel_type,
+)
 
 
 def ring_for(distance_km: float, rings: list[float]) -> float | None:
@@ -160,8 +173,11 @@ async def search_drivers(
         eligible_statuses.append("away")
 
     min_lat, max_lat, min_lng, max_lng = bounding_box(pickup_lat, pickup_lng, rings[-1])
+    wanted_types = (vehicle_types or list(DELIVERY_ASSET_TYPES)) if order_type == "delivery" else None
+    # Only the columns matching + scoring need (plain rows, not ORM entities): avoids pulling
+    # ~100 user columns incl. encrypted KYC fields, and doesn't pollute the session identity map.
     driver_query = (
-        select(User)
+        select(*_DRIVER_COLS)
         .where(
             and_(
                 User.driver_status.in_(eligible_statuses),
@@ -186,9 +202,14 @@ async def search_drivers(
     # Logistics-company order: only that company's own drivers (and the owner)
     if company_user_id:
         driver_query = driver_query.where(or_(User.company_id == company_user_id, User.id == company_user_id))
+    # Vehicle type filter in SQL: drivers without an available vehicle of a wanted type are never loaded
+    if wanted_types:
+        driver_query = driver_query.where(User.id.in_(
+            select(Asset.owner_id).where(and_(Asset.status == "available", Asset.asset_type.in_(wanted_types)))
+        ))
 
     candidates = []
-    for driver in (await db.execute(driver_query)).scalars().all():
+    for driver in (await db.execute(driver_query)).all():
         # Independent drivers must be able to cover the wallet rule to accept
         if (min_wallet_balance is not None and is_independent_wallet(driver)
                 and (driver.wallet_balance or 0) < min_wallet_balance):
@@ -201,14 +222,14 @@ async def search_drivers(
         return empty
 
     # Vehicles for all candidates in one query (no per-driver round trips)
-    asset_query = select(Asset).where(and_(
+    asset_query = select(*_ASSET_COLS).where(and_(
         Asset.owner_id.in_([d.id for d, _ in candidates]),
         Asset.status == "available",
     ))
-    if order_type == "delivery":
-        asset_query = asset_query.where(Asset.asset_type.in_(vehicle_types or list(DELIVERY_ASSET_TYPES)))
+    if wanted_types:
+        asset_query = asset_query.where(Asset.asset_type.in_(wanted_types))
     by_owner: dict[str, list] = {}
-    for a in (await db.execute(asset_query.order_by(Asset.created_at))).scalars().all():
+    for a in (await db.execute(asset_query.order_by(Asset.created_at))).all():
         by_owner.setdefault(a.owner_id, []).append(a)
 
     found = []
@@ -377,7 +398,6 @@ async def fill_offers(
         _record_exclusions(order, exclude_driver_ids, already, db, reason="removed_by_merchant")
 
     active = [o for o in offers if o.status == "offered"]
-    need = max(0, target - len(active)) if has_coords else 0
 
     city_keys, city = (await match_city_keys(order.pickup_lat, order.pickup_lng, order.pickup_city)
                        if has_coords else (set(), order.pickup_city))
@@ -386,10 +406,33 @@ async def fill_offers(
     new_drivers: list[dict] = []
     radius_km = None
     first_offer = order.job_offered_at is None
+    fee = order.delivery_fee or order.total_price or 0
+    min_wallet = required_wallet_balance(fee) if fee and float(fee) > 0 else None
+    audience = (getattr(order, "delivery_audience", None) or "general").lower()
+    is_later = order.is_instant is False
+    next_rank = max((o.rank or 0 for o in offers), default=0) + 1
 
-    # own_system carriers dispatch from their FMS — no in-app offers (services/fms.py)
+    def _add_offer(d: dict):
+        nonlocal next_rank
+        offer = OrderOffer(
+            order_id=order.id, driver_id=d["driver_id"], asset_id=d.get("asset_id"), status="offered",
+            rank=next_rank, score=d.get("score"), distance_km=d.get("distance_km"),
+            eta_minutes=d.get("eta_minutes"), offered_at=now,
+        )
+        db.add(offer)
+        active.append(offer)
+        new_drivers.append(d)
+        already.add(d["driver_id"])
+        next_rank += 1
+
+    # 1. The sender's own saved drivers ("My Drivers" / "Both"): offered directly, wherever they are
+    if audience in ("my_drivers", "both") and getattr(order, "target_driver_ids", None) and fms.offers_in_app(partner):
+        for d in await saved_driver_candidates(order, db, exclude=already, min_wallet_balance=min_wallet):
+            _add_offer(d)
+    need = 0 if (is_later or audience == "my_drivers") else max(0, target - len(active)) if has_coords else 0
+
+    # 2. Nearby drivers (instant only). own_system carriers dispatch from their FMS — no in-app offers
     if need and fms.offers_in_app(partner):
-        fee = order.delivery_fee or order.total_price or 0
         search = await search_drivers(
             pickup_lat=order.pickup_lat,
             pickup_lng=order.pickup_lng,
@@ -404,27 +447,11 @@ async def fill_offers(
             min_vehicle_size=order.vehicle_size,
             min_seats=order.min_seats,
             # Don't offer to independent drivers who couldn't accept (wallet rule)
-            min_wallet_balance=required_wallet_balance(fee) if fee and float(fee) > 0 else None,
+            min_wallet_balance=min_wallet,
         )
-        drivers = search["drivers"]
         radius_km = search["radius_km"]
-        next_rank = max((o.rank or 0 for o in offers), default=0) + 1
-        for d in drivers:
-            offer = OrderOffer(
-                order_id=order.id,
-                driver_id=d["driver_id"],
-                asset_id=d["asset_id"],
-                status="offered",
-                rank=next_rank,
-                score=d["score"],
-                distance_km=d["distance_km"],
-                eta_minutes=d["eta_minutes"],
-                offered_at=now,
-            )
-            db.add(offer)
-            active.append(offer)
-            new_drivers.append(d)
-            next_rank += 1
+        for d in search["drivers"]:
+            _add_offer(d)
 
     # Keep legacy fields in sync for code that still reads them
     order.assigned_assets = [o.asset_id for o in active if o.asset_id]
@@ -447,16 +474,22 @@ async def fill_offers(
         await fms.fire_job_event(db, order, "job.offered", partner)
 
     if notify:
+        sender_first = None
+        if any(d.get("is_saved_driver") for d in new_drivers):
+            sender = await db.get(User, order.merchant_id)
+            sender_first = ((sender.full_name or sender.business_name or "A customer").split() or ["A customer"])[0] if sender else "A customer"
         for d in new_drivers:
             try:
-                await notify_user(
-                    d["driver_id"],
-                    "🚚 New Job Available!",
-                    f"Delivery job {order.tracking_code} — {d['distance_km']}km away, "
-                    f"ETA {d['eta_minutes']} min. Accept now!",
-                    "/driver",
-                    db,
-                )
+                if d.get("is_saved_driver"):
+                    when = f"for {order.preferred_date}" if is_later and order.preferred_date else "now"
+                    title, body = ("📩 Request from your customer",
+                                   f"{sender_first} sent you a delivery request {when} "
+                                   f"({order.pickup_city or 'pickup'} → {order.delivery_city or 'drop-off'}). Send your offer!")
+                else:
+                    title, body = ("🚚 New Job Available!",
+                                   f"Delivery job {order.tracking_code} — {d['distance_km']}km away, "
+                                   f"ETA {d['eta_minutes']} min. Accept now!")
+                await notify_user(d["driver_id"], title, body, "/driver", db)
             except Exception as e:
                 logger.error(f"Failed to notify driver {d['driver_id']}: {e}")
 
@@ -469,10 +502,73 @@ async def fill_offers(
     return {"new": new_drivers, "active_count": len(active), "city": city, "radius_km": radius_km}
 
 
+async def saved_driver_candidates(order_or_data, db: AsyncSession, *, sender_id: str | None = None,
+                                  exclude: set[str] | None = None,
+                                  min_wallet_balance: float | None = None) -> list[dict]:
+    """The sender's chosen saved drivers ('My Drivers') who can take the job, in the same dict
+    shape as search_drivers results (+ is_saved_driver / preferred_name). Distance is not a
+    filter — the sender picked them — but is reported when the driver has a GPS fix."""
+    from models import SavedDriver
+    ids = [i for i in dict.fromkeys(getattr(order_or_data, "target_driver_ids", None) or []) if i not in (exclude or set())]
+    sender_id = sender_id or getattr(order_or_data, "merchant_id", None)
+    if not ids or not sender_id:
+        return []
+    pick = getattr(order_or_data, "pickup_lat", None), getattr(order_or_data, "pickup_lng", None)
+    if pick[0] is None and getattr(order_or_data, "pickup_location", None) is not None:
+        pick = order_or_data.pickup_location.lat, order_or_data.pickup_location.lng
+    wanted = compatible_types_for(order_vehicle_types(order_or_data))
+
+    rows = (await db.execute(
+        select(SavedDriver.preferred_name, *_DRIVER_COLS)
+        .join(User, User.id == SavedDriver.driver_id)
+        .where(and_(SavedDriver.sender_id == sender_id, SavedDriver.driver_id.in_(ids),
+                    User.verification_status == "verified", User.driver_onboarding_complete == True))  # noqa: E712
+    )).all()
+    if not rows:
+        return []
+    asset_q = select(*_ASSET_COLS).where(and_(Asset.owner_id.in_([r.id for r in rows]), Asset.status == "available"))
+    if wanted:
+        asset_q = asset_q.where(Asset.asset_type.in_(wanted))
+    assets: dict[str, list] = {}
+    for a in (await db.execute(asset_q.order_by(Asset.created_at))).all():
+        assets.setdefault(a.owner_id, []).append(a)
+
+    out = []
+    for r in rows:
+        asset = next((a for a in assets.get(r.id, []) if meets_requirement(
+            a.size_class, a.seat_count, getattr(order_or_data, "vehicle_size", None),
+            getattr(order_or_data, "min_seats", None))), None)
+        if not asset:
+            continue          # their vehicle doesn't fit what the sender asked for
+        if min_wallet_balance is not None and is_independent_wallet(r) and (r.wallet_balance or 0) < min_wallet_balance:
+            continue
+        dist = (calculate_distance(pick[0], pick[1], r.current_lat, r.current_lng)
+                if None not in (pick[0], pick[1], r.current_lat, r.current_lng) else None)
+        out.append({
+            "driver_id": r.id, "full_name": r.preferred_name or r.full_name, "preferred_name": r.preferred_name,
+            "rating": r.rating or 0, "total_ratings": r.total_ratings or 0,
+            "trust_tier": r.trust_tier or "newbie", "total_trips": r.total_trips or 0,
+            "distance_km": round(dist, 2) if dist is not None else None,
+            "distance_m": int(round(dist * 1000)) if dist is not None else None,
+            "eta_minutes": max(1, int((dist / 25) * 60)) if dist is not None else None,
+            "score": 1.0, "search_ring_km": None, "asset_id": asset.id,
+            "vehicle": {"type": asset.asset_type, "make": asset.vehicle_make or r.vehicle_make,
+                        "model": asset.vehicle_model or r.vehicle_model_name,
+                        "plate": asset.registration_number or r.vehicle_plate, "color": r.vehicle_color,
+                        "fuel_type": asset.fuel_type or r.vehicle_fuel_type},
+            "driver_type": r.driver_type or "independent", "company_id": r.company_id,
+            "is_saved_driver": True,
+        })
+    return out
+
+
 async def expire_driver_offers(driver_id: str, db: AsyncSession, reason: str = "driver_offline") -> int:
-    """Withdraw a driver's open offers (e.g. they went offline) and refill those orders."""
+    """Withdraw a driver's open offers (e.g. they went offline) and refill those orders.
+    Offers on 'Later' (board) deliveries stay live — the driver doesn't need to be online today."""
     rows = await db.execute(
-        select(OrderOffer).where(and_(OrderOffer.driver_id == driver_id, OrderOffer.status == "offered"))
+        select(OrderOffer).join(Order, Order.id == OrderOffer.order_id)
+        .where(and_(OrderOffer.driver_id == driver_id, OrderOffer.status == "offered",
+                    or_(Order.is_instant.is_(None), Order.is_instant == True)))  # noqa: E712
     )
     offers = rows.scalars().all()
     if not offers:
@@ -513,6 +609,10 @@ async def serialize_order_offers(order: Order, db: AsyncSession) -> dict:
         ))
     )).scalars().all()
     live_negs = {n.driver_id: n for n in negs if negotiation_rules.is_live(n)}
+    from models import SavedDriver
+    saved = {sid: name for sid, name in (await db.execute(
+        select(SavedDriver.driver_id, SavedDriver.preferred_name).where(SavedDriver.sender_id == order.merchant_id)
+    )).all()}
     for offer, driver, asset in rows.all():
         item = {
             "offer_id": offer.id,
@@ -526,7 +626,8 @@ async def serialize_order_offers(order: Order, db: AsyncSession) -> dict:
             "responded_at": offer.responded_at.isoformat() if offer.responded_at else None,
             "driver": {
                 "id": driver.id,
-                "full_name": driver.full_name,
+                "full_name": saved.get(driver.id) or driver.full_name,
+                "is_saved_driver": driver.id in saved,
                 "rating": driver.rating or 0,
                 "total_ratings": driver.total_ratings or 0,
                 "trust_tier": driver.trust_tier or "newbie",
@@ -544,7 +645,9 @@ async def serialize_order_offers(order: Order, db: AsyncSession) -> dict:
             },
         }
         if offer.status == "offered":
-            item["negotiation"] = negotiation_rules.serialize(live_negs.get(driver.id), "merchant")
+            neg = live_negs.get(driver.id)
+            item["negotiation"] = negotiation_rules.serialize(neg, "merchant")
+            item["offer_price"] = float(neg.latest_price) if neg and neg.latest_price is not None else None
             active.append(item)
         elif offer.status == "accepted":
             accepted = item
@@ -559,7 +662,12 @@ async def serialize_order_offers(order: Order, db: AsyncSession) -> dict:
         "tracking_code": order.tracking_code,
         "order_status": order.status,
         "city": city,
-        "target": OFFER_TARGET,
+        "is_instant": order.is_instant is not False,
+        "preferred_date": order.preferred_date,
+        "date_window_end": getattr(order, "date_window_end", None),
+        "closes_at": closes_at(order) if order.is_instant is False else None,
+        "delivery_audience": getattr(order, "delivery_audience", None) or "general",
+        "target": BOARD_MAX_OFFERS if order.is_instant is False else OFFER_TARGET,
         "active_count": len(active),
         "active": active,
         "accepted": accepted,

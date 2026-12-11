@@ -11,13 +11,16 @@ import { Textarea } from '@/components/ui/textarea';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { AvailabilityCard } from '@/components/driver/AvailabilityCard';
 import { JobNegotiation, OrderCapacityStepper } from '@/components/driver/JobNegotiation';
+import { DeliveryBoardTab } from '@/components/driver/DeliveryBoardTab';
+import { ReturnTripsTab } from '@/components/driver/ReturnTripsTab';
+import { UpfrontSlider, UpfrontBadge } from '@/components/UpfrontSlider';
 import { DriverHandoverActions } from '@/components/handover/DriverHandoverActions';
 import { usePublicConfig } from '@/hooks/usePublicConfig';
 import { NotificationBell } from '@/components/NotificationBell';
-import { 
-    Package, 
-    MapPin, 
-    Navigation, 
+import {
+    Package,
+    MapPin,
+    Navigation,
     Phone,
     Clock,
     CheckCircle2,
@@ -112,6 +115,7 @@ export default function DriverAppPage() {
     const { user, logout } = useAuth();
     const { require_delivery_code: requireCode } = usePublicConfig();
     const [activeTab, setActiveTab] = useState('pending');
+    const [upfrontByJob, setUpfrontByJob] = useState({});      // job id -> upfront % before accepting
     const [pendingJobs, setPendingJobs] = useState([]);
     const [activeJobs, setActiveJobs] = useState([]);
     const [selectedJob, setSelectedJob] = useState(null);
@@ -279,10 +283,15 @@ export default function DriverAppPage() {
     }, [driverStatus, fetchPendingJobs]);
 
     // Accept job
-    const acceptJob = async (jobId) => {
+    const acceptJob = async (jobId, upfrontPercent = 0) => {
         setSubmitting(true);
         try {
-            await axios.post(`${API}/driver/jobs/${jobId}/accept`);
+            const res = await axios.post(`${API}/driver/jobs/${jobId}/accept`, { upfront_percent: upfrontPercent || 0 });
+            if (res.data?.status === 'awaiting_sender') {
+                toast.success(`Sent to the sender with ${upfrontPercent}% upfront — the job is yours once they agree`);
+                fetchPendingJobs();
+                return;
+            }
             toast.success('Job accepted! You can start the delivery now.');
             fetchPendingJobs();
             fetchJobs();
@@ -370,8 +379,8 @@ export default function DriverAppPage() {
                                 </span>
                             </div>
                         )}
-                        <Button 
-                            variant="ghost" 
+                        <Button
+                            variant="ghost"
                             size="icon"
                             onClick={logout}
                             className="text-white hover:bg-white/20"
@@ -424,17 +433,23 @@ export default function DriverAppPage() {
             {/* Tabs for Pending / Active Jobs */}
             <div className="px-4">
                 <Tabs value={activeTab} onValueChange={setActiveTab}>
-                    <TabsList className="grid grid-cols-2 w-full rounded-sm">
-                        <TabsTrigger value="pending" className="rounded-sm relative" data-testid="tab-pending">
-                            Pending Jobs
+                    <TabsList className="grid grid-cols-4 w-full rounded-sm">
+                        <TabsTrigger value="pending" className="rounded-sm relative text-xs sm:text-sm" data-testid="tab-pending">
+                            Offers
                             {pendingJobs.length > 0 && (
-                                <span className="ml-2 w-5 h-5 bg-red-500 text-white rounded-full text-xs flex items-center justify-center">
+                                <span className="ml-1.5 w-4 h-4 bg-red-500 text-white rounded-full text-[10px] flex items-center justify-center">
                                     {pendingJobs.length}
                                 </span>
                             )}
                         </TabsTrigger>
-                        <TabsTrigger value="active" className="rounded-sm" data-testid="tab-active">
-                            Active Jobs
+                        <TabsTrigger value="board" className="rounded-sm text-xs sm:text-sm" data-testid="tab-board">
+                            Requests
+                        </TabsTrigger>
+                        <TabsTrigger value="return-trips" className="rounded-sm text-xs sm:text-sm" data-testid="tab-return-trips">
+                            Return trip
+                        </TabsTrigger>
+                        <TabsTrigger value="active" className="rounded-sm text-xs sm:text-sm" data-testid="tab-active">
+                            Active
                         </TabsTrigger>
                     </TabsList>
 
@@ -459,8 +474,13 @@ export default function DriverAppPage() {
                                         <div className="flex items-center justify-between mb-3">
                                             <Badge className="bg-amber-100 text-amber-700">
                                                 <Clock className="w-3 h-3 mr-1" />
-                                                Awaiting Response
+                                                {job.is_instant === false ? `Later · ${job.preferred_date || ''}` : 'Awaiting Response'}
                                             </Badge>
+                                            {job.from_saved_customer && (
+                                                <Badge className="bg-emerald-100 text-emerald-700" data-testid="saved-customer-badge">
+                                                    <Star className="w-3 h-3 mr-1" /> Your customer
+                                                </Badge>
+                                            )}
                                             <span className="text-xs text-muted-foreground flex items-center gap-2">
                                                 {job.carrier && (
                                                     <Badge variant="outline" className="border-violet-200 text-violet-700 bg-white" data-testid="job-carrier-badge">
@@ -470,19 +490,31 @@ export default function DriverAppPage() {
                                                 {job.tracking_code}
                                             </span>
                                         </div>
-                                        
-                                        {/* Route */}
-                                        <div className="flex items-center gap-2 text-sm mb-3">
-                                            <MapPin className="w-4 h-4 text-blue-600" />
-                                            <span className="font-medium">{job.pickup_location.city}</span>
-                                            <ArrowRight className="w-4 h-4 text-muted-foreground" />
-                                            <MapPin className="w-4 h-4 text-green-600" />
-                                            <span className="font-medium">{job.delivery_location?.city || 'Storage'}</span>
+
+                                        {/* Route: instant = full addresses; Later = area + landmark until accepted */}
+                                        <div className="grid grid-cols-[auto_1fr] gap-x-2 gap-y-1.5 text-sm mb-3">
+                                            <MapPin className="w-4 h-4 text-blue-600 mt-0.5" />
+                                            <div>
+                                                <span className="font-medium">{job.pickup_location.address || [job.pickup_location.city, job.pickup_location.state].filter(Boolean).join(', ')}</span>
+                                                {job.pickup_location.address && <span className="block text-xs text-muted-foreground">{[job.pickup_location.city, job.pickup_location.state].filter(Boolean).join(', ')}</span>}
+                                                {!job.pickup_location.address && job.pickup_location.landmark && <span className="block text-xs text-muted-foreground">Landmark: {job.pickup_location.landmark}</span>}
+                                            </div>
+                                            <MapPin className="w-4 h-4 text-green-600 mt-0.5" />
+                                            <div>
+                                                <span className="font-medium">{job.delivery_location?.address || [job.delivery_location?.city, job.delivery_location?.state].filter(Boolean).join(', ') || 'Storage'}</span>
+                                                {job.delivery_location?.address && <span className="block text-xs text-muted-foreground">{[job.delivery_location.city, job.delivery_location.state].filter(Boolean).join(', ')}</span>}
+                                                {!job.delivery_location?.address && job.delivery_location?.landmark && <span className="block text-xs text-muted-foreground">Landmark: {job.delivery_location.landmark}</span>}
+                                            </div>
                                         </div>
 
-                                        {/* Items */}
+                                        {/* Items: quantity + unit (not weight) */}
+                                        <div className="flex flex-wrap gap-1.5 mb-2">
+                                            {(job.items || []).map((it, i) => (
+                                                <span key={i} className="text-xs bg-white border rounded px-2 py-0.5"><span className="font-medium">{it.quantity} {it.unit}</span> {it.name}</span>
+                                            ))}
+                                        </div>
                                         <div className="text-sm text-muted-foreground mb-3">
-                                            {job.items.length} item(s) • {job.order_type}
+                                            {job.order_type}
                                             {job.distance_km != null && (
                                                 <span className="ml-1">• {job.distance_km} km to pickup • ~{job.eta_minutes} min</span>
                                             )}
@@ -510,9 +542,17 @@ export default function DriverAppPage() {
                                         {/* Name your price / merchant reply */}
                                         <JobNegotiation job={job} onChanged={refreshOffers} />
 
+                                        {/* Optional upfront payment (sent to the sender to agree) */}
+                                        {job.upfront_percent > 0 ? (
+                                            <div className="mb-3"><UpfrontBadge percent={job.upfront_percent} price={job.delivery_fee} /> <span className="text-[11px] text-muted-foreground">agreed with the booking</span></div>
+                                        ) : !job.negotiation && job.can_negotiate && (
+                                            <UpfrontSlider className="mb-3" value={upfrontByJob[job.id] || 0} price={job.delivery_fee}
+                                                onChange={(v) => setUpfrontByJob((m) => ({ ...m, [job.id]: v }))} testId={`accept-upfront-${job.id}`} />
+                                        )}
+
                                         {/* Action Buttons */}
                                         <div className="grid grid-cols-2 gap-3">
-                                            <Button 
+                                            <Button
                                                 variant="outline"
                                                 className="rounded-sm border-red-200 text-red-600 hover:bg-red-50"
                                                 onClick={() => {
@@ -524,9 +564,9 @@ export default function DriverAppPage() {
                                                 <XCircle className="w-4 h-4 mr-2" />
                                                 Reject
                                             </Button>
-                                            <Button 
+                                            <Button
                                                 className="rounded-sm bg-green-600 hover:bg-green-700"
-                                                onClick={() => acceptJob(job.id)}
+                                                onClick={() => acceptJob(job.id, job.negotiation ? 0 : (upfrontByJob[job.id] || 0))}
                                                 disabled={submitting}
                                                 data-testid="accept-job-btn"
                                             >
@@ -546,6 +586,16 @@ export default function DriverAppPage() {
                         )}
                     </TabsContent>
 
+                    {/* Delivery Requests ("Later" deliveries) */}
+                    <TabsContent value="board">
+                        <DeliveryBoardTab onChanged={refreshOffers} />
+                    </TabsContent>
+
+                    {/* Return trips (any vehicle) */}
+                    <TabsContent value="return-trips">
+                        <ReturnTripsTab />
+                    </TabsContent>
+
                     {/* Active Jobs */}
                     <TabsContent value="active" className="mt-4 space-y-3">
                         {/* Selected Job Detail */}
@@ -554,8 +604,8 @@ export default function DriverAppPage() {
                                 <CardHeader className="pb-2">
                                     <div className="flex items-center justify-between">
                                         <CardTitle className="text-lg">Active Delivery</CardTitle>
-                                        <Button 
-                                            variant="ghost" 
+                                        <Button
+                                            variant="ghost"
                                             size="sm"
                                             onClick={() => setSelectedJob(null)}
                                         >
@@ -635,7 +685,7 @@ export default function DriverAppPage() {
                                     {/* Action Buttons */}
                                     <div className="grid grid-cols-2 gap-3">
                                         {selectedJob.status === 'in_transit' && (
-                                            <Button 
+                                            <Button
                                                 variant="outline"
                                                 className="rounded-sm col-span-2"
                                                 onClick={() => sendLocationUpdate()}
@@ -647,8 +697,8 @@ export default function DriverAppPage() {
                                         {selectedJob.status === 'delivered' && selectedJob.driver_rating && (
                                             <div className="col-span-2 text-center py-2">
                                                 <div className="flex items-center justify-center gap-1">
-                                                    {[1,2,3,4,5].map((star) => (
-                                                        <Star 
+                                                    {[1, 2, 3, 4, 5].map((star) => (
+                                                        <Star
                                                             key={star}
                                                             className={`w-5 h-5 ${star <= selectedJob.driver_rating ? 'fill-yellow-400 text-yellow-400' : 'text-gray-300'}`}
                                                         />
@@ -661,7 +711,7 @@ export default function DriverAppPage() {
 
                                     {/* Navigation Button */}
                                     {selectedJob.delivery_location && selectedJob.status === 'in_transit' && (
-                                        <a 
+                                        <a
                                             href={`https://www.google.com/maps/dir/?api=1&destination=${selectedJob.delivery_location.lat || ''},${selectedJob.delivery_location.lng || ''}`}
                                             target="_blank"
                                             rel="noopener noreferrer"
@@ -690,8 +740,8 @@ export default function DriverAppPage() {
                             </Card>
                         ) : (
                             activeJobs.map((job) => (
-                                <Card 
-                                    key={job.id} 
+                                <Card
+                                    key={job.id}
                                     className={`rounded-sm cursor-pointer transition-all ${selectedJob?.id === job.id ? 'ring-2 ring-primary' : ''}`}
                                     onClick={() => setSelectedJob(job)}
                                     data-testid="job-card"
@@ -764,7 +814,7 @@ export default function DriverAppPage() {
                         <Button variant="outline" onClick={() => setRejectDialogOpen(false)}>
                             Cancel
                         </Button>
-                        <Button 
+                        <Button
                             variant="destructive"
                             onClick={rejectJob}
                             disabled={submitting}

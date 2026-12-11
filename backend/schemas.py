@@ -218,7 +218,15 @@ class OrderCreate(BaseModel):
     preferred_date: Optional[str] = None
     storage_category: Optional[str] = None
     perishable_type: Optional[str] = None
-    is_instant: Optional[bool] = True  # True = instant delivery, False = scheduled/flexible
+    is_instant: Optional[bool] = True  # True = "Now" (nearby drivers), False = "Later" (delivery board)
+    # "Later": the request sits on the board between preferred_date and date_window_end (YYYY-MM-DD)
+    date_window_end: Optional[str] = Field(None, max_length=50)
+    # Who gets the request: general (all drivers) | my_drivers (only target_driver_ids) | both
+    delivery_audience: Optional[str] = Field("general", pattern="^(general|my_drivers|both)$")
+    target_driver_ids: Optional[List[str]] = Field(None, max_length=20)
+    # Instant search: cap the first pass (e.g. 0.5 km); the sender can then widen it up to 50 km
+    max_radius_km: Optional[float] = Field(None, gt=0, le=50)
+    return_trip_id: Optional[str] = Field(None, max_length=36)   # set by POST /api/return-trips/{id}/book
     # Drivers the merchant removed from the recommendation list (never offered this order)
     exclude_driver_ids: Optional[List[str]] = None
     # Optional vehicle requirements: vehicle must be at least this size / have this many seats
@@ -448,6 +456,9 @@ class DriverVehicleRequest(BaseModel):
 
 class NegotiationOfferRequest(BaseModel):
     price: float
+    # Driver only: % of the price to be paid upfront before pickup (0 = none). Omit on a counter to
+    # keep the previous value. Ignored for senders (they accept or decline the driver's condition).
+    upfront_percent: Optional[int] = Field(None, ge=0, le=100)
     # Merchant counters: which driver's negotiation (several drivers may negotiate at once)
     negotiation_id: Optional[str] = None
 

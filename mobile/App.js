@@ -27,6 +27,8 @@ import LoginScreen from './src/screens/LoginScreen';
 import HomeScreen from './src/screens/HomeScreen';
 import OffersScreen from './src/screens/OffersScreen';
 import JobsScreen from './src/screens/JobsScreen';
+import RequestsScreen from './src/screens/RequestsScreen';
+import ReturnTripsScreen from './src/screens/ReturnTripsScreen';
 import JobDetailScreen from './src/screens/JobDetailScreen';
 import EarningsScreen from './src/screens/EarningsScreen';
 import SettingsScreen from './src/screens/SettingsScreen';
@@ -45,6 +47,7 @@ const headerOptions = {
 const TAB_ICONS = {
   Home: ['home', 'home-outline'],
   Offers: ['notifications', 'notifications-outline'],
+  Requests: ['file-tray-full', 'file-tray-full-outline'],
   Jobs: ['cube', 'cube-outline'],
   Earnings: ['wallet', 'wallet-outline'],
   Settings: ['settings', 'settings-outline'],
@@ -77,6 +80,7 @@ function MainTabs() {
           tabBarBadgeStyle: { backgroundColor: colors.red },
         }}
       />
+      <Tab.Screen name="Requests" component={RequestsScreen} options={{ title: 'Delivery Requests', tabBarLabel: 'Requests' }} />
       <Tab.Screen name="Jobs" component={JobsScreen} options={{ title: 'My Jobs', tabBarLabel: 'Jobs' }} />
       <Tab.Screen name="Earnings" component={EarningsScreen} options={{ title: 'Earnings' }} />
       <Tab.Screen name="Settings" component={SettingsScreen} options={{ title: 'Settings' }} />
@@ -170,6 +174,11 @@ function AppNavigator() {
             name="JobDetail"
             component={JobDetailScreen}
             options={{ ...headerOptions, headerShown: true, title: 'Job Details', headerBackTitle: 'Back' }}
+          />
+          <Stack.Screen
+            name="ReturnTrips"
+            component={ReturnTripsScreen}
+            options={{ ...headerOptions, headerShown: true, title: 'Return Trips', headerBackTitle: 'Back' }}
           />
         </>
       )}

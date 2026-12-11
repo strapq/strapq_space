@@ -8,9 +8,9 @@ import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Input } from '@/components/ui/input';
 import { RatingDialog } from '@/components/RatingDialog';
-import { 
-    Plus, 
-    Package, 
+import {
+    Plus,
+    Package,
     Truck,
     Search,
     ArrowRight,
@@ -67,7 +67,7 @@ export default function OrdersPage() {
         try {
             const params = new URLSearchParams();
             if (statusFilter) params.append('status', statusFilter);
-            
+
             const response = await axios.get(`${API}/orders?${params}`);
             setOrders(response.data);
         } catch (error) {
@@ -189,8 +189,8 @@ export default function OrdersPage() {
                             <Package className="w-12 h-12 text-muted-foreground mb-4" />
                             <h3 className="font-heading font-bold text-lg mb-2">No Orders Yet</h3>
                             <p className="text-muted-foreground text-center mb-4">
-                                {isMerchant 
-                                    ? 'Create your first order to start shipping.' 
+                                {isMerchant
+                                    ? 'Create your first order to start shipping.'
                                     : 'No jobs assigned to your assets yet.'}
                             </p>
                             {isMerchant && (
@@ -224,6 +224,11 @@ export default function OrdersPage() {
                                                     <Badge variant="outline">
                                                         {order.order_type}
                                                     </Badge>
+                                                    {order.order_type === 'delivery' && !order.is_instant && (
+                                                        <Badge className="bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-50" data-testid="later-badge">
+                                                            {order.return_trip_id ? 'Return trip' : 'Later'} · {order.preferred_date}{order.date_window_end ? ` – ${order.date_window_end}` : ''}
+                                                        </Badge>
+                                                    )}
                                                     {order.handover?.awaiting_vendor_confirmation && (
                                                         <Badge className="bg-amber-100 text-amber-800 border border-amber-300 animate-pulse" data-testid="awaiting-pickup-badge">
                                                             <PackageCheck className="w-3 h-3 mr-1" />
@@ -231,7 +236,7 @@ export default function OrdersPage() {
                                                         </Badge>
                                                     )}
                                                 </div>
-                                                
+
                                                 <div className="flex items-center gap-6 text-sm">
                                                     <div className="flex items-center gap-2">
                                                         <MapPin className="w-4 h-4 text-muted-foreground" />
@@ -294,7 +299,9 @@ export default function OrdersPage() {
                                                         <Link to={`/orders/${order.id}`}>
                                                             <Button size="sm" className="rounded-sm" data-testid="find-riders-btn">
                                                                 <Users className="w-4 h-4 mr-1" />
-                                                                Find riders
+                                                                {order.is_instant === false
+                                                                    ? (order.offers_count ? `View ${order.offers_count} offer${order.offers_count === 1 ? '' : 's'}` : 'Waiting for offers')
+                                                                    : 'Find riders'}
                                                             </Button>
                                                         </Link>
                                                     )}
@@ -321,9 +328,9 @@ export default function OrdersPage() {
                                                     )}
                                                     {/* Rating for delivered orders */}
                                                     {order.status === 'delivered' && isMerchant && !order.driver_rating && (
-                                                        <Button 
-                                                            variant="outline" 
-                                                            size="sm" 
+                                                        <Button
+                                                            variant="outline"
+                                                            size="sm"
                                                             className="rounded-sm border-yellow-300 text-yellow-600 hover:bg-yellow-50"
                                                             onClick={() => handleRateOrder(order)}
                                                             data-testid="rate-order-btn"
@@ -371,6 +378,9 @@ export default function OrdersPage() {
                     open={ratingDialogOpen}
                     onOpenChange={setRatingDialogOpen}
                     orderId={orderToRate?.id}
+                    driverId={orderToRate?.assigned_driver_id}
+                    driverName={orderToRate?.assigned_driver_name}
+                    alreadySaved={!!orderToRate?.driver_is_saved}
                     onRated={fetchOrders}
                 />
             </div>

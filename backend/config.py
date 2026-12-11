@@ -191,6 +191,13 @@ MATCH_LOCATION_STALE_MINUTES = int(os.environ.get('MATCH_LOCATION_STALE_MINUTES'
 # A counter-offer left unanswered this long expires (the offer TTL is paused while negotiating).
 NEGOTIATION_TTL_MINUTES = int(os.environ.get('NEGOTIATION_TTL_MINUTES', '10'))
 NEGOTIATION_MAX_ROUNDS = 3
+# Each side (sender and driver) may send at most this many counter-offers on one negotiation.
+# The driver's opening price ("my offer") is not a counter.
+NEGOTIATION_MAX_COUNTERS = 2
+# "Later" deliveries on the board: at most this many drivers can have a live offer at once.
+BOARD_MAX_OFFERS = 5
+# Negotiations on "Later" deliveries stay open this long (no driver is waiting at the pickup).
+BOARD_NEGOTIATION_TTL_HOURS = 48
 # Hard ceiling on accepted-but-unfinished orders a driver may carry at once.
 MAX_DRIVER_ACTIVE_ORDERS = 5
 

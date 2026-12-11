@@ -68,6 +68,7 @@ from services.job_claim import (
     claim_order, active_order_count, driver_capacity, close_negotiations, company_partner_for_driver,
 )
 from services import negotiation as negotiation_rules
+from services.job_view import pre_accept_locations, safe_items
 
 
 router = APIRouter(tags=['Drivers'])
@@ -523,14 +524,21 @@ async def get_pending_jobs(
         policy = await negotiation_rules.driver_policy(db, o, user)
         neg = await negotiation_rules.active_negotiation(db, o.id, user.id)
         partner = await db.get(LogisticsPartner, o.assigned_partner_id) if o.assigned_partner_id else None
+        pickup_view, drop_view = pre_accept_locations(o)
         jobs.append({
             "id": o.id,
             "offer_id": offer.id,
             "tracking_code": o.tracking_code,
             "order_type": o.order_type,
-            "pickup_location": _location_dict("pickup", o),
-            "delivery_location": _location_dict("delivery", o),
-            "items": o.items or [],
+            # Instant: full addresses. Later: city/state + landmark until accepted (services/job_view.py)
+            "pickup_location": pickup_view,
+            "delivery_location": drop_view,
+            "is_instant": o.is_instant is not False,
+            "preferred_date": o.preferred_date,
+            "date_window_end": o.date_window_end,
+            "from_saved_customer": o.delivery_audience in ("my_drivers", "both")
+                                   and user.id in (o.target_driver_ids or []),
+            "items": safe_items(o.items),
             "total_price": o.total_price,
             "delivery_fee": o.delivery_fee,
             **payout_for(o.delivery_fee),
@@ -546,20 +554,45 @@ async def get_pending_jobs(
             "max_price": policy["max_price"],
             "negotiation_note": policy["reason"],
             "negotiation": negotiation_rules.serialize(neg, "driver") if negotiation_rules.is_live(neg) else None,
+            # set when the order already carries an upfront condition (return-trip bookings)
+            "upfront_percent": o.upfront_percent or 0,
         })
 
     return {"pending_jobs": jobs}
 
 
+class AcceptJobBody(BaseModel):
+    # % of the fee the driver wants before pickup. > 0 turns "Accept" into an offer at the same
+    # price that the sender accepts (or declines) — the driver can't impose it unilaterally.
+    upfront_percent: Optional[int] = Field(None, ge=0, le=100)
+
+
 @router.post("/api/driver/jobs/{order_id}/accept")
 async def accept_job(
     order_id: str,
+    body: Optional[AcceptJobBody] = None,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db)
 ):
-    """Driver accepts an offer. First accept wins (atomic conditional update)."""
+    """Driver accepts an offer. First accept wins (atomic conditional update).
+    With upfront_percent > 0 the sender must agree first (sent as an offer at the current price)."""
+    from services import upfront as upfront_rules
+    upfront = upfront_rules.normalize(body.upfront_percent) if body else None
+    if upfront:
+        order = await db.get(Order, order_id)
+        if not order:
+            raise HTTPException(status_code=404, detail="Order not found")
+        if order.upfront_percent and upfront == order.upfront_percent:
+            upfront = None                       # already part of the deal (e.g. return trip)
+    if upfront:
+        from routers.negotiation import start_or_counter_negotiation
+        res = await start_or_counter_negotiation(
+            order_id, NegotiationOfferRequest(price=float(order.delivery_fee or order.total_price or 0),
+                                              upfront_percent=upfront), user, db)
+        return {**res, "message": "Sent to the sender — the job is yours once they agree to the upfront payment",
+                "status": "awaiting_sender"}
     order = await claim_order(db, order_id=order_id, driver=user)
-    return {"message": "Job accepted", "tracking_code": order.tracking_code}
+    return {"message": "Job accepted", "status": "accepted", "tracking_code": order.tracking_code}
 
 
 @router.post("/api/driver/jobs/{order_id}/release")
@@ -597,6 +630,10 @@ async def release_job(
     order.job_accepted_at = None
     order.assigned_assets = []
     order.pickup_driver_item_count = None
+    order.upfront_amount = None
+    order.upfront_paid_at = None
+    if not order.return_trip_id:
+        order.upfront_percent = None
 
     await db.execute(
         update(OrderOffer)

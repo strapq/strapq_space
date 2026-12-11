@@ -45,8 +45,11 @@ from services.commission import (
 )
 from services.money import money
 from services.job_claim import claim_order, ACTIVE_NEGOTIATION_STATUSES
-from services.negotiation import driver_policy, active_negotiation, is_live, serialize, MIN_PRICE
+from services.negotiation import driver_policy, active_negotiation, is_live, serialize, MIN_PRICE, counters_left, counters_used
+from config import NEGOTIATION_MAX_COUNTERS, BOARD_NEGOTIATION_TTL_HOURS
+from services.rate_limit import rate_limit
 from services.matching import fill_offers
+from services import upfront as upfront_rules
 
 
 router = APIRouter(tags=['Negotiation'])
@@ -58,7 +61,10 @@ router = APIRouter(tags=['Negotiation'])
 # and the next-best driver is offered. Rules live in services/negotiation.py.
 
 
-def _ttl() -> datetime:
+def _ttl(order: Order | None = None) -> datetime:
+    """Instant jobs: a few minutes. 'Later' (board) jobs: nobody is waiting, so hours."""
+    if order is not None and order.is_instant is False:
+        return datetime.now(timezone.utc) + timedelta(hours=BOARD_NEGOTIATION_TTL_HOURS)
     return datetime.now(timezone.utc) + timedelta(minutes=NEGOTIATION_TTL_MINUTES)
 
 
@@ -89,7 +95,7 @@ def _validate_price(price: float) -> float:
     return price
 
 
-@router.post("/api/orders/{order_id}/negotiate")
+@router.post("/api/orders/{order_id}/negotiate", dependencies=[Depends(rate_limit("negotiate", 20, 60))])
 async def start_or_counter_negotiation(
     order_id: str,
     body: NegotiationOfferRequest,
@@ -111,6 +117,7 @@ async def start_or_counter_negotiation(
 
     price = _validate_price(body.price)
     is_merchant = (order.merchant_id == user.id)
+    upfront = upfront_rules.normalize(body.upfront_percent) if not is_merchant else None
 
     if not is_merchant:
         # ── Driver ──
@@ -130,6 +137,8 @@ async def start_or_counter_negotiation(
             await _ensure_open(db, negotiation)
 
         if not negotiation:
+            if body.upfront_percent is None:      # not stated: keep the order's condition (return trips)
+                upfront = order.upfront_percent
             negotiation = PriceNegotiation(
                 order_id=order_id,
                 driver_id=user.id,
@@ -139,13 +148,17 @@ async def start_or_counter_negotiation(
                 latest_by="driver",
                 status="driver_countered",
                 round_count=1,
-                expires_at=_ttl(),
+                merchant_counters=0,
+                driver_counters=0,
+                expires_at=_ttl(order),
+                upfront_percent=upfront,
             )
             db.add(negotiation)
             await db.commit()
 
+            up_note = f" with {upfront_rules.label(price, upfront)}" if upfront else ""
             await notify_user(order.merchant_id, "Price Counter-Offer 💬",
-                f"{user.full_name or 'A driver'} asked ₦{price:,.0f} for delivery {order.tracking_code}",
+                f"{user.full_name or 'A driver'} asked ₦{price:,.0f}{up_note} for delivery {order.tracking_code}",
                 f"/orders/{order_id}", db)
 
             return {
@@ -159,19 +172,23 @@ async def start_or_counter_negotiation(
 
         if negotiation.status != "merchant_countered":
             raise HTTPException(status_code=400, detail="Waiting for merchant response")
-        if (negotiation.round_count or 0) >= NEGOTIATION_MAX_ROUNDS:
-            raise HTTPException(status_code=400, detail="Maximum 3 negotiation rounds reached — accept or decline")
+        if counters_left(negotiation, "driver") <= 0:
+            raise HTTPException(status_code=400, detail=f"You've used your {NEGOTIATION_MAX_COUNTERS} counter-offers — accept or decline")
 
         negotiation.driver_price = price
         negotiation.latest_price = price
         negotiation.latest_by = "driver"
         negotiation.status = "driver_countered"
+        negotiation.driver_counters = counters_used(negotiation, "driver") + 1
         negotiation.round_count = (negotiation.round_count or 0) + 1
-        negotiation.expires_at = _ttl()
+        negotiation.expires_at = _ttl(order)
+        if body.upfront_percent is not None:          # omitted = keep the previous condition
+            negotiation.upfront_percent = upfront
         await db.commit()
 
+        up_note = f" + {upfront_rules.label(price, negotiation.upfront_percent)}" if negotiation.upfront_percent else ""
         await notify_user(order.merchant_id, "Counter-Offer Updated 💬",
-            f"Driver countered with ₦{price:,.0f} (round {negotiation.round_count})",
+            f"Driver countered with ₦{price:,.0f}{up_note} (counter {negotiation.driver_counters}/{NEGOTIATION_MAX_COUNTERS})",
             f"/orders/{order_id}", db)
 
         return {
@@ -196,19 +213,20 @@ async def start_or_counter_negotiation(
     if not negotiation:
         raise HTTPException(status_code=404, detail="No active negotiation to counter")
     await _ensure_open(db, negotiation)
-    if (negotiation.round_count or 0) >= NEGOTIATION_MAX_ROUNDS:
-        raise HTTPException(status_code=400, detail="Maximum 3 negotiation rounds reached — accept or decline")
+    if counters_left(negotiation, "merchant") <= 0:
+        raise HTTPException(status_code=400, detail=f"You've used your {NEGOTIATION_MAX_COUNTERS} counter-offers — accept or decline")
 
     negotiation.merchant_price = price
     negotiation.latest_price = price
     negotiation.latest_by = "merchant"
     negotiation.status = "merchant_countered"
+    negotiation.merchant_counters = counters_used(negotiation, "merchant") + 1
     negotiation.round_count = (negotiation.round_count or 0) + 1
-    negotiation.expires_at = _ttl()
+    negotiation.expires_at = _ttl(order)
     await db.commit()
 
-    await notify_user(negotiation.driver_id, "Merchant Counter-Offer 💬",
-        f"Merchant offered ₦{price:,.0f} for {order.tracking_code} (round {negotiation.round_count})",
+    await notify_user(negotiation.driver_id, "Sender Counter-Offer 💬",
+        f"Sender offered ₦{price:,.0f} for {order.tracking_code} (counter {negotiation.merchant_counters}/{NEGOTIATION_MAX_COUNTERS})",
         f"/driver", db)
 
     return {
@@ -252,7 +270,8 @@ async def accept_negotiation(
     agreed_price = float(negotiation.latest_price)
     try:
         await claim_order(db, order_id=order_id, driver=driver,
-                          agreed_price=agreed_price, negotiation_id=negotiation.id)
+                          agreed_price=agreed_price, negotiation_id=negotiation.id,
+                          upfront_percent=negotiation.upfront_percent or 0)
     except HTTPException as e:
         if is_merchant and e.status_code in (402, 403, 409) and "already accepted" not in str(e.detail):
             raise HTTPException(status_code=409, detail="This driver can't take the job right now. Try another driver.")

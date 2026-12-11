@@ -68,6 +68,7 @@ from services.driver_location import tracking_poll_seconds
 from services.commission import required_wallet_balance
 from dependencies import ensure_feature
 from dependencies import Actor, as_actor, require_permission, resolve_actor
+from services.rate_limit import rate_limit
 
 
 from pydantic import BaseModel
@@ -89,6 +90,22 @@ async def get_orders(
         select(Order).where(Order.merchant_id == user.id).order_by(Order.created_at.desc())
     )
     orders = result.scalars().all()
+    # Driver names + whether each driver is already in the sender's "My Drivers"
+    driver_ids = {o.assigned_driver_id for o in orders if o.assigned_driver_id}
+    names, saved_ids = {}, set()
+    if driver_ids:
+        from models import SavedDriver
+        names = dict((await db.execute(select(User.id, User.full_name).where(User.id.in_(driver_ids)))).all())
+        saved_ids = set((await db.execute(select(SavedDriver.driver_id).where(and_(
+            SavedDriver.sender_id == user.id, SavedDriver.driver_id.in_(driver_ids))))).scalars().all())
+    # Live driver offers on orders still waiting for a driver (e.g. "3 offers" on a Later delivery)
+    waiting = [o.id for o in orders if o.status in ("pending", "dispatched") and not o.assigned_driver_id]
+    offer_counts = {}
+    if waiting:
+        offer_counts = dict((await db.execute(
+            select(OrderOffer.order_id, func.count()).where(and_(
+                OrderOffer.order_id.in_(waiting), OrderOffer.status == "offered"))
+            .group_by(OrderOffer.order_id))).all())
     
     return [{
         "id": o.id,
@@ -120,6 +137,13 @@ async def get_orders(
         "driver_review": o.driver_review,
         "notes": o.notes,
         "preferred_date": o.preferred_date,
+        "date_window_end": o.date_window_end,
+        "is_instant": o.is_instant is not False,
+        "delivery_audience": o.delivery_audience or "general",
+        "return_trip_id": o.return_trip_id,
+        "assigned_driver_name": names.get(o.assigned_driver_id),
+        "driver_is_saved": o.assigned_driver_id in saved_ids,
+        "offers_count": offer_counts.get(o.id, 0),
         "paid": o.paid,
         "payment_method": o.payment_method,
         "vehicle_types": o.vehicle_types or ([o.vehicle_type] if o.vehicle_type else []),
@@ -132,7 +156,7 @@ async def get_orders(
     } for o in orders]
 
 
-@router.post("/api/orders")
+@router.post("/api/orders", dependencies=[Depends(rate_limit("order_create", 20, 60))])
 async def create_order(
     order_data: OrderCreate,
     actor: Actor = Depends(require_permission("orders:create")),
@@ -154,7 +178,7 @@ async def create_order(
         "message": "Order created successfully"
     }
 
-@router.post("/api/orders/match")
+@router.post("/api/orders/match", dependencies=[Depends(rate_limit("driver_search", 20, 60))])
 async def match_order(
     order_data: OrderCreate,
     actor: Actor = Depends(require_permission("orders:create")),
@@ -193,27 +217,42 @@ async def match_order(
 
         delivery_fee, partner_id, partner = await calculate_delivery_price(order_data, db)
 
-        from services.matching import search_drivers
+        from services.matching import search_drivers, saved_driver_candidates
         from services.shipment_service import normalize_vehicle_types
         from services.vehicle_class import compatible_types_for
         wanted = normalize_vehicle_types(order_data.vehicle_type, order_data.vehicle_types)
-        search = await search_drivers(
-            pickup_lat=pickup_lat,
-            pickup_lng=pickup_lng,
-            order_type=order_data.order_type,
-            is_instant=order_data.is_instant if order_data.is_instant is not None else True,
-            exclude_driver_ids=order_data.exclude_driver_ids or [],
-            limit=OFFER_TARGET,
-            db=db,
-            # Logistics company chosen: only its own drivers
-            company_user_id=partner.user_id if partner else None,
-            vehicle_types=compatible_types_for(wanted),
-            min_vehicle_size=order_data.vehicle_size,
-            min_seats=order_data.min_seats,
-            # Same wallet rule as fill_offers: hide independent drivers who couldn't accept
-            min_wallet_balance=required_wallet_balance(delivery_fee) if delivery_fee and float(delivery_fee) > 0 else None,
-        )
-        drivers = search["drivers"]
+        min_wallet = required_wallet_balance(delivery_fee) if delivery_fee and float(delivery_fee) > 0 else None
+        audience = (order_data.delivery_audience or "general").lower()
+
+        # The sender's chosen saved drivers ("My Drivers") come first, wherever they are
+        saved = []
+        if audience in ("my_drivers", "both") and order_data.target_driver_ids:
+            order_data.vehicle_types = wanted
+            saved = await saved_driver_candidates(order_data, db, sender_id=as_actor(actor).owner.id,
+                                                  exclude=set(order_data.exclude_driver_ids or []),
+                                                  min_wallet_balance=min_wallet)
+        if audience == "my_drivers":
+            search = {"drivers": [], "radius_km": None, "searched_km": [], "rings_km": [order_data.max_radius_km or 50.0]}
+        else:
+            search = await search_drivers(
+                pickup_lat=pickup_lat,
+                pickup_lng=pickup_lng,
+                order_type=order_data.order_type,
+                is_instant=order_data.is_instant if order_data.is_instant is not None else True,
+                # First pass may be capped (e.g. 0.5 km); the sender can then widen to 50 km
+                max_radius_km=order_data.max_radius_km,
+                exclude_driver_ids=list(set(order_data.exclude_driver_ids or []) | {d["driver_id"] for d in saved}),
+                limit=OFFER_TARGET,
+                db=db,
+                # Logistics company chosen: only its own drivers
+                company_user_id=partner.user_id if partner else None,
+                vehicle_types=compatible_types_for(wanted),
+                min_vehicle_size=order_data.vehicle_size,
+                min_seats=order_data.min_seats,
+                # Same wallet rule as fill_offers: hide independent drivers who couldn't accept
+                min_wallet_balance=min_wallet,
+            )
+        drivers = saved + search["drivers"]
 
         return {
             "matches": [public_driver_view(d) for d in drivers],
@@ -224,6 +263,7 @@ async def match_order(
             "search_radius_km": search["radius_km"],       # ring the drivers were found in (None = nobody)
             "searched_radii_km": search["searched_km"],    # rings tried, smallest first
             "max_radius_km": search["rings_km"][-1],
+            "radius_capped": bool(order_data.max_radius_km),   # first pass only (e.g. 500 m) — can be widened
             "match_type": "driver_scored",
             "estimated_delivery_fee": delivery_fee,
             "assigned_partner_id": partner_id,
@@ -287,7 +327,7 @@ async def match_order(
     return {"matches": matches, "count": len(matches), "match_type": "asset_storage"}
 
 
-@router.post("/api/orders/auto-dispatch")
+@router.post("/api/orders/auto-dispatch", dependencies=[Depends(rate_limit("order_create", 20, 60))])
 async def auto_dispatch(
     order_data: OrderCreate,
     actor: Actor = Depends(require_permission("orders:create")),
@@ -388,7 +428,7 @@ async def remove_order_offer(
     return payload
 
 
-@router.post("/api/orders/{order_id}/offers/refill")
+@router.post("/api/orders/{order_id}/offers/refill", dependencies=[Depends(rate_limit("driver_search", 20, 60))])
 async def refill_order_offers(
     order_id: str,
     actor: Actor = Depends(require_permission("orders:dispatch")),

@@ -57,3 +57,16 @@ def _business_verification_off_by_default(monkeypatch):
     except Exception:  # live-HTTP tests may run without the backend importable
         return
     monkeypatch.setattr(config, "REQUIRE_BUSINESS_VERIFICATION", False, raising=False)
+
+
+# Rate limits / response cache fall back to in-process stores: start every test empty.
+@pytest.fixture(autouse=True)
+def _reset_rate_limits():
+    try:
+        from services import rate_limit
+        rate_limit.reset()
+        from services import cache
+        cache.clear_local()
+    except Exception:
+        pass
+    yield

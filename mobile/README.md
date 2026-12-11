@@ -7,6 +7,8 @@ web driver app** (`frontend/src/pages/DriverAppPage.js`):
 | --- | --- | --- |
 | **Home** | Go Available / Ready for New Trip / Go Offline, city, matchability issues (with "Complete on web"), orders-at-once, live-location status | `GET/POST /api/driver/availability`, `GET/PUT /api/driver/preferences` |
 | **Offers** (badge) | Live offers with payout, distance, ETA, vehicle. Accept, reject with a reason, negotiate the price | `GET /api/driver/pending-jobs` (every 15 s while available + app open, and when a push arrives), `POST /api/driver/jobs/{id}/accept`, `POST /api/driver/jobs/{id}/reject`, `POST /api/orders/{id}/negotiate[/{nid}/accept\|decline]` |
+| **Requests** | Delivery Requests: "Later" deliveries senders posted. Recommended when you are in the pickup or destination city and your vehicle fits; countdown until each request closes; area + landmark only (full address after you get the job); items as quantity + unit. Send an offer (max 5 drivers per request), counter up to 2 times | `GET /api/driver/board`, `POST /api/driver/board/{id}/offer`, negotiation endpoints |
+| **Return Trips** (from Requests) | Any vehicle: post corridor availability (e.g. Lagos to Kano), cargo you accept, date/time, optional price; close a trip | `GET/POST /api/driver/return-trips`, `POST /api/driver/return-trips/{id}/close` |
 | **Jobs → Job detail** | Pickup count → vendor confirmation → recipient code. Release before pickup. Legacy no-code shortcuts only when `require_delivery_code` is off | `GET /api/driver/jobs`, `GET /api/orders/{id}/handover`, `POST /api/orders/{id}/pickup`, `POST /api/orders/{id}/deliver`, `POST /api/driver/jobs/{id}/release`, `PUT /api/orders/{id}/status` (legacy) |
 | **Earnings** | Net payout per job (`driver_payout` = fee − 2% commission), completion rate, rating, wallet + "Top up on web" | `GET /api/driver/stats`, `GET /api/driver/jobs`, `GET /api/auth/me` |
 | **Settings** | Verification status, onboarding, vehicle, location/notification permissions, sign out | `GET /api/auth/me` |
@@ -104,5 +106,5 @@ src/hooks/useAuth.js           session, driver-role check, switch-role
 src/hooks/useDriver.js         shared driver data (config, availability, offers, jobs, prefs)
 src/hooks/useLocationTracking.js  app-level LocationProvider
 src/components/                ui kit, IssuesList, JobNegotiation, CapacityStepper
-src/screens/                   Login, Home, Offers, Jobs, JobDetail, Earnings, Settings
+src/screens/                   Login, Home, Offers, Requests, ReturnTrips, Jobs, JobDetail, Earnings, Settings
 ```

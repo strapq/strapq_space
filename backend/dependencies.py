@@ -208,6 +208,9 @@ def generate_slug(name: str) -> str:
     """Generate URL-safe slug from a business name."""
     slug = re.sub(r'[^\w\s-]', '', name.lower().strip())
     slug = re.sub(r'[-\s]+', '-', slug)
+    # Words used by /api/business/* routes can't be a business's page address
+    if slug in ("me", "directory", ""):
+        slug = f"{slug or 'business'}-co"
     return slug[:90]
 
 

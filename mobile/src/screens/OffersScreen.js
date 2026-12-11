@@ -2,12 +2,13 @@
 // accept / reject (with reason) and price negotiation. Polled every 15s by DriverDataProvider.
 import React, { useCallback, useState } from 'react';
 import {
-  FlatList, Image, KeyboardAvoidingView, Modal, Platform, RefreshControl, StyleSheet, Text, TextInput, View,
+  Alert, FlatList, Image, KeyboardAvoidingView, Modal, Platform, RefreshControl, StyleSheet, Text, TextInput, View,
 } from 'react-native';
 import { useFocusEffect, useNavigation } from '@react-navigation/native';
 import { Ionicons } from '@expo/vector-icons';
 import { useDriver } from '../hooks/useDriver';
 import JobNegotiation from '../components/JobNegotiation';
+import { UpfrontSlider, UpfrontBadge } from '../components/UpfrontSlider';
 import { Banner, Button, Card, EmptyState, colors } from '../components/ui';
 import { alertJobError, errorText, naira, timeAgo } from '../utils/format';
 
@@ -15,12 +16,14 @@ const REJECT_REASONS = ['Too far', 'Price too low', 'Vehicle not suitable', 'Bus
 
 function OfferCard({ job, vehicleLabel, onAccept, onReject, accepting, onChanged }) {
   const items = job.items || [];
+  const [upfront, setUpfront] = useState(0);
+  const canAskUpfront = !job.negotiation && job.can_negotiate && !job.upfront_percent;
   return (
     <Card style={styles.card}>
       <View style={styles.cardHeader}>
         <View style={styles.awaiting}>
-          <Ionicons name="time-outline" size={12} color={colors.amberText} />
-          <Text style={styles.awaitingText}>Awaiting response</Text>
+          <Ionicons name={job.is_instant === false ? 'calendar-outline' : 'time-outline'} size={12} color={colors.amberText} />
+          <Text style={styles.awaitingText}>{job.is_instant === false ? `Later · ${job.preferred_date || ''}` : 'Awaiting response'}</Text>
         </View>
         <View style={styles.headerRight}>
           {job.carrier ? <Text style={styles.carrier}>{job.carrier}</Text> : null}
@@ -28,12 +31,13 @@ function OfferCard({ job, vehicleLabel, onAccept, onReject, accepting, onChanged
         </View>
       </View>
 
-      {/* Route */}
+      {/* Route: instant = full addresses; Later = area + landmark until accepted */}
       <View style={styles.routeRow}>
         <View style={[styles.dot, { backgroundColor: colors.blue }]} />
         <View style={styles.flex}>
           <Text style={styles.routeCity}>{job.pickup_location?.city || 'Pickup'}</Text>
-          {job.pickup_location?.address ? <Text style={styles.routeAddr} numberOfLines={1}>{job.pickup_location.address}</Text> : null}
+          {job.pickup_location?.address ? <Text style={styles.routeAddr} numberOfLines={2}>{job.pickup_location.address}</Text> : null}
+          {job.pickup_location?.landmark ? <Text style={styles.routeAddr} numberOfLines={1}>Landmark: {job.pickup_location.landmark}</Text> : null}
         </View>
       </View>
       <View style={styles.routeLine} />
@@ -41,9 +45,25 @@ function OfferCard({ job, vehicleLabel, onAccept, onReject, accepting, onChanged
         <View style={[styles.dot, { backgroundColor: colors.emerald }]} />
         <View style={styles.flex}>
           <Text style={styles.routeCity}>{job.delivery_location?.city || 'Storage'}</Text>
-          {job.delivery_location?.address ? <Text style={styles.routeAddr} numberOfLines={1}>{job.delivery_location.address}</Text> : null}
+          {job.delivery_location?.address ? <Text style={styles.routeAddr} numberOfLines={2}>{job.delivery_location.address}</Text> : null}
+          {job.delivery_location?.landmark ? <Text style={styles.routeAddr} numberOfLines={1}>Landmark: {job.delivery_location.landmark}</Text> : null}
         </View>
       </View>
+      {job.is_instant === false ? <Text style={styles.hint}>Full addresses and contacts appear once you get the job.</Text> : null}
+
+      {/* Items: quantity + unit (not weight) */}
+      {items.length ? (
+        <View style={styles.itemChips}>
+          {items.map((it, i) => (
+            <View key={i} style={styles.itemChip}>
+              <Text style={styles.itemChipText}>
+                <Text style={styles.itemQty}>{[it.quantity, it.unit].filter((x) => x != null && x !== '').join(' ')}</Text> {it.name}
+                {it.requires_refrigeration ? ' · cold' : ''}
+              </Text>
+            </View>
+          ))}
+        </View>
+      ) : null}
 
       {/* Facts */}
       <View style={styles.facts}>
@@ -85,13 +105,20 @@ function OfferCard({ job, vehicleLabel, onAccept, onReject, accepting, onChanged
 
       <JobNegotiation job={job} onChanged={onChanged} />
 
+      {/* Optional upfront payment: with > 0 the sender has to agree before the job is yours */}
+      {job.upfront_percent ? (
+        <UpfrontBadge percent={job.upfront_percent} price={job.delivery_fee} style={styles.mb} />
+      ) : canAskUpfront ? (
+        <UpfrontSlider value={upfront} onChange={setUpfront} price={job.delivery_fee} />
+      ) : null}
+
       <View style={styles.actions}>
         <Button variant="danger" icon="close-circle-outline" title="Reject" onPress={() => onReject(job)} style={styles.flex} disabled={accepting} />
         <Button
           variant="success"
           icon="checkmark-circle-outline"
-          title="Accept"
-          onPress={() => onAccept(job)}
+          title={canAskUpfront && upfront ? `Accept · ${upfront}% upfront` : 'Accept'}
+          onPress={() => onAccept(job, canAskUpfront ? upfront : 0)}
           loading={accepting}
           style={[styles.flex, styles.gap]}
           testID="accept-job"
@@ -135,10 +162,14 @@ export default function OffersScreen() {
     setRefreshing(false);
   };
 
-  const accept = async (job) => {
+  const accept = async (job, upfrontPercent = 0) => {
     setAcceptingId(job.id);
     try {
-      await acceptJob(job);
+      const res = await acceptJob(job, upfrontPercent);
+      if (res?.status === 'awaiting_sender') {
+        Alert.alert('Sent to the sender', `You asked for ${upfrontPercent}% upfront. The job is yours once the sender agrees.`);
+        return;
+      }
       navigation.navigate('Jobs');
     } catch (e) {
       alertJobError(e);
@@ -260,6 +291,11 @@ const styles = StyleSheet.create({
   dot: { width: 10, height: 10, borderRadius: 5, marginTop: 5, marginRight: 10 },
   routeCity: { fontSize: 16, fontWeight: '600', color: colors.text },
   routeAddr: { fontSize: 13, color: colors.muted },
+  hint: { fontSize: 11, color: colors.faint, marginTop: 6 },
+  itemChips: { flexDirection: 'row', flexWrap: 'wrap', marginTop: 10 },
+  itemChip: { backgroundColor: colors.bg, borderRadius: 6, paddingHorizontal: 8, paddingVertical: 4, marginRight: 6, marginBottom: 6 },
+  itemChipText: { fontSize: 12, color: colors.text },
+  itemQty: { fontWeight: '700' },
   facts: { flexDirection: 'row', flexWrap: 'wrap', marginTop: 12 },
   fact: { flexDirection: 'row', alignItems: 'center', backgroundColor: colors.bg, borderRadius: 999, paddingHorizontal: 8, paddingVertical: 4, marginRight: 6, marginBottom: 6 },
   factText: { fontSize: 12, color: colors.text, marginLeft: 4 },

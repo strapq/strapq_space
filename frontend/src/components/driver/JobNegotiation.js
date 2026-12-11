@@ -4,6 +4,7 @@ import { toast } from 'sonner';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { MessageSquareMore, Loader2, Check, X, Lock, Hourglass } from 'lucide-react';
+import { UpfrontSlider, UpfrontBadge } from '@/components/UpfrontSlider';
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 const MIN_PRICE = 500;
@@ -24,6 +25,7 @@ export function JobNegotiation({ job, onChanged }) {
     const [open, setOpen] = useState(false);
     const [custom, setCustom] = useState('');
     const [busy, setBusy] = useState(null);
+    const [upfront, setUpfront] = useState(neg?.upfront_percent ?? job.upfront_percent ?? 0);
 
     const clamp = (p) => Math.max(MIN_PRICE, cap != null ? Math.min(p, cap) : p);
     const anchor = neg?.latest_price || base;
@@ -51,7 +53,8 @@ export function JobNegotiation({ job, onChanged }) {
         const p = Number(price);
         if (!p || p < MIN_PRICE) return toast.error(`Minimum is ${naira(MIN_PRICE)}`);
         if (cap != null && p > cap) return toast.error(`Max you can ask is ${naira(cap)}`);
-        run('counter', () => axios.post(`${API}/orders/${job.id}/negotiate`, { price: p }), `Asked ${naira(p)} — waiting for the merchant`);
+        run('counter', () => axios.post(`${API}/orders/${job.id}/negotiate`, { price: p, upfront_percent: upfront }),
+            `Asked ${naira(p)}${upfront ? ` with ${upfront}% upfront` : ''} — waiting for the sender`);
     };
     const accept = () => run('accept', () => axios.post(`${API}/orders/${job.id}/negotiate/${neg.id}/accept`),
         `Deal! ${naira(neg.latest_price)} agreed — job is yours`);
@@ -97,6 +100,7 @@ export function JobNegotiation({ job, onChanged }) {
                     {busy === 'counter' ? <Loader2 className="w-4 h-4 animate-spin" /> : 'Send'}
                 </Button>
             </div>
+            <UpfrontSlider value={upfront} onChange={setUpfront} price={Number(custom) || anchor} testId="counter-upfront" />
         </div>
     );
 
@@ -125,7 +129,8 @@ export function JobNegotiation({ job, onChanged }) {
             <div className="mb-3 rounded-md bg-violet-50 border border-violet-100 px-3 py-2 flex items-center justify-between gap-2" data-testid="negotiation-waiting">
                 <div className="flex items-center gap-2 text-sm">
                     <Hourglass className="w-4 h-4 text-violet-600 animate-pulse" />
-                    <span>You asked <b>{naira(neg.latest_price)}</b> · waiting for merchant</span>
+                    <span>You asked <b>{naira(neg.latest_price)}</b> · waiting for the sender</span>
+                    <UpfrontBadge percent={neg.upfront_percent} amount={neg.upfront_amount} />
                 </div>
                 <button type="button" onClick={decline} disabled={!!busy} className="text-xs text-muted-foreground hover:text-red-600" data-testid="negotiation-withdraw-btn">
                     Withdraw
@@ -140,6 +145,7 @@ export function JobNegotiation({ job, onChanged }) {
             <div className="text-sm mb-2">
                 Merchant offers <b className="text-violet-700 text-base">{naira(neg.latest_price)}</b>
                 {neg.driver_price && <span className="text-xs text-muted-foreground"> (you asked {naira(neg.driver_price)})</span>}
+                <UpfrontBadge percent={neg.upfront_percent} price={neg.latest_price} className="ml-2" />
             </div>
             <div className="flex gap-2">
                 <Button size="sm" className="h-8 rounded-sm bg-green-600 hover:bg-green-700" onClick={accept} disabled={!!busy} data-testid="negotiation-accept-btn">

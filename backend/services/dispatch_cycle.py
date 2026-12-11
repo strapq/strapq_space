@@ -20,7 +20,7 @@
 import logging
 from datetime import datetime, timezone, timedelta
 
-from sqlalchemy import select, and_
+from sqlalchemy import select, and_, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from models import Order, OrderOffer, PriceNegotiation
@@ -61,10 +61,12 @@ async def expire_stale_offers(db: AsyncSession, ttl_seconds: int, now: datetime 
             select(PriceNegotiation).where(PriceNegotiation.status.in_(ACTIVE_NEGOTIATION_STATUSES))
         )).scalars().all()
     }
+    # Only instant jobs time out — offers on 'Later' (board) deliveries wait for the sender
     rows = await db.execute(
-        select(OrderOffer).where(and_(
+        select(OrderOffer).join(Order, Order.id == OrderOffer.order_id).where(and_(
             OrderOffer.status == "offered",
             OrderOffer.offered_at < cutoff,
+            or_(Order.is_instant.is_(None), Order.is_instant == True),  # noqa: E712
         ))
     )
     stale = [o for o in rows.scalars().all() if (o.order_id, o.driver_id) not in negotiating]

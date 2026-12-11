@@ -15,6 +15,7 @@ import { useFocusEffect } from '@react-navigation/native';
 import { Ionicons } from '@expo/vector-icons';
 import api from '../services/api';
 import OrderChat from '../components/OrderChat';
+import UpfrontCard from '../components/UpfrontCard';
 import { useDriver } from '../hooks/useDriver';
 import { useLocationTracking } from '../hooks/useLocationTracking';
 import { Banner, Button, Card, SectionTitle, colors } from '../components/ui';
@@ -330,6 +331,9 @@ export default function JobDetailScreen({ route, navigation }) {
           </Text>
         ) : null}
       </View>
+
+      {/* Upfront payment the sender agreed to (paid before pickup) */}
+      {open && job.id ? <UpfrontCard orderId={job.id} /> : null}
 
       {/* Chat with the sender / recipient while the job is open */}
       {open && job.id ? <OrderChat orderId={job.id} /> : null}

@@ -49,6 +49,9 @@ import JoinFleetPage from "@/pages/JoinFleetPage";
 import StorageListingsPage from "@/pages/StorageListingsPage";
 import StorageRequestsPage from "@/pages/StorageRequestsPage";
 import StorageBrowsePage from "@/pages/StorageBrowsePage";
+import MyDriversPage from "@/pages/MyDriversPage";
+import ReturnTripsPage from "@/pages/ReturnTripsPage";
+import BusinessDirectoryPage from "@/pages/BusinessDirectoryPage";
 
 // Admin Pages
 import AdminOverviewPage from "@/pages/admin/AdminOverviewPage";
@@ -66,7 +69,7 @@ import AdminAdminsPage from "@/pages/admin/AdminAdminsPage";
 const ProtectedRoute = ({ children }) => {
     const { isAuthenticated, loading } = useAuth();
     const location = useLocation();
-    
+
     if (loading) {
         return (
             <div className="min-h-screen flex items-center justify-center bg-background">
@@ -74,12 +77,12 @@ const ProtectedRoute = ({ children }) => {
             </div>
         );
     }
-    
+
     if (!isAuthenticated) {
         // Come back here after logging in
         return <Navigate to={loginTo(location.pathname + location.search)} replace />;
     }
-    
+
     return children;
 };
 
@@ -110,7 +113,7 @@ const DashboardRoute = () => {
 // Admin Route - requires admin role
 const AdminRoute = ({ children }) => {
     const { isAuthenticated, user, loading } = useAuth();
-    
+
     if (loading) {
         return (
             <div className="min-h-screen flex items-center justify-center bg-background">
@@ -118,22 +121,22 @@ const AdminRoute = ({ children }) => {
             </div>
         );
     }
-    
+
     if (!isAuthenticated) {
         return <Navigate to="/login" replace />;
     }
-    
+
     if (!user?.roles?.includes('admin')) {
         return <Navigate to="/dashboard" replace />;
     }
-    
+
     return children;
 };
 
 // Public Route (redirect to dashboard if authenticated)
 const PublicRoute = ({ children }) => {
     const { isAuthenticated, loading } = useAuth();
-    
+
     if (loading) {
         return (
             <div className="min-h-screen flex items-center justify-center bg-background">
@@ -141,11 +144,11 @@ const PublicRoute = ({ children }) => {
             </div>
         );
     }
-    
+
     if (isAuthenticated) {
         return <Navigate to={afterLoginPath()} replace />;
     }
-    
+
     return children;
 };
 
@@ -163,13 +166,16 @@ function AppRoutes() {
             <Route path="/biz/:slug" element={<BusinessPage />} />
             <Route path="/developers" element={<DevelopersPage />} />
             <Route path="/confirm/:token" element={<ConfirmPage />} />
-                <Route path="/r/:token" element={<RecipientTrackerPage />} />
-            
+            <Route path="/r/:token" element={<RecipientTrackerPage />} />
+
             {/* Protected Routes */}
             <Route path="/dashboard" element={<ProtectedRoute><DashboardRoute /></ProtectedRoute>} />
             <Route path="/assets" element={<FeatureRoute feature="fleet"><AssetsPage /></FeatureRoute>} />
             <Route path="/orders" element={<ProtectedRoute><OrdersPage /></ProtectedRoute>} />
-                <Route path="/support" element={<ProtectedRoute><SupportPage /></ProtectedRoute>} />
+            <Route path="/my-drivers" element={<ProtectedRoute><MyDriversPage /></ProtectedRoute>} />
+            <Route path="/return-trips" element={<ProtectedRoute><ReturnTripsPage /></ProtectedRoute>} />
+            <Route path="/businesses" element={<ProtectedRoute><BusinessDirectoryPage /></ProtectedRoute>} />
+            <Route path="/support" element={<ProtectedRoute><SupportPage /></ProtectedRoute>} />
             <Route path="/orders/new" element={<ProtectedRoute><NewOrderPage /></ProtectedRoute>} />
             <Route path="/orders/bulk" element={<ProtectedRoute><BulkDispatchPage /></ProtectedRoute>} />
             <Route path="/stores" element={<ProtectedRoute><StoresPage /></ProtectedRoute>} />
@@ -197,7 +203,7 @@ function AppRoutes() {
             <Route path="/profile" element={<ProtectedRoute><ProfilePage /></ProtectedRoute>} />
             <Route path="/schedules" element={<FeatureRoute feature="providers"><SchedulesPage /></FeatureRoute>} />
             <Route path="/schedules/manage" element={<FeatureRoute feature="providers"><ManageSchedulesPage /></FeatureRoute>} />
-            
+
             {/* Admin Routes — requires admin role. Intentionally not linked from anywhere in the UI. */}
             <Route path="/admin" element={<AdminRoute><AdminOverviewPage /></AdminRoute>} />
             <Route path="/admin/users" element={<AdminRoute><AdminUsersPage /></AdminRoute>} />
@@ -206,10 +212,10 @@ function AppRoutes() {
             <Route path="/admin/verifications" element={<AdminRoute><AdminVerificationsPage /></AdminRoute>} />
             <Route path="/admin/settlements" element={<AdminRoute><AdminSettlementsPage /></AdminRoute>} />
             <Route path="/admin/storage-listings" element={<AdminRoute><AdminStorageListingsPage /></AdminRoute>} />
-                <Route path="/admin/issues" element={<AdminRoute><AdminIssuesPage /></AdminRoute>} />
-                <Route path="/admin/activity" element={<AdminRoute><AdminAuditLogPage /></AdminRoute>} />
-                <Route path="/admin/admins" element={<AdminRoute><AdminAdminsPage /></AdminRoute>} />
-            
+            <Route path="/admin/issues" element={<AdminRoute><AdminIssuesPage /></AdminRoute>} />
+            <Route path="/admin/activity" element={<AdminRoute><AdminAuditLogPage /></AdminRoute>} />
+            <Route path="/admin/admins" element={<AdminRoute><AdminAdminsPage /></AdminRoute>} />
+
             {/* Catch all */}
             <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
@@ -221,7 +227,7 @@ function App() {
     // takes 30–60 s to boot). By the time the user submits a form, the server is usually up.
     useEffect(() => {
         const base = process.env.REACT_APP_BACKEND_URL;
-        if (base) fetch(`${base}/api/health`, { method: 'GET', mode: 'cors', cache: 'no-store' }).catch(() => {});
+        if (base) fetch(`${base}/api/health`, { method: 'GET', mode: 'cors', cache: 'no-store' }).catch(() => { });
     }, []);
 
     const AppContent = () => {

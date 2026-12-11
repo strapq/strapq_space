@@ -32,6 +32,11 @@ services:
         sync: false
       - key: MIGRATIONS_DATABASE_URL     # optional: direct/session connection, port 5432
         sync: false
+      # ── Redis / Key Value (optional): paste the Key Value *Internal* URL (same region) ──
+      - key: REDIS_URL
+        sync: false
+      - key: REDIS_KEY_PREFIX
+        value: "strapq:"
       # ── security ──
       - key: SECRET_KEY
         generateValue: true

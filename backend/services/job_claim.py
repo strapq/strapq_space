@@ -80,6 +80,7 @@ async def claim_order(
     driver: User,
     agreed_price: float | None = None,
     negotiation_id: str | None = None,
+    upfront_percent: int | None = None,
 ) -> Order:
     """
     Give `order_id` to `driver`. The driver must hold a live ('offered') offer.
@@ -145,6 +146,10 @@ async def claim_order(
     )
     if agreed_price is not None:
         values.update(delivery_fee=fee, total_price=fee)
+    # Upfront: the negotiated condition wins; otherwise keep what the order carries (return trips)
+    from services import upfront as upfront_rules
+    pct = upfront_rules.normalize(upfront_percent) if upfront_percent is not None else order.upfront_percent
+    values.update(upfront_percent=pct, upfront_amount=upfront_rules.amount(fee, pct), upfront_paid_at=None)
 
     # Atomic claim: only succeeds if nobody else accepted in the meantime
     claim = await db.execute(
@@ -211,9 +216,13 @@ async def claim_order(
         await expire_driver_offers(driver.id, db, reason="driver_busy")
 
     price_note = f" at ₦{float(fee):,.0f}" if agreed_price is not None else ""
+    if pct:
+        price_note += (f". The driver asked for {upfront_rules.label(fee, pct)} — pay it before pickup "
+                       f"and the driver will confirm")
     share_note = " Share the tracking link with your recipient from the order page." if tracker else ""
     await notify_user(order.merchant_id, "Job Accepted!",
-        f"Your delivery {order.tracking_code} has been accepted by {driver.full_name or 'a driver'}{price_note}.{share_note}",
+        f"Your delivery {order.tracking_code} has been accepted by {driver.full_name or 'a driver'}{price_note}."
+        f"{share_note} Chat with your driver from the tracking page.",
         f"/track/{order.tracking_code}", db)
 
     if order.assigned_partner_id:

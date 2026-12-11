@@ -1,5 +1,5 @@
 import { useState, useEffect } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate, useSearchParams } from 'react-router-dom';
 import axios from 'axios';
 import { DashboardLayout } from '@/components/layout/DashboardLayout';
 import { useAuth } from '@/contexts/AuthContext';
@@ -10,11 +10,11 @@ import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
 import { Textarea } from '@/components/ui/textarea';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
-import { 
-    Package, 
-    Truck, 
-    Warehouse, 
-    ArrowRight, 
+import {
+    Package,
+    Truck,
+    Warehouse,
+    ArrowRight,
     Plus,
     Trash2,
     Loader2,
@@ -29,8 +29,11 @@ import {
     DollarSign,
     Calculator,
     LocateFixed,
-    Bike
+    Bike,
+    Calendar,
+    Users,
 } from 'lucide-react';
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from '@/components/ui/dialog';
 import { toast } from 'sonner';
 import { DriverRecommendationList, DriverOffersPanel } from '@/components/orders/DriverRecommendations';
 import { Switch } from '@/components/ui/switch';
@@ -47,8 +50,8 @@ const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 
 // ── Unit Groups for Item Quantity ─────────────────────────────────────────
 const UNIT_GROUPS = [
-    { group: 'Weight',    units: ['kg', 'metric tonne (MT)', 'g', 'lb'] },
-    { group: 'Volume',    units: ['litre', 'gallon', 'cubic metre (m³)', 'fluid ounce (fl oz)', 'millilitre (ml)'] },
+    { group: 'Weight', units: ['kg', 'metric tonne (MT)', 'g', 'lb'] },
+    { group: 'Volume', units: ['litre', 'gallon', 'cubic metre (m³)', 'fluid ounce (fl oz)', 'millilitre (ml)'] },
     { group: 'Pack / Count', units: ['bag', 'basket', 'crate', 'carton', 'pack', 'bundle', 'tuber', 'piece', 'can', 'pouch', 'unit', 'roll', 'bale'] },
     { group: 'Food Service', units: ['portion', 'plate', 'bowl', 'serving', 'loaf', 'slice'] },
 ];
@@ -67,7 +70,7 @@ function UnitComboSelect({ value, onChange }) {
             <button type="button" onClick={() => setOpen(o => !o)}
                 className="flex items-center justify-between w-full h-10 rounded-sm border border-input bg-background px-3 text-sm hover:border-primary/50 focus:outline-none focus:ring-2 focus:ring-ring">
                 <span className={value ? '' : 'text-muted-foreground'}>{value || 'Unit'}</span>
-                <svg className="w-3 h-3 text-muted-foreground" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7"/></svg>
+                <svg className="w-3 h-3 text-muted-foreground" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" /></svg>
             </button>
             {open && (
                 <div className="absolute z-50 top-full left-0 right-0 mt-1 bg-card border rounded-sm shadow-xl max-h-72 overflow-y-auto">
@@ -118,6 +121,8 @@ const formatRadius = (km) => (km < 1 ? `${Math.round(km * 1000)} m` : `${km % 1 
 
 export default function NewOrderPage() {
     const navigate = useNavigate();
+    const [searchParams] = useSearchParams();
+    const initialDriver = searchParams.get('driver');   // from My Drivers → "Send request"
     const { user } = useAuth();
     const features = useFeatures();
     // Businesses must be verified before sending (individuals don't need to be)
@@ -151,6 +156,8 @@ export default function NewOrderPage() {
     const [partnersLoading, setPartnersLoading] = useState(false);
     const [calculatedFee, setCalculatedFee] = useState(2500);
     const [selectedPartnerDetails, setSelectedPartnerDetails] = useState(null);
+    const [savedDrivers, setSavedDrivers] = useState([]);   // "My Drivers"
+    const [wideSearchPrompt, setWideSearchPrompt] = useState(false); // nobody within 500 m
 
     const [formData, setFormData] = useState({
         order_type: 'delivery',
@@ -163,6 +170,11 @@ export default function NewOrderPage() {
         storage_category: '',  // agricultural / non_agricultural
         perishable_type: '',   // perishable / non_perishable
         notes: '',
+        is_instant: true,            // "When do you need to send?" Now = true, Later = false (Delivery Requests)
+        preferred_date: '',          // Later: date window start (YYYY-MM-DD)
+        date_window_end: '',         // Later: optional end
+        delivery_audience: initialDriver ? 'my_drivers' : 'general', // general | my_drivers | both
+        target_driver_ids: initialDriver ? [initialDriver] : [],
         payment_method: 'transfer',  // cash | transfer | online
         payment_bearer: 'sender',    // sender | recipient
         recipient_name: '',          // who receives the goods (gets the delivery code)
@@ -174,6 +186,11 @@ export default function NewOrderPage() {
         logistics_partner_id: '',
         vehicle_types: [],           // [] = any vehicle; several = any of them
     });
+
+    // The sender's saved drivers ("My Drivers") for targeted requests
+    useEffect(() => {
+        axios.get(`${API}/my-drivers`).then((res) => setSavedDrivers(res.data?.drivers || [])).catch(() => { });
+    }, []);
 
     // Load available logistics partners on mount
     useEffect(() => {
@@ -205,8 +222,8 @@ export default function NewOrderPage() {
             const dLat = (d.lat - p.lat) * Math.PI / 180;
             const dLng = (d.lng - p.lng) * Math.PI / 180;
             const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
-                      Math.cos(p.lat * Math.PI / 180) * Math.cos(d.lat * Math.PI / 180) *
-                      Math.sin(dLng / 2) * Math.sin(dLng / 2);
+                Math.cos(p.lat * Math.PI / 180) * Math.cos(d.lat * Math.PI / 180) *
+                Math.sin(dLng / 2) * Math.sin(dLng / 2);
             const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
             return Math.max(1, Math.round(R * c));
         }
@@ -297,14 +314,14 @@ export default function NewOrderPage() {
             { enableHighAccuracy: true, timeout: 10000 }
         );
     };
-    
+
     const [slotReference, setSlotReference] = useState(null);
     const [recommendations, setRecommendations] = useState([]);
     const [recommendationsLoading, setRecommendationsLoading] = useState(false);
     const [matrixItems, setMatrixItems] = useState([]);
     const [selectedItem, setSelectedItem] = useState(null);
     const [visualProxy, setVisualProxy] = useState(null);
-    
+
     const VISUAL_PROXY_OPTIONS = [
         { label: "Half the size of a rice bag", slot_value: 0.25, items_per_slot: 4 },
         { label: "Exactly the same size as a rice bag", slot_value: 0.5, items_per_slot: 2 },
@@ -348,13 +365,13 @@ export default function NewOrderPage() {
                 params: { storage_category: storageCategory, perishable_type: perishableType }
             });
             setMatrixItems(matrixResponse.data.items || []);
-            
+
             // Set default slot reference
             const refResponse = await axios.get(`${API}/slots/reference`, {
                 params: { storage_category: storageCategory, perishable_type: perishableType }
             });
             setSlotReference(refResponse.data);
-            
+
             // Fetch smart recommendations
             fetchRecommendations(storageCategory, perishableType);
         } catch (error) {
@@ -377,17 +394,17 @@ export default function NewOrderPage() {
     // Calculate slots based on selected item and quantity
     const calculateSlotsFromItem = () => {
         const itemQuantity = formData.items[0]?.quantity || 1;
-        
+
         if (selectedItem) {
             const slotsNeeded = Math.ceil(itemQuantity * selectedItem.slot_value);
             return { slotsNeeded, reference: selectedItem.reference, itemsPerSlot: Math.round(1 / selectedItem.slot_value) };
         }
-        
+
         if (visualProxy) {
             const slotsNeeded = Math.ceil(itemQuantity * visualProxy.slot_value);
             return { slotsNeeded, reference: `1 Slot holds ${visualProxy.items_per_slot} items of this size`, itemsPerSlot: visualProxy.items_per_slot };
         }
-        
+
         return { slotsNeeded: formData.slots_needed, reference: null, itemsPerSlot: 2 };
     };
 
@@ -426,7 +443,7 @@ export default function NewOrderPage() {
     const selectRecommendation = (recommendation) => {
         // Pre-fill the form with the recommendation
         toast.success(`Selected ${recommendation.name}`);
-        
+
         // Add to matches and go to step 2
         setMatches([{
             asset_id: recommendation.id,
@@ -458,7 +475,7 @@ export default function NewOrderPage() {
     const getSlotOutputText = () => {
         if (!slotReference || !formData.slots_needed) return '';
         const slots = formData.slots_needed;
-        
+
         // Parse reference text to get multiplier
         if (slotReference.quadrant === 'Q1') {
             return `${slots} Slots = ~${slots * 2} Bags of Rice/Grains`;
@@ -472,10 +489,11 @@ export default function NewOrderPage() {
         return '';
     };
 
-    const requestMatches = async (excluded) => {
+    const requestMatches = async (excluded, maxRadiusKm = null) => {
         const response = await axios.post(`${API}/orders/match`, {
             ...orderPayload(),
             exclude_driver_ids: excluded,
+            ...(maxRadiusKm ? { max_radius_km: maxRadiusKm } : {}),
         });
         setMatches(response.data.matches || []);
         if (response.data.estimated_delivery_fee) {
@@ -513,12 +531,32 @@ export default function NewOrderPage() {
             toast.error('Please fill in all item details');
             return;
         }
+        if (formData.order_type === 'delivery' && formData.delivery_audience !== 'general'
+            && !(formData.target_driver_ids || []).length) {
+            toast.error('Pick at least one driver from My Drivers, or send to all drivers');
+            return;
+        }
+        // "Later": post it to Delivery Requests for drivers to find
+        if (formData.order_type === 'delivery' && !formData.is_instant) {
+            if (!formData.preferred_date) {
+                toast.error('Choose the date (or date window) for this delivery');
+                return;
+            }
+            await postForLater();
+            return;
+        }
 
         setMatchLoading(true);
         setExcludedDrivers([]);
         setSelectedMatch(null);
         try {
-            const data = await requestMatches([]);
+            // "Now": look within 500 m first (skipped when only My Drivers are asked)
+            const firstPass = formData.order_type === 'delivery' && formData.delivery_audience !== 'my_drivers' ? 0.5 : null;
+            const data = await requestMatches([], firstPass);
+            if (firstPass && data.match_type === 'driver_scored' && !(data.matches || []).length) {
+                setWideSearchPrompt(true);    // post for later, or keep searching up to 50 km
+                return;
+            }
             setStep(2);
             if (data.matches?.length === 0) {
                 toast.info(data.match_type === 'driver_scored'
@@ -527,6 +565,45 @@ export default function NewOrderPage() {
             }
         } catch (error) {
             handleOrderError(error, 'Failed to find matches');
+        } finally {
+            setMatchLoading(false);
+        }
+    };
+
+    // Nobody within 500 m → keep searching outwards (1 km … 50 km)
+    const searchWider = async () => {
+        setWideSearchPrompt(false);
+        setMatchLoading(true);
+        try {
+            const data = await requestMatches([]);
+            setStep(2);
+            if (!(data.matches || []).length) {
+                toast.info(`No available drivers within ${formatRadius(data.max_radius_km || 50)} right now. You can post it for later instead.`);
+            }
+        } catch (error) {
+            handleOrderError(error, 'Failed to find drivers');
+        } finally {
+            setMatchLoading(false);
+        }
+    };
+
+    // "Later" (or from the 500 m pop-up): post to Delivery Requests; up to 5 drivers send offers
+    const postForLater = async () => {
+        const start = formData.preferred_date || new Date().toISOString().slice(0, 10);
+        setMatchLoading(true);
+        try {
+            const res = await axios.post(`${API}/orders`, {
+                ...orderPayload(),
+                is_instant: false,
+                auto_dispatch: false,
+                preferred_date: start,
+                date_window_end: formData.date_window_end || null,
+            });
+            setWideSearchPrompt(false);
+            toast.success('Delivery posted. Drivers can now send you offers.');
+            navigate(`/orders/${res.data.id}`);
+        } catch (error) {
+            handleOrderError(error, 'Could not post the delivery');
         } finally {
             setMatchLoading(false);
         }
@@ -590,7 +667,7 @@ export default function NewOrderPage() {
             const response = await axios.post(`${API}/orders`, orderPayload());
             const order = response.data;
             setCreatedOrder(order);
-            
+
             if (withPayment && selectedMatch !== null && matches[selectedMatch]) {
                 // Initialize Paystack payment
                 setPaymentLoading(true);
@@ -605,7 +682,7 @@ export default function NewOrderPage() {
                             tracking_code: order.tracking_code
                         }
                     });
-                    
+
                     // Redirect to Paystack
                     window.location.href = paymentResponse.data.authorization_url;
                 } catch (paymentError) {
@@ -678,52 +755,52 @@ export default function NewOrderPage() {
                     <div className="space-y-6">
                         {/* Order Type — storage & bundled open with launch Phase 2 */}
                         {features.storage && (
-                        <Card className="rounded-sm">
-                            <CardHeader>
-                                <CardTitle className="text-lg">What do you need?</CardTitle>
-                            </CardHeader>
-                            <CardContent>
-                                <RadioGroup
-                                    value={formData.order_type}
-                                    onValueChange={(value) => setFormData({ ...formData, order_type: value })}
-                                    className="grid grid-cols-1 sm:grid-cols-3 gap-4"
-                                >
-                                    <Label 
-                                        htmlFor="delivery" 
-                                        className={`flex items-center gap-3 p-4 border rounded-sm cursor-pointer transition-colors ${formData.order_type === 'delivery' ? 'border-primary bg-primary/5' : 'hover:border-primary/50'}`}
+                            <Card className="rounded-sm">
+                                <CardHeader>
+                                    <CardTitle className="text-lg">What do you need?</CardTitle>
+                                </CardHeader>
+                                <CardContent>
+                                    <RadioGroup
+                                        value={formData.order_type}
+                                        onValueChange={(value) => setFormData({ ...formData, order_type: value })}
+                                        className="grid grid-cols-1 sm:grid-cols-3 gap-4"
                                     >
-                                        <RadioGroupItem value="delivery" id="delivery" />
-                                        <Truck className="w-5 h-5" />
-                                        <div>
-                                            <div className="font-medium">Delivery</div>
-                                            <div className="text-xs text-muted-foreground">Transport goods</div>
-                                        </div>
-                                    </Label>
-                                    <Label 
-                                        htmlFor="storage" 
-                                        className={`flex items-center gap-3 p-4 border rounded-sm cursor-pointer transition-colors ${formData.order_type === 'storage' ? 'border-primary bg-primary/5' : 'hover:border-primary/50'}`}
-                                    >
-                                        <RadioGroupItem value="storage" id="storage" />
-                                        <Warehouse className="w-5 h-5" />
-                                        <div>
-                                            <div className="font-medium">Storage</div>
-                                            <div className="text-xs text-muted-foreground">Store inventory</div>
-                                        </div>
-                                    </Label>
-                                    <Label 
-                                        htmlFor="bundled" 
-                                        className={`flex items-center gap-3 p-4 border rounded-sm cursor-pointer transition-colors ${formData.order_type === 'bundled' ? 'border-primary bg-primary/5' : 'hover:border-primary/50'}`}
-                                    >
-                                        <RadioGroupItem value="bundled" id="bundled" />
-                                        <Package className="w-5 h-5" />
-                                        <div>
-                                            <div className="font-medium">Bundled</div>
-                                            <div className="text-xs text-muted-foreground">Transport + Storage</div>
-                                        </div>
-                                    </Label>
-                                </RadioGroup>
-                            </CardContent>
-                        </Card>
+                                        <Label
+                                            htmlFor="delivery"
+                                            className={`flex items-center gap-3 p-4 border rounded-sm cursor-pointer transition-colors ${formData.order_type === 'delivery' ? 'border-primary bg-primary/5' : 'hover:border-primary/50'}`}
+                                        >
+                                            <RadioGroupItem value="delivery" id="delivery" />
+                                            <Truck className="w-5 h-5" />
+                                            <div>
+                                                <div className="font-medium">Delivery</div>
+                                                <div className="text-xs text-muted-foreground">Transport goods</div>
+                                            </div>
+                                        </Label>
+                                        <Label
+                                            htmlFor="storage"
+                                            className={`flex items-center gap-3 p-4 border rounded-sm cursor-pointer transition-colors ${formData.order_type === 'storage' ? 'border-primary bg-primary/5' : 'hover:border-primary/50'}`}
+                                        >
+                                            <RadioGroupItem value="storage" id="storage" />
+                                            <Warehouse className="w-5 h-5" />
+                                            <div>
+                                                <div className="font-medium">Storage</div>
+                                                <div className="text-xs text-muted-foreground">Store inventory</div>
+                                            </div>
+                                        </Label>
+                                        <Label
+                                            htmlFor="bundled"
+                                            className={`flex items-center gap-3 p-4 border rounded-sm cursor-pointer transition-colors ${formData.order_type === 'bundled' ? 'border-primary bg-primary/5' : 'hover:border-primary/50'}`}
+                                        >
+                                            <RadioGroupItem value="bundled" id="bundled" />
+                                            <Package className="w-5 h-5" />
+                                            <div>
+                                                <div className="font-medium">Bundled</div>
+                                                <div className="text-xs text-muted-foreground">Transport + Storage</div>
+                                            </div>
+                                        </Label>
+                                    </RadioGroup>
+                                </CardContent>
+                            </Card>
                         )}
 
                         {/* Items */}
@@ -781,9 +858,9 @@ export default function NewOrderPage() {
                                                 Cold
                                             </label>
                                             {formData.items.length > 1 && (
-                                                <Button 
-                                                    variant="ghost" 
-                                                    size="icon" 
+                                                <Button
+                                                    variant="ghost"
+                                                    size="icon"
                                                     className="h-8 w-8"
                                                     onClick={() => removeItem(index)}
                                                 >
@@ -995,11 +1072,10 @@ export default function NewOrderPage() {
                                                     setSelectedPartnerDetails(null);
                                                     setCalculatedFee(formData.offered_price || 2500);
                                                 }}
-                                                className={`p-4 border rounded-sm text-left transition-all ${
-                                                    formData.pricing_mode === 'name_price'
-                                                        ? 'border-primary bg-primary/5 ring-1 ring-primary/20'
-                                                        : 'hover:border-primary/50'
-                                                }`}
+                                                className={`p-4 border rounded-sm text-left transition-all ${formData.pricing_mode === 'name_price'
+                                                    ? 'border-primary bg-primary/5 ring-1 ring-primary/20'
+                                                    : 'hover:border-primary/50'
+                                                    }`}
                                                 data-testid="pricing-mode-name-price"
                                             >
                                                 <div className="flex items-center justify-between mb-1">
@@ -1012,35 +1088,34 @@ export default function NewOrderPage() {
                                             </button>
 
                                             {features.providers && (
-                                            <button
-                                                type="button"
-                                                onClick={() => {
-                                                    const firstPartner = logisticsPartners[0];
-                                                    const cost = firstPartner ? computePartnerCost(firstPartner) : 2500;
-                                                    setFormData({
-                                                        ...formData,
-                                                        pricing_mode: 'logistics_company',
-                                                        logistics_partner_id: firstPartner?.id || '',
-                                                        offered_price: cost
-                                                    });
-                                                    setSelectedPartnerDetails(firstPartner || null);
-                                                    setCalculatedFee(cost);
-                                                }}
-                                                className={`p-4 border rounded-sm text-left transition-all ${
-                                                    formData.pricing_mode === 'logistics_company'
+                                                <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                        const firstPartner = logisticsPartners[0];
+                                                        const cost = firstPartner ? computePartnerCost(firstPartner) : 2500;
+                                                        setFormData({
+                                                            ...formData,
+                                                            pricing_mode: 'logistics_company',
+                                                            logistics_partner_id: firstPartner?.id || '',
+                                                            offered_price: cost
+                                                        });
+                                                        setSelectedPartnerDetails(firstPartner || null);
+                                                        setCalculatedFee(cost);
+                                                    }}
+                                                    className={`p-4 border rounded-sm text-left transition-all ${formData.pricing_mode === 'logistics_company'
                                                         ? 'border-primary bg-primary/5 ring-1 ring-primary/20'
                                                         : 'hover:border-primary/50'
-                                                }`}
-                                                data-testid="pricing-mode-logistics-company"
-                                            >
-                                                <div className="flex items-center justify-between mb-1">
-                                                    <span className="font-semibold text-sm">Logistics Company</span>
-                                                    <Badge variant="secondary" className="text-[10px]">Fixed rate card</Badge>
-                                                </div>
-                                                <p className="text-xs text-muted-foreground">
-                                                    Select a verified logistics partner by name. Cost is calculated automatically from their rate card.
-                                                </p>
-                                            </button>
+                                                        }`}
+                                                    data-testid="pricing-mode-logistics-company"
+                                                >
+                                                    <div className="flex items-center justify-between mb-1">
+                                                        <span className="font-semibold text-sm">Logistics Company</span>
+                                                        <Badge variant="secondary" className="text-[10px]">Fixed rate card</Badge>
+                                                    </div>
+                                                    <p className="text-xs text-muted-foreground">
+                                                        Select a verified logistics partner by name. Cost is calculated automatically from their rate card.
+                                                    </p>
+                                                </button>
                                             )}
                                         </div>
 
@@ -1138,11 +1213,10 @@ export default function NewOrderPage() {
                                                                 <div
                                                                     key={partner.id}
                                                                     onClick={() => handleSelectPartner(partner)}
-                                                                    className={`p-3.5 border rounded-sm cursor-pointer transition-all flex items-center justify-between ${
-                                                                        isSelected
-                                                                            ? 'border-primary bg-primary/5 ring-1 ring-primary/20 shadow-sm'
-                                                                            : 'hover:border-primary/50'
-                                                                    }`}
+                                                                    className={`p-3.5 border rounded-sm cursor-pointer transition-all flex items-center justify-between ${isSelected
+                                                                        ? 'border-primary bg-primary/5 ring-1 ring-primary/20 shadow-sm'
+                                                                        : 'hover:border-primary/50'
+                                                                        }`}
                                                                     data-testid={`partner-card-${partner.id}`}
                                                                 >
                                                                     <div className="flex items-center gap-3">
@@ -1213,7 +1287,7 @@ export default function NewOrderPage() {
                                         {/* 4-Quadrant Category Selection */}
                                         <div className="space-y-4">
                                             <Label className="text-base font-medium">What are you storing?</Label>
-                                            
+
                                             {/* Storage Category */}
                                             <div className="space-y-2">
                                                 <Label>Category</Label>
@@ -1238,7 +1312,7 @@ export default function NewOrderPage() {
                                                     </button>
                                                 </div>
                                             </div>
-                                            
+
                                             {/* Perishable Type */}
                                             <div className="space-y-2">
                                                 <Label>Type</Label>
@@ -1264,11 +1338,11 @@ export default function NewOrderPage() {
                                                 </div>
                                             </div>
                                         </div>
-                                        
+
                                         {/* Slot Booking */}
                                         <div className="space-y-4">
                                             <Label className="text-base font-medium">Select What You&apos;re Storing</Label>
-                                            
+
                                             {/* Item Matrix */}
                                             {matrixItems.length > 0 && (
                                                 <div className="space-y-3">
@@ -1279,11 +1353,10 @@ export default function NewOrderPage() {
                                                                 key={index}
                                                                 type="button"
                                                                 onClick={() => handleItemSelect(item)}
-                                                                className={`p-3 border rounded-sm text-left transition-all ${
-                                                                    selectedItem?.name === item.name 
-                                                                        ? 'border-[#0952b5] bg-[#0952b5]/5 ring-1 ring-[#0952b5]/20' 
-                                                                        : 'hover:border-[#0952b5]/50'
-                                                                }`}
+                                                                className={`p-3 border rounded-sm text-left transition-all ${selectedItem?.name === item.name
+                                                                    ? 'border-[#0952b5] bg-[#0952b5]/5 ring-1 ring-[#0952b5]/20'
+                                                                    : 'hover:border-[#0952b5]/50'
+                                                                    }`}
                                                                 data-testid={`item-${index}`}
                                                             >
                                                                 <div className="flex justify-between items-start">
@@ -1298,7 +1371,7 @@ export default function NewOrderPage() {
                                                     </div>
                                                 </div>
                                             )}
-                                            
+
                                             {/* Visual Proxy Fallback for unlisted items */}
                                             {slotReference && (
                                                 <div className="space-y-3 pt-4 border-t">
@@ -1311,11 +1384,10 @@ export default function NewOrderPage() {
                                                                 key={index}
                                                                 type="button"
                                                                 onClick={() => handleVisualProxySelect(proxy)}
-                                                                className={`p-3 border rounded-sm text-left transition-all ${
-                                                                    visualProxy?.label === proxy.label 
-                                                                        ? 'border-emerald-600 bg-emerald-50' 
-                                                                        : 'hover:border-emerald-600/50'
-                                                                }`}
+                                                                className={`p-3 border rounded-sm text-left transition-all ${visualProxy?.label === proxy.label
+                                                                    ? 'border-emerald-600 bg-emerald-50'
+                                                                    : 'hover:border-emerald-600/50'
+                                                                    }`}
                                                                 data-testid={`proxy-${index}`}
                                                             >
                                                                 <div className="text-sm font-medium">{proxy.label}</div>
@@ -1327,7 +1399,7 @@ export default function NewOrderPage() {
                                                     </div>
                                                 </div>
                                             )}
-                                            
+
                                             {/* Quantity and Duration */}
                                             <div className="flex items-end gap-4 pt-4">
                                                 <div className="space-y-1">
@@ -1359,7 +1431,7 @@ export default function NewOrderPage() {
                                                     />
                                                 </div>
                                             </div>
-                                            
+
                                             {/* Calculated Slots Output */}
                                             {(selectedItem || visualProxy) && (
                                                 <div className="p-4 bg-emerald-50 rounded-sm border border-emerald-200">
@@ -1370,8 +1442,8 @@ export default function NewOrderPage() {
                                                         </Badge>
                                                     </div>
                                                     <p className="text-sm text-emerald-700">
-                                                        {formData.items[0]?.quantity || 1} × {selectedItem?.name || 'items'} 
-                                                        {selectedItem ? ` (${selectedItem.slot_value} slots each)` : visualProxy ? ` (${visualProxy.slot_value} slots each)` : ''} 
+                                                        {formData.items[0]?.quantity || 1} × {selectedItem?.name || 'items'}
+                                                        {selectedItem ? ` (${selectedItem.slot_value} slots each)` : visualProxy ? ` (${visualProxy.slot_value} slots each)` : ''}
                                                         = <span className="font-bold">{calculateSlotsFromItem().slotsNeeded} slots</span>
                                                     </p>
                                                     <p className="text-xs text-emerald-600 mt-1">
@@ -1379,7 +1451,7 @@ export default function NewOrderPage() {
                                                     </p>
                                                 </div>
                                             )}
-                                            
+
                                             {/* Smart Recommendations */}
                                             {slotReference && (
                                                 <div className="mt-6 space-y-4">
@@ -1388,11 +1460,11 @@ export default function NewOrderPage() {
                                                         <Label className="text-base font-medium">Smart Recommendations</Label>
                                                         {recommendationsLoading && <Loader2 className="w-4 h-4 animate-spin text-[#0952b5]" />}
                                                     </div>
-                                                    
+
                                                     {recommendations.length > 0 ? (
                                                         <div className="space-y-3">
                                                             {recommendations.map((rec, index) => (
-                                                                <div 
+                                                                <div
                                                                     key={rec.id}
                                                                     className={`p-4 border rounded-sm cursor-pointer transition-all hover:border-[#0952b5] hover:shadow-md ${index === 0 ? 'border-[#0952b5] bg-[#0952b5]/5 ring-1 ring-[#0952b5]/20' : ''}`}
                                                                     onClick={() => selectRecommendation(rec)}
@@ -1423,7 +1495,7 @@ export default function NewOrderPage() {
                                                                             </div>
                                                                         </div>
                                                                     </div>
-                                                                    
+
                                                                     <div className="flex items-center gap-4 text-sm text-muted-foreground mb-2">
                                                                         <span className="flex items-center gap-1">
                                                                             <MapPin className="w-4 h-4" />
@@ -1437,7 +1509,7 @@ export default function NewOrderPage() {
                                                                             {rec.proximity}
                                                                         </Badge>
                                                                     </div>
-                                                                    
+
                                                                     <div className="flex flex-wrap gap-1">
                                                                         {rec.match_reasons?.map((reason, i) => (
                                                                             <Badge key={i} variant="outline" className="text-xs bg-emerald-50 text-emerald-700 border-emerald-200">
@@ -1446,7 +1518,7 @@ export default function NewOrderPage() {
                                                                             </Badge>
                                                                         ))}
                                                                     </div>
-                                                                    
+
                                                                     <div className="mt-2 flex items-center justify-between text-xs">
                                                                         <span className="text-muted-foreground">
                                                                             {rec.available_slots} slots available
@@ -1473,6 +1545,102 @@ export default function NewOrderPage() {
                             </CardContent>
                         </Card>
 
+                        {/* When do you need to send? + who gets the request */}
+                        {formData.order_type === 'delivery' && (
+                            <Card className="rounded-sm" data-testid="send-timing-card">
+                                <CardHeader className="pb-3">
+                                    <CardTitle className="text-lg flex items-center gap-2">
+                                        <Calendar className="w-5 h-5 text-primary" /> When do you need to send?
+                                    </CardTitle>
+                                </CardHeader>
+                                <CardContent className="space-y-5">
+                                    <div className="grid sm:grid-cols-2 gap-3">
+                                        {[
+                                            { now: true, icon: Zap, title: 'Now', desc: 'Nearby drivers see it immediately and you wait for offers.' },
+                                            { now: false, icon: Calendar, title: 'Later — choose dates', desc: 'Goes to Delivery Requests — drivers in the pickup or destination city see it and up to 5 send offers.' },
+                                        ].map(({ now, icon: Icon, title, desc }) => (
+                                            <button
+                                                key={title}
+                                                type="button"
+                                                onClick={() => setFormData({
+                                                    ...formData,
+                                                    is_instant: now,
+                                                    preferred_date: now ? formData.preferred_date : (formData.preferred_date || new Date().toISOString().slice(0, 10)),
+                                                })}
+                                                className={`p-4 border-2 rounded-sm text-left transition-all ${formData.is_instant === now ? 'border-primary bg-primary/5' : 'border-border hover:border-primary/40'}`}
+                                                data-testid={now ? 'timing-now' : 'timing-later'}
+                                            >
+                                                <div className="font-semibold text-sm flex items-center gap-1.5"><Icon className="w-4 h-4 text-primary" /> {title}</div>
+                                                <p className="text-xs text-muted-foreground mt-1">{desc}</p>
+                                            </button>
+                                        ))}
+                                    </div>
+
+                                    {!formData.is_instant && (
+                                        <div className="grid sm:grid-cols-2 gap-3 p-3 bg-muted/40 rounded-sm border">
+                                            <div className="space-y-1">
+                                                <Label className="text-xs">From *</Label>
+                                                <Input type="date" min={new Date().toISOString().slice(0, 10)} value={formData.preferred_date}
+                                                    onChange={(e) => setFormData({ ...formData, preferred_date: e.target.value })}
+                                                    className="rounded-sm bg-background" data-testid="date-from" />
+                                            </div>
+                                            <div className="space-y-1">
+                                                <Label className="text-xs">To (optional)</Label>
+                                                <Input type="date" min={formData.preferred_date || undefined} value={formData.date_window_end}
+                                                    onChange={(e) => setFormData({ ...formData, date_window_end: e.target.value })}
+                                                    className="rounded-sm bg-background" data-testid="date-to" />
+                                            </div>
+                                        </div>
+                                    )}
+
+                                    <div className="pt-3 border-t space-y-2">
+                                        <Label className="text-sm font-medium flex items-center gap-2">
+                                            <Users className="w-4 h-4 text-primary" /> Who should get this request?
+                                        </Label>
+                                        <div className="grid grid-cols-3 gap-2">
+                                            {[
+                                                { value: 'general', label: 'All drivers' },
+                                                { value: 'my_drivers', label: 'My Drivers only' },
+                                                { value: 'both', label: 'My Drivers + all' },
+                                            ].map((opt) => {
+                                                const disabled = opt.value !== 'general' && savedDrivers.length === 0;
+                                                return (
+                                                    <button key={opt.value} type="button" disabled={disabled}
+                                                        onClick={() => setFormData({ ...formData, delivery_audience: opt.value })}
+                                                        className={`p-2.5 rounded-sm border text-xs font-medium transition-all ${formData.delivery_audience === opt.value ? 'border-primary bg-primary/10 text-primary' : 'border-border hover:border-primary/40'} ${disabled ? 'opacity-40 cursor-not-allowed' : ''}`}
+                                                        data-testid={`audience-${opt.value}`}>
+                                                        {opt.label}
+                                                    </button>
+                                                );
+                                            })}
+                                        </div>
+                                        {savedDrivers.length === 0 ? (
+                                            <p className="text-xs text-muted-foreground">After a delivery, rate the driver to add them to My Drivers.</p>
+                                        ) : formData.delivery_audience !== 'general' && (
+                                            <div className="flex flex-wrap gap-2 pt-1">
+                                                {savedDrivers.map((d) => {
+                                                    const picked = (formData.target_driver_ids || []).includes(d.driver_id);
+                                                    return (
+                                                        <button key={d.driver_id} type="button"
+                                                            onClick={() => {
+                                                                const cur = formData.target_driver_ids || [];
+                                                                setFormData({ ...formData, target_driver_ids: picked ? cur.filter((x) => x !== d.driver_id) : [...cur, d.driver_id] });
+                                                            }}
+                                                            className={`px-3 py-1.5 rounded-full text-xs border transition-all ${picked ? 'bg-primary text-primary-foreground border-primary' : 'bg-background hover:bg-muted'}`}
+                                                            data-testid={`saved-driver-${d.driver_id}`}>
+                                                            {d.availability === 'available' && <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-500 mr-1.5 align-middle" />}
+                                                            {d.preferred_name}
+                                                            <span className="opacity-70"> · {d.availability === 'available' ? 'available' : (d.availability_label || 'offline').toLowerCase()}</span>
+                                                        </button>
+                                                    );
+                                                })}
+                                            </div>
+                                        )}
+                                    </div>
+                                </CardContent>
+                            </Card>
+                        )}
+
                         {/* Notes */}
                         <Card className="rounded-sm">
                             <CardHeader>
@@ -1488,8 +1656,8 @@ export default function NewOrderPage() {
                             </CardContent>
                         </Card>
 
-                        <Button 
-                            onClick={findMatches} 
+                        <Button
+                            onClick={findMatches}
                             className="w-full rounded-sm h-12"
                             disabled={matchLoading}
                             data-testid="find-matches-btn"
@@ -1499,12 +1667,12 @@ export default function NewOrderPage() {
                             ) : formData.order_type === 'delivery' && formData.pricing_mode === 'logistics_company' ? (
                                 <>
                                     <Building2 className="w-5 h-5 mr-2" />
-                                    Continue with {selectedPartnerDetails?.business_name || 'Selected Partner'} & Match Drivers
+                                    Continue with {selectedPartnerDetails?.business_name || 'Selected Partner'}
                                 </>
                             ) : (
                                 <>
                                     <Zap className="w-5 h-5 mr-2" />
-                                    Find Best Matches
+                                    {formData.order_type === 'delivery' && !formData.is_instant ? 'Post delivery' : 'Make delivery'}
                                 </>
                             )}
                         </Button>
@@ -1524,8 +1692,8 @@ export default function NewOrderPage() {
                                     Remove anyone you don't want and the next best driver takes their place.
                                 </p>
                             </div>
-                            <Button variant="outline" onClick={() => setStep(1)} className="rounded-sm shrink-0">
-                                Back to Details
+                            <Button variant="outline" onClick={() => setStep(1)} className="rounded-sm shrink-0" data-testid="cancel-results-btn">
+                                Cancel &amp; edit details
                             </Button>
                         </div>
 
@@ -1629,8 +1797,8 @@ export default function NewOrderPage() {
                         ) : (
                             <div className="space-y-4">
                                 {matches.map((match, index) => (
-                                    <Card 
-                                        key={index} 
+                                    <Card
+                                        key={index}
                                         className={`rounded-sm cursor-pointer transition-all ${selectedMatch === index ? 'border-primary ring-2 ring-primary/20' : 'hover:border-primary/50'}`}
                                         onClick={() => setSelectedMatch(index)}
                                         data-testid={`match-card-${index}`}
@@ -1701,8 +1869,8 @@ export default function NewOrderPage() {
                         )}
 
                         {matches.length > 0 && (
-                            <Button 
-                                onClick={() => setStep(3)} 
+                            <Button
+                                onClick={() => setStep(3)}
                                 className="w-full rounded-sm h-12"
                                 disabled={selectedMatch === null}
                                 data-testid="continue-to-confirm-btn"
@@ -1719,9 +1887,12 @@ export default function NewOrderPage() {
                     <div className="space-y-6">
                         <div className="flex items-center justify-between">
                             <h2 className="font-heading font-bold text-xl">Confirm Order</h2>
-                            <Button variant="outline" onClick={() => setStep(2)} className="rounded-sm">
-                                Back to Matches
-                            </Button>
+                            <div className="flex gap-2">
+                                <Button variant="ghost" onClick={() => setStep(1)} className="rounded-sm">Cancel &amp; edit</Button>
+                                <Button variant="outline" onClick={() => setStep(2)} className="rounded-sm">
+                                    Back to Matches
+                                </Button>
+                            </div>
                         </div>
 
                         {/* Payment Options */}
@@ -1883,39 +2054,39 @@ export default function NewOrderPage() {
                                 )}
                             </Button>
                         ) : (
-                        <div className="flex flex-col sm:flex-row gap-4">
-                            <Button 
-                                onClick={() => createOrder(true)} 
-                                className="flex-1 rounded-sm h-12 bg-emerald-600 hover:bg-emerald-700"
-                                disabled={loading || paymentLoading}
-                                data-testid="pay-now-btn"
-                            >
-                                {paymentLoading ? (
-                                    <Loader2 className="w-5 h-5 animate-spin" />
-                                ) : (
-                                    <>
-                                        <CreditCard className="w-5 h-5 mr-2" />
-                                        Pay Now with Paystack
-                                    </>
-                                )}
-                            </Button>
-                            <Button 
-                                onClick={() => createOrder(false)} 
-                                variant="outline"
-                                className="flex-1 rounded-sm h-12"
-                                disabled={loading || paymentLoading}
-                                data-testid="confirm-order-btn"
-                            >
-                                {loading ? (
-                                    <Loader2 className="w-5 h-5 animate-spin" />
-                                ) : (
-                                    <>
-                                        <CheckCircle2 className="w-5 h-5 mr-2" />
-                                        Pay Later
-                                    </>
-                                )}
-                            </Button>
-                        </div>
+                            <div className="flex flex-col sm:flex-row gap-4">
+                                <Button
+                                    onClick={() => createOrder(true)}
+                                    className="flex-1 rounded-sm h-12 bg-emerald-600 hover:bg-emerald-700"
+                                    disabled={loading || paymentLoading}
+                                    data-testid="pay-now-btn"
+                                >
+                                    {paymentLoading ? (
+                                        <Loader2 className="w-5 h-5 animate-spin" />
+                                    ) : (
+                                        <>
+                                            <CreditCard className="w-5 h-5 mr-2" />
+                                            Pay Now with Paystack
+                                        </>
+                                    )}
+                                </Button>
+                                <Button
+                                    onClick={() => createOrder(false)}
+                                    variant="outline"
+                                    className="flex-1 rounded-sm h-12"
+                                    disabled={loading || paymentLoading}
+                                    data-testid="confirm-order-btn"
+                                >
+                                    {loading ? (
+                                        <Loader2 className="w-5 h-5 animate-spin" />
+                                    ) : (
+                                        <>
+                                            <CheckCircle2 className="w-5 h-5 mr-2" />
+                                            Pay Later
+                                        </>
+                                    )}
+                                </Button>
+                            </div>
                         )}
                     </div>
                 )}
@@ -1946,6 +2117,42 @@ export default function NewOrderPage() {
                         <DriverOffersPanel orderId={createdOrder.id} />
                     </div>
                 )}
+
+                {/* Nobody within 500 m: post for later, keep searching (up to 50 km), or go back */}
+                <Dialog open={wideSearchPrompt} onOpenChange={setWideSearchPrompt}>
+                    <DialogContent className="max-w-md" data-testid="wide-search-dialog">
+                        <DialogHeader>
+                            <DialogTitle className="font-heading">No drivers within 500 m right now</DialogTitle>
+                            <DialogDescription>
+                                Keep searching further out (up to 50 km), or post it for later — it goes to Delivery Requests where drivers send you offers.
+                            </DialogDescription>
+                        </DialogHeader>
+                        <div className="grid grid-cols-2 gap-3">
+                            <div className="space-y-1">
+                                <Label className="text-xs">For later — from</Label>
+                                <Input type="date" min={new Date().toISOString().slice(0, 10)}
+                                    value={formData.preferred_date || new Date().toISOString().slice(0, 10)}
+                                    onChange={(e) => setFormData({ ...formData, preferred_date: e.target.value })} className="rounded-sm" />
+                            </div>
+                            <div className="space-y-1">
+                                <Label className="text-xs">To (optional)</Label>
+                                <Input type="date" value={formData.date_window_end}
+                                    onChange={(e) => setFormData({ ...formData, date_window_end: e.target.value })} className="rounded-sm" />
+                            </div>
+                        </div>
+                        <DialogFooter className="flex-col sm:flex-col gap-2">
+                            <Button onClick={searchWider} disabled={matchLoading} className="w-full rounded-sm" data-testid="search-wider-btn">
+                                {matchLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : 'Keep searching (up to 50 km)'}
+                            </Button>
+                            <Button variant="outline" onClick={postForLater} disabled={matchLoading} className="w-full rounded-sm" data-testid="post-later-btn">
+                                Post delivery for later
+                            </Button>
+                            <Button variant="ghost" onClick={() => setWideSearchPrompt(false)} className="w-full rounded-sm">
+                                Cancel &amp; edit details
+                            </Button>
+                        </DialogFooter>
+                    </DialogContent>
+                </Dialog>
             </div>
         </DashboardLayout>
     );

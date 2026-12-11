@@ -6,6 +6,7 @@ import { Ionicons } from '@expo/vector-icons';
 import api from '../services/api';
 import { alertJobError, naira } from '../utils/format';
 import { Button, colors } from './ui';
+import { UpfrontSlider, UpfrontBadge } from './UpfrontSlider';
 
 const MIN_PRICE = 500;
 
@@ -16,6 +17,7 @@ export default function JobNegotiation({ job, onChanged }) {
   const [open, setOpen] = useState(false);
   const [custom, setCustom] = useState('');
   const [busy, setBusy] = useState(null);
+  const [upfront, setUpfront] = useState(neg?.upfront_percent ?? job.upfront_percent ?? 0);
 
   const clamp = (p) => Math.max(MIN_PRICE, cap != null ? Math.min(p, cap) : p);
   const anchor = neg?.latest_price || base;
@@ -42,7 +44,8 @@ export default function JobNegotiation({ job, onChanged }) {
     const p = Number(price);
     if (!p || p < MIN_PRICE) return Alert.alert('Your price', `Minimum is ${naira(MIN_PRICE)}`);
     if (cap != null && p > cap) return Alert.alert('Your price', `Max you can ask is ${naira(cap)}`);
-    return run('counter', () => api.negotiate(job.id, p), `Asked ${naira(p)} — waiting for the merchant`);
+    return run('counter', () => api.negotiate(job.id, p, upfront),
+      `Asked ${naira(p)}${upfront ? ` with ${upfront}% upfront` : ''} — waiting for the sender`);
   };
   const accept = () =>
     run('accept', () => api.acceptNegotiation(job.id, neg.id), `Deal! ${naira(neg.latest_price)} agreed — job is yours`);
@@ -86,6 +89,7 @@ export default function JobNegotiation({ job, onChanged }) {
           onPress={() => sendCounter(custom)}
         />
       </View>
+      <UpfrontSlider value={upfront} onChange={setUpfront} price={Number(custom) || anchor} style={styles.upfront} />
     </View>
   );
 
@@ -110,8 +114,9 @@ export default function JobNegotiation({ job, onChanged }) {
         <View style={styles.waitingLeft}>
           <Ionicons name="hourglass-outline" size={16} color={colors.violet} />
           <Text style={styles.waitingText}>
-            You asked <Text style={styles.bold}>{naira(neg.latest_price)}</Text> · waiting for merchant
+            You asked <Text style={styles.bold}>{naira(neg.latest_price)}</Text> · waiting for the sender
           </Text>
+          <UpfrontBadge percent={neg.upfront_percent} amount={neg.upfront_amount} style={styles.upfrontBadge} />
         </View>
         <TouchableOpacity onPress={decline} disabled={!!busy}>
           {busy === 'decline' ? <ActivityIndicator size="small" color={colors.muted} /> : <Text style={styles.withdraw}>Withdraw</Text>}
@@ -127,6 +132,7 @@ export default function JobNegotiation({ job, onChanged }) {
         Merchant offers <Text style={styles.replyPrice}>{naira(neg.latest_price)}</Text>
         {neg.driver_price != null ? <Text style={styles.capText}> (you asked {naira(neg.driver_price)})</Text> : null}
       </Text>
+      <UpfrontBadge percent={neg.upfront_percent} price={neg.latest_price} style={styles.upfrontBadge} />
       <View style={styles.replyButtons}>
         <Button small variant="success" icon="checkmark" title="Take it" loading={busy === 'accept'} disabled={!!busy} onPress={accept} />
         {neg.can_counter ? (
@@ -148,6 +154,8 @@ export default function JobNegotiation({ job, onChanged }) {
 
 const styles = StyleSheet.create({
   wrap: { marginBottom: 12 },
+  upfront: { marginTop: 8, marginBottom: 0 },
+  upfrontBadge: { marginTop: 4, marginBottom: 6 },
   lockedRow: { flexDirection: 'row', alignItems: 'center', marginBottom: 12 },
   lockedText: { fontSize: 12, color: colors.muted, marginLeft: 6, flex: 1 },
   openRow: { flexDirection: 'row', alignItems: 'center', paddingVertical: 4 },

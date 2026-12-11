@@ -60,6 +60,16 @@ async def health_check_head():
     return None
 
 
+@router.get("/api/health/redis")
+async def health_redis():
+    """Debug: is the Redis / Render Key Value connection (REDIS_URL) working?
+    configured=false means rate limits + cache run in-process (still fine on one instance)."""
+    from services import redis_client
+    ok = await redis_client.ping()
+    return {"configured": bool(redis_client.REDIS_URL), "connected": bool(ok),
+            "mode": "redis" if ok else "in-process"}
+
+
 @router.get("/api/health/cors")
 async def health_cors(request: Request):
     """Debug: shows which Origin this request came from and whether the API allows it."""

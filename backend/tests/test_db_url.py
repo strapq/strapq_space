@@ -13,7 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 # database.py builds an engine at import time; a local SQLite URL keeps that offline.
 os.environ.setdefault("DATABASE_URL", "sqlite:///./strapq.db")
 
-from database import normalize_database_url  # noqa: E402
+from database import normalize_database_url, async_engine_options  # noqa: E402
 
 SUPA_POOLER = "postgres.abcd:p%40ss@aws-0-eu-west-2.pooler.supabase.com:6543/postgres"
 SUPA_DIRECT = "postgres:secret@db.abcd.supabase.co:5432/postgres"
@@ -137,3 +137,26 @@ def test_sqlite_async():
 def test_sqlite_sync():
     assert normalize_database_url("sqlite+aiosqlite:///./strapq.db", "sync") == ("sqlite:///./strapq.db", {})
     assert normalize_database_url("sqlite:///./strapq.db", "sync") == ("sqlite:///./strapq.db", {})
+
+
+# ---------- PgBouncer / Supavisor pool + prepared statement cache ----------
+
+def test_pg_engine_disables_both_prepared_statement_caches_and_uses_nullpool():
+    from sqlalchemy.ext.asyncio import create_async_engine
+    from sqlalchemy.pool import NullPool
+
+    url, connect_args = normalize_database_url(f"postgresql://{SUPA_POOLER}", "async")
+    opts = async_engine_options(url, connect_args)
+    assert opts["poolclass"] is NullPool
+    assert opts["connect_args"]["statement_cache_size"] == 0
+    assert opts["connect_args"]["prepared_statement_cache_size"] == 0
+    assert "prepared_statement_name_func" not in opts["connect_args"]
+    assert opts["connect_args"]["ssl"] == "require"
+
+    # Smoke-test creating the real asyncpg engine + verify connect kwargs passed to dialect
+    eng = create_async_engine(url, **opts)
+    assert isinstance(eng.sync_engine.pool, NullPool)
+
+
+def test_sqlite_engine_options_simple():
+    assert async_engine_options("sqlite+aiosqlite:///./strapq.db", {}) == {"echo": False}

@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { businessTypeGroups, businessTypeLabel } from '@/lib/businessTypes';
 import { useFeatures } from '@/hooks/usePublicConfig';
+import { BusinessPageSettings } from '@/components/BusinessPageSettings';
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 
@@ -541,6 +542,9 @@ export default function ProfilePage() {
                         })}
                     </div>
                 </div>
+
+                {/* Public business page: share link + social links (verified businesses) */}
+                {(user?.active_role === 'merchant' || user?.active_role === 'provider') && <BusinessPageSettings />}
 
                 {/* Security */}
                 <div className="bg-card border rounded-xl p-6 space-y-5">

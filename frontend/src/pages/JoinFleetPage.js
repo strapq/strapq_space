@@ -6,6 +6,7 @@ import { useAuth } from "@/contexts/AuthContext";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { PasswordInput } from "@/components/PasswordInput";
 import { Label } from "@/components/ui/label";
 import { Truck, Loader2 } from "lucide-react";
 
@@ -55,7 +56,7 @@ export default function JoinFleetPage() {
               <div className="space-y-1.5"><Label>Email you were invited with</Label>
                 <Input required type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} data-testid="join-email" /></div>
               <div className="space-y-1.5"><Label>Create password</Label>
-                <Input required type="password" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} data-testid="join-password" /></div>
+                <PasswordInput required value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} data-testid="join-password" /></div>
               <div className="space-y-1.5"><Label>Phone (optional)</Label>
                 <Input type="tel" value={form.phone} onChange={(e) => setForm({ ...form, phone: e.target.value })} /></div>
               <Button type="submit" className="w-full rounded-sm bg-emerald-600 hover:bg-emerald-700" disabled={loading} data-testid="join-submit">

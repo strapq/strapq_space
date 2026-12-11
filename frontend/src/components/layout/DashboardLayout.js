@@ -12,12 +12,12 @@ import { usePushNotifications } from '@/hooks/usePushNotifications';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { NotificationBell } from '@/components/NotificationBell';
-import { 
-    Package, 
-    LayoutDashboard, 
-    Truck, 
-    ShoppingCart, 
-    Key, 
+import {
+    Package,
+    LayoutDashboard,
+    Truck,
+    ShoppingCart,
+    Key,
     LogOut,
     Menu,
     X,
@@ -44,6 +44,7 @@ import {
     ChevronsUpDown,
     Inbox,
     LifeBuoy,
+    Route as RouteIcon,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { toast } from 'sonner';
@@ -56,6 +57,9 @@ const merchantNavItems = [
     { path: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { path: '/orders', label: 'Orders', icon: ShoppingCart, perm: 'orders:view' },
     { path: '/orders/new', label: 'New Delivery', icon: Package, perm: 'orders:create' },
+    { path: '/my-drivers', label: 'My Drivers', icon: Users, perm: 'orders:view' },
+    { path: '/return-trips', label: 'Return Trips', icon: RouteIcon, perm: 'orders:create' },
+    { path: '/businesses', label: 'Find Businesses', icon: Building2 },
     { path: '/orders/bulk', label: 'Bulk Dispatch', icon: Layers, perm: 'orders:create' },
     { path: '/stores', label: 'Stores & Pickups', icon: Store, perm: 'stores:manage' },
     { path: '/map', label: 'Asset Map', icon: Map, feature: 'fleet' },
@@ -76,6 +80,7 @@ const providerNavItems = [
     { path: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { path: '/storage/listings', label: 'My Storage', icon: Warehouse, feature: 'storage_listings' },
     { path: '/storage/requests', label: 'Storage Requests', icon: Inbox, feature: 'storage_listings' },
+    { path: '/businesses', label: 'Find Businesses', icon: Building2 },
     // Transport services: hidden until logistics providers go live (launch Phase 2)
     { path: '/driver', label: 'Driver App', icon: Truck, feature: 'providers' },
     { path: '/map', label: 'Asset Map', icon: Map, feature: 'fleet' },
@@ -103,6 +108,9 @@ const basicNavItems = [
     { path: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { path: '/orders/new', label: 'Send a Package', icon: Send, perm: 'orders:create' },
     { path: '/orders', label: 'My Packages', icon: Package, perm: 'orders:view' },
+    { path: '/my-drivers', label: 'My Drivers', icon: Users, perm: 'orders:view' },
+    { path: '/return-trips', label: 'Return Trips', icon: RouteIcon, perm: 'orders:create' },
+    { path: '/businesses', label: 'Find Businesses', icon: Building2 },
     { path: '/wallet', label: 'Wallet', icon: Wallet, perm: 'wallet:view' },
     { path: '/storage', label: 'Find Storage', icon: Warehouse, feature: 'storage_listings' },
     { path: '/support', label: 'Help & support', icon: LifeBuoy },
@@ -130,14 +138,14 @@ export const DashboardLayout = ({ children }) => {
     const [showNotificationPrompt, setShowNotificationPrompt] = useState(false);
     const location = useLocation();
     const navigate = useNavigate();
-    
-    const { 
-        isSupported: pushSupported, 
-        isSubscribed: pushSubscribed, 
+
+    const {
+        isSupported: pushSupported,
+        isSubscribed: pushSubscribed,
         permission: pushPermission,
-        loading: pushLoading, 
-        subscribe: subscribePush, 
-        unsubscribe: unsubscribePush 
+        loading: pushLoading,
+        subscribe: subscribePush,
+        unsubscribe: unsubscribePush
     } = usePushNotifications();
 
     const activeRole = user?.active_role || 'merchant';
@@ -227,8 +235,8 @@ export const DashboardLayout = ({ children }) => {
                         <span className="text-sm font-medium">Enable notifications to stay updated on your jobs</span>
                     </div>
                     <div className="flex items-center gap-2">
-                        <Button 
-                            size="sm" 
+                        <Button
+                            size="sm"
                             variant="secondary"
                             onClick={handleEnableNotifications}
                             disabled={pushLoading}
@@ -236,8 +244,8 @@ export const DashboardLayout = ({ children }) => {
                         >
                             {pushLoading ? 'Enabling...' : 'Enable'}
                         </Button>
-                        <Button 
-                            size="sm" 
+                        <Button
+                            size="sm"
                             variant="ghost"
                             className="text-white hover:bg-white/20"
                             onClick={dismissNotificationPrompt}
@@ -272,7 +280,7 @@ export const DashboardLayout = ({ children }) => {
             )}
 
             {/* Sidebar */}
-            <aside 
+            <aside
                 className={cn(
                     "fixed top-0 left-0 h-screen bg-card border-r z-50 transition-all duration-200 flex flex-col",
                     sidebarOpen ? "w-64" : "w-[72px]",
@@ -291,9 +299,9 @@ export const DashboardLayout = ({ children }) => {
                                 <NotificationBell size="sm" push={pushControls} />
                             </span>
                         )}
-                        <Button 
-                            variant="ghost" 
-                            size="icon" 
+                        <Button
+                            variant="ghost"
+                            size="icon"
                             className="hidden lg:flex h-8 w-8"
                             onClick={() => setSidebarOpen(!sidebarOpen)}
                             data-testid="sidebar-toggle"
@@ -367,8 +375,8 @@ export const DashboardLayout = ({ children }) => {
                                 to={item.path}
                                 className={cn(
                                     "flex items-center gap-3 px-3 py-2.5 rounded-sm transition-colors",
-                                    isActive 
-                                        ? "bg-primary text-primary-foreground" 
+                                    isActive
+                                        ? "bg-primary text-primary-foreground"
                                         : "text-muted-foreground hover:bg-accent hover:text-foreground"
                                 )}
                                 data-testid={`nav-${item.label.toLowerCase().replace(' ', '-')}`}
@@ -393,8 +401,8 @@ export const DashboardLayout = ({ children }) => {
                             </div>
                         </div>
                     ) : null}
-                    <Button 
-                        variant="ghost" 
+                    <Button
+                        variant="ghost"
                         className={cn("w-full justify-start", !sidebarOpen && "justify-center px-0")}
                         onClick={handleLogout}
                         data-testid="logout-btn"
@@ -406,7 +414,7 @@ export const DashboardLayout = ({ children }) => {
             </aside>
 
             {/* Main Content */}
-            <main 
+            <main
                 className={cn(
                     "min-h-screen transition-all duration-200",
                     showNotificationPrompt ? "pt-28 lg:pt-12" : "pt-16 lg:pt-0",

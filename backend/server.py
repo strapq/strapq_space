@@ -150,6 +150,8 @@ async def startup():
 async def shutdown():
     if _dispatch_task:
         _dispatch_task.cancel()
+    from services import redis_client
+    await redis_client.close()
     await engine.dispose()
     logger.info("strapQ backend shut down")
 
@@ -215,6 +217,9 @@ from routers.support import router as support_router
 from routers.order_live import router as order_live_router
 from routers.recipients import router as recipients_router
 from routers.recipient_tracker import router as recipient_tracker_router
+from routers.board import router as board_router
+from routers.my_drivers import router as my_drivers_router
+from routers.return_trips import router as return_trips_router
 
 # ── V1 Public Infrastructure API ──
 from routers.v1.shipments import router as v1_shipments_router
@@ -277,6 +282,9 @@ app.include_router(order_live_router)         # live order view: driver, GPS, pa
 app.include_router(recipients_router)         # recent recipients + 'is the recipient on strapQ?'
 app.include_router(recipient_tracker_router)  # /api/r/{token}: off-platform recipient tracker (last-4 unlock)
 app.include_router(storage_listings_router)   # storage listings (Phase 1: list + request)
+app.include_router(board_router)              # /api/driver/board: "Later" deliveries (max 5 offers)
+app.include_router(my_drivers_router)         # /api/my-drivers: sender's saved drivers
+app.include_router(return_trips_router)       # return trips on state corridors (4-wheelers+)
 
 # ── V1 Public Infrastructure API ──
 app.include_router(v1_shipments_router)

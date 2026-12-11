@@ -50,6 +50,18 @@ SIZE_ORDER = list(SIZE_CLASSES.keys())
 WHEEL_OPTIONS = sorted({w for c in SIZE_CLASSES.values() for w in c["wheels"]})
 FOUR_WHEEL_CLASSES = ("mini", "medium", "large")
 
+
+def is_four_wheeler_or_more(vehicle_type: str | None = None, wheels: int | None = None,
+                            size_class: str | None = None) -> bool:
+    """True for 4-wheelers and above (cars, minivans, vans, buses, trucks, tankers).
+    2/3-wheelers (bicycle, bike, motorcycle, tricycle) and drones are excluded."""
+    if wheels:
+        return int(wheels) >= 4
+    if size_class:
+        return size_class in ("mini", "medium", "large", "x_large", "xx_large")
+    default_wheels = TYPE_DEFAULTS.get((vehicle_type or "").lower().strip(), (None, None))[1]
+    return bool(default_wheels and default_wheels >= 4)
+
 # Vehicle types that carry passengers / must declare seats
 SEATED_TYPES = {"bus"}
 

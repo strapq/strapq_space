@@ -133,6 +133,9 @@ class User(Base):
     business_logo_url = Column(String(500), nullable=True)
     business_website = Column(String(300), nullable=True)
     business_slug = Column(String(100), unique=True, nullable=True, index=True)  # URL-safe for public page
+    # Public business page extras, editable once verified: {"instagram": url, "facebook": url, "x": url,
+    # "linkedin": url, "tiktok": url, "whatsapp": "234…"} — services/business_profile.py validates them
+    social_links = Column(JSON, nullable=True)
 
     # ── ENHANCED BUSINESS PROFILE (for AI matching + public page) ──
     employee_count = Column(String(20), nullable=True)          # "1", "2-10", "11-50", "51-100", "101-500", "500+"
@@ -406,6 +409,12 @@ class Order(Base):
     pickup_state = Column(String(100), nullable=True)
     pickup_lat = Column(Float, nullable=True)
     pickup_lng = Column(Float, nullable=True)
+    pickup_landmark = Column(String(255), nullable=True)   # shown to drivers before they accept (Later jobs)
+    # Upfront payment the driver asked for (agreed with the price): sender pays this % of the delivery
+    # fee to the driver before pickup; the driver confirms receipt (upfront_paid_at).
+    upfront_percent = Column(Integer, nullable=True)
+    upfront_amount = Column(MONEY, nullable=True)
+    upfront_paid_at = Column(DateTime(timezone=True), nullable=True)
     
     # Delivery location
     delivery_address = Column(String(500), nullable=True)
@@ -413,6 +422,7 @@ class Order(Base):
     delivery_state = Column(String(100), nullable=True)
     delivery_lat = Column(Float, nullable=True)
     delivery_lng = Column(Float, nullable=True)
+    delivery_landmark = Column(String(255), nullable=True)
     
     # Storage specific
     storage_duration_days = Column(Integer, nullable=True)
@@ -477,8 +487,14 @@ class Order(Base):
     
     # Notes and dates
     notes = Column(Text, nullable=True)
-    preferred_date = Column(String(50), nullable=True)
+    preferred_date = Column(String(50), nullable=True)            # "Later": start of the date window
+    date_window_end = Column(String(50), nullable=True)           # "Later": optional end of the window
     estimated_delivery = Column(String(100), nullable=True)
+
+    # Who sees the request: general (open marketplace) | my_drivers (sender's saved drivers) | both
+    delivery_audience = Column(String(20), nullable=True, default="general")
+    target_driver_ids = Column(JSON, nullable=True)               # saved drivers picked by the sender
+    return_trip_id = Column(String(36), nullable=True, index=True)  # booked on a driver's return trip
 
     # Off-platform delivery (recipient not on app)
     off_platform_recipient_name  = Column(String(255), nullable=True)
@@ -557,7 +573,10 @@ class PriceNegotiation(Base):
     status = Column(String(20), default="pending", index=True)
     # pending | driver_countered | merchant_countered | accepted | declined | expired
 
-    round_count = Column(Integer, default=0)            # Max 3 rounds
+    round_count = Column(Integer, default=0)            # total messages (opening price + counters)
+    merchant_counters = Column(Integer, default=0)      # counter-offers by the sender (max NEGOTIATION_MAX_COUNTERS)
+    driver_counters = Column(Integer, default=0)        # counter-offers by the driver after the opening price
+    upfront_percent = Column(Integer, nullable=True)    # driver's upfront condition (0-100 % of the price)
     expires_at = Column(DateTime(timezone=True), nullable=True)  # Auto-expire after X minutes
 
     created_at = Column(DateTime(timezone=True), default=utc_now)
@@ -1595,3 +1614,42 @@ class SupportIssueMessage(Base):
     body = Column(Text, nullable=False)
     attachments = Column(JSON, nullable=True)
     created_at = Column(DateTime(timezone=True), default=utc_now)
+
+
+class SavedDriver(Base):
+    """A sender's 'My Drivers' list entry (added after rating a delivered order), with a preferred name."""
+    __tablename__ = "saved_drivers"
+
+    id = Column(String(36), primary_key=True, default=generate_uuid)
+    sender_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    driver_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    preferred_name = Column(String(100), nullable=False)
+    last_order_id = Column(String(36), nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utc_now)
+    updated_at = Column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)
+
+    __table_args__ = (UniqueConstraint("sender_id", "driver_id", name="uq_saved_driver"),)
+
+
+class ReturnTrip(Base):
+    """Return-trip / empty-leg availability on a state corridor (any vehicle)."""
+    __tablename__ = "return_trips"
+
+    id = Column(String(36), primary_key=True, default=generate_uuid)
+    driver_id = Column(String(36), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    asset_id = Column(String(36), nullable=True)
+    vehicle_type = Column(String(50), nullable=False)
+    vehicle_wheels = Column(Integer, nullable=True)
+    origin_city = Column(String(100), nullable=True)
+    origin_state = Column(String(100), nullable=False, index=True)
+    destination_city = Column(String(100), nullable=True)
+    destination_state = Column(String(100), nullable=False, index=True)
+    cargo_types = Column(JSON, nullable=True)           # non_perishable | perishable | flammable | fragile | general
+    depart_date = Column(String(20), nullable=False)    # YYYY-MM-DD
+    depart_time = Column(String(20), nullable=True)     # optional, e.g. 06:00
+    price = Column(MONEY, nullable=True)                # optional asking price
+    capacity_note = Column(String(255), nullable=True)  # e.g. "half the van free"
+    upfront_percent = Column(Integer, nullable=True)    # % of the price paid before pickup (optional)
+    status = Column(String(20), default="open", nullable=False, index=True)   # open | closed
+    created_at = Column(DateTime(timezone=True), default=utc_now, index=True)
+    updated_at = Column(DateTime(timezone=True), default=utc_now, onupdate=utc_now)

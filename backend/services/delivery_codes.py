@@ -62,7 +62,8 @@ def code_state(dc: DeliveryCode) -> str:
         return "revoked"
     if dc.locked_at:
         return "locked"
-    if _utc(dc.expires_at) <= now:
+    expires = _utc(dc.expires_at)
+    if expires is not None and expires <= now:
         return "expired"
     return "active"
 
