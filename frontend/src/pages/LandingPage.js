@@ -85,7 +85,7 @@ export default function LandingPage() {
                         <div>
                             <motion.div variants={fadeInUp} className="inline-flex items-center gap-2 px-3 py-1.5 bg-secondary rounded-full text-sm font-medium mb-6">
                                 <Sparkles className="w-4 h-4 text-amber-500" />
-                                Verified Driverrs. Easy Tracking. Seamless Delivery.
+                                Verified Drivers. Easy Tracking. Seamless Delivery.
                             </motion.div>
 
                             <motion.h1
@@ -96,14 +96,14 @@ export default function LandingPage() {
                                 <br />
                                 <span className="text-muted-foreground">platfrom for</span>
                                 <br />
-                                Agricbusinesses,FMCGs, micro and small businesses.
+                                Agribusinesses, FMCGs, micro and small businesses.
                             </motion.h1>
 
                             <motion.p
                                 variants={fadeInUp}
                                 className="text-lg text-muted-foreground mb-8 max-w-lg"
                             >
-                                Deliver, store and track your products on one paltform. Access verified drivers, cold stores, warehouses and logistic providers to service your customers safely anywhere in Nigeria.
+                                Deliver, store and track your products on one platform. Access verified drivers, cold stores, warehouses and logistic providers to service your customers safely anywhere in Nigeria.
 
                             </motion.p>
 
