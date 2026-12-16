@@ -24,6 +24,7 @@ from database import get_db
 from dependencies import Actor, get_actor
 from models import Order, OrderLocation, User
 from services import recipient_tracker as rt
+from services.vehicle_public import public_vehicle
 from services.delivery_codes import external_code, issue_codes_for_order, reveal_code
 
 router = APIRouter(tags=["Recipient tracker"])
@@ -122,7 +123,8 @@ async def tracker_live(token: str, x_recipient_access: Optional[str] = Header(No
         "driver": ({"name": (driver.full_name or "Driver").split(" ")[0], "phone": driver.phone,
                     "vehicle_type": driver.vehicle_type, "plate": driver.vehicle_plate,
                     "vehicle": " ".join(p for p in (driver.vehicle_color, driver.vehicle_make, driver.vehicle_model_name) if p) or None,
-                    "photo_url": driver.vehicle_photo_url, "rating": driver.rating or 0} if driver else None),
+                    "photo_url": driver.vehicle_photo_url, "rating": driver.rating or 0,
+                    "details": public_vehicle(driver)} if driver else None),
         "leg": "to_dropoff" if order.pickup_verified else "to_pickup",
         "location": ({"lat": location.lat, "lng": location.lng,
                       # before pickup the stored distance is to the pickup — don't show it as "to you"

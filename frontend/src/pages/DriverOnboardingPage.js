@@ -66,10 +66,16 @@ export default function DriverOnboardingPage() {
         driver_licence_url: '',
         vehicle_seats: '',
         vehicle_fuel_type: '',
+        vehicle_body_type: '',
     });
     const needsSeats = (vehicles.seated_types || ['bus']).includes(formData.vehicle_type);
     const isPedal = (vehicles.pedal_types || ['bicycle']).includes(formData.vehicle_type);
     const fuelOptions = vehicles.fuel_types || [];
+    const needsBody = (vehicles.body_type_vehicles || ['truck']).includes(formData.vehicle_type);
+    const bodyOptions = vehicles.body_types || [
+        { value: 'open', label: 'Open body (flatbed / tipper)' },
+        { value: 'closed', label: 'Closed body (box / container)' },
+    ];
     const fuelLabel = (v) => (v === 'none' ? 'No engine (pedal)' : fuelOptions.find((f) => f.value === v)?.label || v);
 
     useEffect(() => {
@@ -85,6 +91,7 @@ export default function DriverOnboardingPage() {
                 vehicle_photo_url: user.vehicle_photo_url || '',
                 vehicle_seats: user.vehicle_seats || '',
                 vehicle_fuel_type: user.vehicle_fuel_type || '',
+                vehicle_body_type: user.vehicle_body_type || '',
             };
             setExistingVehicle(current);
             // Edit form starts from what's on file
@@ -113,6 +120,14 @@ export default function DriverOnboardingPage() {
             toast.error('Choose what powers your vehicle (petrol, diesel, CNG, electric…)');
             return;
         }
+        if (!isPedal && !formData.vehicle_color.trim()) {
+            toast.error("Add your vehicle's colour — senders use it to spot you");
+            return;
+        }
+        if (needsBody && !formData.vehicle_body_type) {
+            toast.error('Is your truck open or closed?');
+            return;
+        }
 
         setLoading(true);
         try {
@@ -121,6 +136,8 @@ export default function DriverOnboardingPage() {
                 vehicle_year: formData.vehicle_year ? parseInt(formData.vehicle_year) : null,
                 vehicle_seats: needsSeats ? parseInt(formData.vehicle_seats) : null,
                 vehicle_fuel_type: isPedal ? 'none' : formData.vehicle_fuel_type,
+                vehicle_body_type: needsBody ? formData.vehicle_body_type : null,
+                vehicle_color: formData.vehicle_color.trim() || null,
                 vehicle_photo_url: formData.vehicle_photo_url || null,
                 driver_licence_url: formData.driver_licence_url || null,
             };
@@ -280,7 +297,7 @@ export default function DriverOnboardingPage() {
                                 </select>
                             </div>
                             <div className="space-y-2">
-                                <Label htmlFor="vehicle_color">Vehicle Color</Label>
+                                <Label htmlFor="vehicle_color">Vehicle Colour {!isPedal && '*'}</Label>
                                 <Input
                                     id="vehicle_color"
                                     name="vehicle_color"
@@ -307,6 +324,22 @@ export default function DriverOnboardingPage() {
                                             data-testid={`fuel-${f.value}`}
                                         >
                                             {f.label}
+                                        </button>
+                                    ))}
+                                </div>
+                            </div>
+                        )}
+
+                        {needsBody && (
+                            <div className="space-y-2">
+                                <Label>Truck body *</Label>
+                                <div className="flex flex-wrap gap-2" role="radiogroup" aria-label="Truck body" data-testid="truck-body">
+                                    {bodyOptions.map((b) => (
+                                        <button key={b.value} type="button" role="radio" aria-checked={formData.vehicle_body_type === b.value}
+                                            onClick={() => setFormData((p) => ({ ...p, vehicle_body_type: b.value }))}
+                                            className={`rounded-full border-2 px-3 py-1.5 text-sm ${formData.vehicle_body_type === b.value ? 'border-violet-600 bg-violet-50 font-medium' : 'border-border hover:border-violet-300'}`}
+                                            data-testid={`body-${b.value}`}>
+                                            {b.label}
                                         </button>
                                     ))}
                                 </div>
@@ -374,6 +407,14 @@ export default function DriverOnboardingPage() {
                                         toast.error('Choose what powers your vehicle');
                                         return;
                                     }
+                                    if (!isPedal && !formData.vehicle_color.trim()) {
+                                        toast.error("Add your vehicle's colour");
+                                        return;
+                                    }
+                                    if (needsBody && !formData.vehicle_body_type) {
+                                        toast.error('Is your truck open or closed?');
+                                        return;
+                                    }
                                     setStep(3);
                                 }}
                                 className="bg-gradient-to-r from-violet-500 to-violet-700 hover:from-violet-600 hover:to-violet-800"
@@ -390,6 +431,7 @@ export default function DriverOnboardingPage() {
                     <div className="space-y-6">
                         <h2 className="font-semibold text-lg mb-4">Review Your Vehicle</h2>
 
+                        <p className="text-xs text-muted-foreground -mt-2">Senders and recipients see your vehicle type, colour, make/model, plate number, fuel type{needsBody ? ', truck body' : ''}{needsSeats ? ', seats' : ''} and photo so they can recognise you.</p>
                         <div className="bg-muted/50 rounded-xl p-6 border space-y-4">
                             <div className="flex items-center gap-4">
                                 <span className="text-4xl">
@@ -404,6 +446,8 @@ export default function DriverOnboardingPage() {
                                         {formData.vehicle_year && ` • ${formData.vehicle_year}`}
                                         {formData.vehicle_color && ` • ${formData.vehicle_color}`}
                                         {(isPedal || formData.vehicle_fuel_type) && ` • ${fuelLabel(isPedal ? 'none' : formData.vehicle_fuel_type)}`}
+                                        {needsBody && formData.vehicle_body_type && ` • ${formData.vehicle_body_type === 'open' ? 'Open body' : 'Closed body'}`}
+                                        {needsSeats && formData.vehicle_seats && ` • ${formData.vehicle_seats} seats`}
                                     </p>
                                 </div>
                             </div>

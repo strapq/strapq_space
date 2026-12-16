@@ -111,6 +111,7 @@ _DRIVER_COLS = (
     User.total_trips, User.current_lat, User.current_lng, User.driver_type, User.company_id,
     User.wallet_balance, User.max_debt_allowed, User.vehicle_make, User.vehicle_model_name,
     User.vehicle_plate, User.vehicle_color, User.vehicle_fuel_type,
+    User.vehicle_type, User.vehicle_seats, User.vehicle_body_type, User.vehicle_wheels,
 )
 _ASSET_COLS = (
     Asset.id, Asset.owner_id, Asset.asset_type, Asset.size_class, Asset.seat_count,
@@ -277,14 +278,7 @@ async def search_drivers(
             "eta_minutes": max(1, int((distance / 25) * 60)),
             "score": round(sum(scores.values()), 4),
             "score_breakdown": {k: round(v, 4) for k, v in scores.items()},
-            "vehicle": {
-                "type": asset.asset_type,
-                "make": asset.vehicle_make or driver.vehicle_make,
-                "model": asset.vehicle_model or driver.vehicle_model_name,
-                "plate": asset.registration_number or driver.vehicle_plate,
-                "color": driver.vehicle_color,
-                "fuel_type": asset.fuel_type or driver.vehicle_fuel_type,
-            },
+            "vehicle": public_vehicle(driver, asset),
             "asset_id": asset.id,
             "driver_type": driver.driver_type or "independent",
             "company_id": driver.company_id,
@@ -552,10 +546,7 @@ async def saved_driver_candidates(order_or_data, db: AsyncSession, *, sender_id:
             "distance_m": int(round(dist * 1000)) if dist is not None else None,
             "eta_minutes": max(1, int((dist / 25) * 60)) if dist is not None else None,
             "score": 1.0, "search_ring_km": None, "asset_id": asset.id,
-            "vehicle": {"type": asset.asset_type, "make": asset.vehicle_make or r.vehicle_make,
-                        "model": asset.vehicle_model or r.vehicle_model_name,
-                        "plate": asset.registration_number or r.vehicle_plate, "color": r.vehicle_color,
-                        "fuel_type": asset.fuel_type or r.vehicle_fuel_type},
+            "vehicle": public_vehicle(r, asset),
             "driver_type": r.driver_type or "independent", "company_id": r.company_id,
             "is_saved_driver": True,
         })
@@ -589,6 +580,9 @@ async def expire_driver_offers(driver_id: str, db: AsyncSession, reason: str = "
     for order in orders:
         await fill_offers(order, db)
     return len(offers)
+
+
+from services.vehicle_public import public_vehicle  # noqa: E402
 
 
 async def serialize_order_offers(order: Order, db: AsyncSession) -> dict:
@@ -636,13 +630,7 @@ async def serialize_order_offers(order: Order, db: AsyncSession) -> dict:
                 # Contact details only once the driver has committed to the job
                 "phone": driver.phone if offer.status == "accepted" else None,
             },
-            "vehicle": {
-                "type": asset.asset_type if asset else driver.vehicle_type,
-                "make": (asset.vehicle_make if asset else None) or driver.vehicle_make,
-                "model": (asset.vehicle_model if asset else None) or driver.vehicle_model_name,
-                "plate": (asset.registration_number if asset else None) or driver.vehicle_plate,
-                "color": driver.vehicle_color,
-            },
+            "vehicle": public_vehicle(driver, asset),
         }
         if offer.status == "offered":
             neg = live_negs.get(driver.id)

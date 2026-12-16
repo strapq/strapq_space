@@ -8,7 +8,8 @@ import { Input } from '@/components/ui/input';
 import { Badge } from '@/components/ui/badge';
 import { apiError } from '@/lib/apiError';
 import { toast } from 'sonner';
-import { Users, Star, Truck, Send, Pencil, Trash2, Check, X, Loader2, MapPin } from 'lucide-react';
+import { Users, Star, Send, Pencil, Trash2, Check, X, Loader2, MapPin } from 'lucide-react';
+import { VehicleDetails } from '@/components/VehicleDetails';
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 
@@ -111,8 +112,8 @@ export default function MyDriversPage() {
                                     <div className="flex flex-wrap gap-3 text-xs text-muted-foreground">
                                         <span className="inline-flex items-center gap-1"><Star className="w-3.5 h-3.5 fill-yellow-400 text-yellow-400" />{d.rating ? Number(d.rating).toFixed(1) : 'New'} · {d.total_trips} trips</span>
                                         {d.city && <span className="inline-flex items-center gap-1"><MapPin className="w-3.5 h-3.5" />{d.city}</span>}
-                                        {d.vehicle?.type && <span className="inline-flex items-center gap-1 capitalize"><Truck className="w-3.5 h-3.5" />{[d.vehicle.color, d.vehicle.make, d.vehicle.model].filter(Boolean).join(' ') || d.vehicle.type}</span>}
                                     </div>
+                                    <VehicleDetails vehicle={d.vehicle} />
                                     <Button size="sm" className="w-full rounded-sm" onClick={() => navigate(`/orders/new?driver=${d.driver_id}`)} data-testid="send-to-saved-driver">
                                         <Send className="w-3.5 h-3.5 mr-1.5" />Send a delivery request
                                     </Button>

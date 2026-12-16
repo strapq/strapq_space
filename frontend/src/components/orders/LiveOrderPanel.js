@@ -8,6 +8,7 @@ import { Badge } from '@/components/ui/badge';
 import { toast } from 'sonner';
 import { Phone, Star, Banknote, Landmark, Truck, Navigation, Clock, Copy, Share2, Eye, EyeOff, Loader2, ShieldCheck, RefreshCw, UserCheck, Link2 } from 'lucide-react';
 import { OrderChat } from '@/components/orders/OrderChat';
+import { VehicleDetails } from '@/components/VehicleDetails';
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 const CLOSED = ['delivered', 'completed', 'cancelled'];
@@ -258,8 +259,12 @@ export function LiveOrderPanel({ orderId, onChanged }) {
                                     <p className="font-medium flex items-center gap-1">{live.driver.name}
                                         {live.driver.rating > 0 && <span className="text-xs text-amber-600 flex items-center"><Star className="w-3 h-3 fill-amber-400 text-amber-400 ml-1" />{Number(live.driver.rating).toFixed(1)}</span>}
                                     </p>
-                                    <p className="text-xs text-muted-foreground">{[live.driver.vehicle, live.driver.vehicle_type, FUEL[live.driver.fuel_type]].filter(Boolean).join(' · ')}</p>
-                                    {live.driver.plate && <p className="text-xs font-mono">{live.driver.plate}</p>}
+                                    {live.driver.details ? <VehicleDetails vehicle={live.driver.details} className="mt-0.5" /> : (
+                                        <>
+                                            <p className="text-xs text-muted-foreground">{[live.driver.vehicle, live.driver.vehicle_type, FUEL[live.driver.fuel_type]].filter(Boolean).join(' · ')}</p>
+                                            {live.driver.plate && <p className="text-xs font-mono">{live.driver.plate}</p>}
+                                        </>
+                                    )}
                                 </div>
                             </div>
                             {live.driver.phone && <a href={`tel:${live.driver.phone}`}><Button size="sm" variant="outline" data-testid="call-driver"><Phone className="w-4 h-4 mr-1" /> Call</Button></a>}

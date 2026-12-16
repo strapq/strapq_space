@@ -53,6 +53,9 @@ def _availability(d: User) -> dict:
             "last_seen": seen.isoformat() if seen else None}
 
 
+from services.vehicle_public import public_vehicle  # noqa: E402
+
+
 def _view(sd: SavedDriver, d: User) -> dict:
     return {
         "id": sd.id,
@@ -65,8 +68,7 @@ def _view(sd: SavedDriver, d: User) -> dict:
         "driver_status": d.driver_status or "offline",
         **_availability(d),
         "city": d.current_city,
-        "vehicle": {"type": d.vehicle_type, "make": d.vehicle_make, "model": d.vehicle_model_name,
-                    "color": d.vehicle_color, "plate": d.vehicle_plate},
+        "vehicle": public_vehicle(d),
         "last_order_id": sd.last_order_id,
         "created_at": sd.created_at.isoformat() if sd.created_at else None,
     }
@@ -114,7 +116,9 @@ async def save_driver(body: SaveDriver, actor: Actor = Depends(require_permissio
                          last_order_id=body.order_id or delivered)
         db.add(sd)
     else:
+        # pyrefly: ignore[read-only]
         sd.preferred_name = name
+        # pyrefly: ignore[read-only]
         sd.last_order_id = body.order_id or sd.last_order_id
     await db.commit()
     await db.refresh(sd)
@@ -134,6 +138,7 @@ async def rename_driver(saved_id: str, body: RenameDriver,
                         db: AsyncSession = Depends(get_db)):
     sender = as_actor(actor).owner
     sd = await _mine(db, saved_id, sender.id)
+    # pyrefly: ignore[read-only]
     sd.preferred_name = body.preferred_name.strip()
     await db.commit()
     return {"driver": _view(sd, await db.get(User, sd.driver_id))}

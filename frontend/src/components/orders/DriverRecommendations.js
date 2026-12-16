@@ -9,7 +9,6 @@ import {
     Star,
     MapPin,
     Clock,
-    Truck,
     X,
     Loader2,
     RefreshCw,
@@ -23,6 +22,7 @@ import { toast } from 'sonner';
 import { Switch } from '@/components/ui/switch';
 import { MerchantNegotiationBubble } from '@/components/orders/NegotiationBubble';
 import { Countdown } from '@/components/Countdown';
+import { VehicleDetails } from '@/components/VehicleDetails';
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 
@@ -111,18 +111,7 @@ export function DriverRecommendationCard({ rec, rank, onRemove, removing, remove
                                 </span>
                                 <span>{r.trips} trips</span>
                             </div>
-                            {(vehicle || r.vehicle.type) && (
-                                <div className="flex items-center gap-1.5 text-xs text-muted-foreground mt-1.5">
-                                    <Truck className="w-3.5 h-3.5" />
-                                    <span className="capitalize">{vehicle || r.vehicle.type}</span>
-                                    {r.vehicle.plate && <code className="bg-muted px-1.5 rounded">{r.vehicle.plate}</code>}
-                                    {['electric', 'cng', 'hybrid'].includes(r.vehicle.fuel_type) && (
-                                        <span className="text-[10px] uppercase tracking-wide rounded px-1.5 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-200">
-                                            {r.vehicle.fuel_type === 'cng' ? 'CNG' : r.vehicle.fuel_type}
-                                        </span>
-                                    )}
-                                </div>
-                            )}
+                            {(vehicle || r.vehicle.type) && <VehicleDetails vehicle={r.vehicle} className="mt-1.5" />}
                         </div>
 
                         <div className="text-right shrink-0">

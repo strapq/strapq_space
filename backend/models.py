@@ -180,6 +180,7 @@ class User(Base):
     vehicle_model_name = Column(String(100), nullable=True)   # e.g. Corolla, Hilux, Boxer
     vehicle_year = Column(Integer, nullable=True)             # Year of manufacture
     vehicle_color = Column(String(50), nullable=True)         # Vehicle colour
+    vehicle_body_type = Column(String(20), nullable=True)     # trucks: open | closed (reefer/van/bus: closed)
     vehicle_photo_url = Column(String(500), nullable=True)    # Photo of vehicle
     driver_licence_url = Column(String(500), nullable=True)   # Driver's licence photo
     driver_onboarding_complete = Column(Boolean, default=False)  # True when vehicle info submitted

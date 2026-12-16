@@ -113,6 +113,37 @@ FUEL_TYPES: dict[str, str] = {
     "other": "Other",
 }
 PEDAL_TYPES = {"bicycle"}          # no engine → fuel type "none"
+
+# Truck body: senders need to know if goods ride in the open or in a closed box.
+BODY_TYPES: dict[str, str] = {
+    "open": "Open body (flatbed / tipper)",
+    "closed": "Closed body (box / container)",
+}
+BODY_TYPE_VEHICLES = {"truck"}          # must choose open / closed
+ALWAYS_CLOSED = {"reefer_truck", "van", "minivan", "bus"}   # implied closed, nothing to choose
+
+
+def normalize_body_type(vehicle_type: str | None, body_type: str | None) -> str | None:
+    """Trucks: 'open' | 'closed' (required). Reefers / vans / buses: 'closed'. Others: None."""
+    vtype = (vehicle_type or "").lower().strip()
+    body = (body_type or "").lower().strip()
+    body = {"flatbed": "open", "tipper": "open", "open_body": "open", "box": "closed",
+            "container": "closed", "closed_body": "closed", "covered": "closed"}.get(body, body)
+    if vtype in BODY_TYPE_VEHICLES:
+        if body not in BODY_TYPES:
+            raise ValueError("Is your truck open (flatbed / tipper) or closed (box / container)?")
+        return body
+    if vtype in ALWAYS_CLOSED:
+        return "closed"
+    return None
+
+
+def normalize_color(vehicle_type: str | None, color: str | None) -> str | None:
+    """Vehicle colour is public (senders spot the vehicle by it) — required except for bicycles."""
+    c = " ".join((color or "").split())[:50]
+    if not c and (vehicle_type or "").lower().strip() not in PEDAL_TYPES:
+        raise ValueError("Add your vehicle's colour (e.g. white, red, blue)")
+    return c.title() if c else None
 FUEL_LABELS = {**FUEL_TYPES, "none": "No engine (pedal)"}
 
 
@@ -263,4 +294,6 @@ def catalog() -> dict:
         "seated_types": sorted(SEATED_TYPES),
         "fuel_types": [{"value": k, "label": v} for k, v in FUEL_TYPES.items()],
         "pedal_types": sorted(PEDAL_TYPES),
+        "body_types": [{"value": k, "label": v} for k, v in BODY_TYPES.items()],
+        "body_type_vehicles": sorted(BODY_TYPE_VEHICLES),
     }

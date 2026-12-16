@@ -8,6 +8,7 @@ import { Package, Lock, Loader2, Phone, CheckCircle2, ShieldCheck, Truck, Clock,
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Card, CardContent } from '@/components/ui/card';
+import { VehicleDetails } from '@/components/VehicleDetails';
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 const STATUS = {
@@ -213,6 +214,7 @@ export default function RecipientTrackerPage() {
                             <p className="font-medium">{live.driver.name}</p>
                             <p className="text-xs text-muted-foreground">{[live.driver.vehicle, live.driver.vehicle_type].filter(Boolean).join(' · ')}</p>
                             {live.driver.plate && <p className="text-xs font-mono">{live.driver.plate}</p>}
+                                {live.driver.details && <VehicleDetails vehicle={live.driver.details} compact className="mt-1" />}
                         </div>
                     </div>
                     {live.driver.phone && <a href={`tel:${live.driver.phone}`}><Button size="sm" variant="outline"><Phone className="w-4 h-4 mr-1" /> Call</Button></a>}

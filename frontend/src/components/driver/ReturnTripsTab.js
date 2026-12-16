@@ -7,7 +7,6 @@ import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { NIGERIAN_STATES } from '@/lib/nigeria';
-import { UpfrontSlider, UpfrontBadge } from '@/components/UpfrontSlider';
 import { apiError } from '@/lib/apiError';
 import { toast } from 'sonner';
 import { Route, ArrowRight, Calendar, Loader2, Truck, XCircle } from 'lucide-react';
@@ -15,10 +14,12 @@ import { Route, ArrowRight, Calendar, Loader2, Truck, XCircle } from 'lucide-rea
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 const naira = (n) => `₦${Math.round(Number(n) || 0).toLocaleString()}`;
 const today = () => new Date().toISOString().slice(0, 10);
-const EMPTY = { origin_city: '', origin_state: '', destination_city: '', destination_state: '', cargo_types: ['non_perishable'],
-    depart_date: '', depart_time: '', price: '', capacity_note: '', upfront_percent: 0 };
+const EMPTY = {
+    origin_city: '', origin_state: '', destination_city: '', destination_state: '', cargo_types: ['non_perishable'],
+    depart_date: '', depart_time: '', price: '', capacity_note: ''
+};
 
-/** Driver: post return-trip availability on a state corridor (any vehicle). */
+/** Driver: post return-trip availability on a state corridor (4-wheelers and above only). */
 export function ReturnTripsTab() {
     const [data, setData] = useState(null);
     const [form, setForm] = useState(EMPTY);
@@ -68,8 +69,8 @@ export function ReturnTripsTab() {
         return (
             <Card className="rounded-sm mt-4"><CardContent className="py-10 text-center space-y-2">
                 <Truck className="w-10 h-10 mx-auto text-muted-foreground/50" />
-                <h3 className="font-heading font-bold">Add your vehicle first</h3>
-                <p className="text-xs text-muted-foreground max-w-xs mx-auto">{data.reason || 'Finish your vehicle setup to post return trips.'}</p>
+                <h3 className="font-heading font-bold">4-wheelers and above only</h3>
+                <p className="text-xs text-muted-foreground max-w-xs mx-auto">{data.reason || 'Return trips are for cars, vans, buses and trucks.'}</p>
             </CardContent></Card>
         );
     }
@@ -110,7 +111,6 @@ export function ReturnTripsTab() {
                             <div><Label className="text-[11px]">Price ₦ (optional)</Label><Input type="number" min="500" value={form.price} onChange={(e) => set('price', e.target.value)} className="rounded-sm" /></div>
                         </div>
                         <Input placeholder="Space available (e.g. half the van, 1 tonne)" value={form.capacity_note} onChange={(e) => set('capacity_note', e.target.value)} className="rounded-sm" />
-                        <UpfrontSlider value={form.upfront_percent} onChange={(v) => set('upfront_percent', v)} price={Number(form.price) || 0} testId="return-trip-upfront" />
                         <Button type="submit" disabled={posting} className="w-full rounded-sm" data-testid="post-return-trip-btn">
                             {posting ? <Loader2 className="w-4 h-4 animate-spin" /> : 'Post return trip'}
                         </Button>
@@ -124,7 +124,6 @@ export function ReturnTripsTab() {
                         <div className="flex items-center gap-2 font-semibold text-sm flex-wrap">
                             {t.origin_city || t.origin_state}<ArrowRight className="w-3.5 h-3.5 text-primary" />{t.destination_city || t.destination_state}
                             <Badge variant="outline" className="text-[10px]">{t.status}</Badge>
-                            <UpfrontBadge percent={t.upfront_percent} price={t.price} />
                         </div>
                         <p className="text-xs text-muted-foreground flex items-center gap-1.5">
                             <Calendar className="w-3 h-3" />{t.depart_date}{t.depart_time ? ` · ${t.depart_time}` : ''}{t.price ? ` · ${naira(t.price)}` : ''}
@@ -138,3 +137,4 @@ export function ReturnTripsTab() {
 }
 
 export default ReturnTripsTab;
+

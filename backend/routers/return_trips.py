@@ -26,6 +26,7 @@ from services.shipment_service import create_shipment
 from services.vehicle_class import VEHICLE_LABELS
 from services.rate_limit import rate_limit
 from services import upfront as upfront_rules
+from services.vehicle_public import public_vehicle
 
 router = APIRouter(tags=["Return trips"])
 
@@ -64,6 +65,9 @@ def _view(t: ReturnTrip, d: Optional[User] = None) -> dict:
         "vehicle_type": t.vehicle_type,
         "vehicle_label": VEHICLE_LABELS.get(t.vehicle_type, t.vehicle_type),
         "vehicle_wheels": t.vehicle_wheels,
+        # public vehicle details (colour, plate, fuel, seats, truck body) from the driver's profile
+        "vehicle": {**public_vehicle(d), "type": t.vehicle_type,
+                    "label": VEHICLE_LABELS.get(t.vehicle_type, t.vehicle_type)} if d else None,
         "origin_city": t.origin_city, "origin_state": t.origin_state,
         "destination_city": t.destination_city, "destination_state": t.destination_state,
         "cargo_types": t.cargo_types or [],

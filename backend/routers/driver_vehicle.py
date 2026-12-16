@@ -45,6 +45,7 @@ from services.commission import (
 
 from services.vehicle_class import (
     VEHICLE_TYPES as ALL_VEHICLE_TYPES, normalize_vehicle_spec, size_label, normalize_fuel_type, FUEL_LABELS,
+    normalize_body_type, normalize_color, BODY_TYPES,
 )
 from services.driver_asset import sync_driver_asset
 
@@ -55,7 +56,8 @@ router = APIRouter(tags=['Driver Vehicle'])
 DRIVER_VEHICLE_TYPES = [t for t in ALL_VEHICLE_TYPES if t != "drone"]
 
 
-def _validated_spec(body: DriverVehicleRequest, current_fuel: str | None = None) -> dict:
+def _validated_spec(body: DriverVehicleRequest, current_fuel: str | None = None,
+                    current_body: str | None = None, current_color: str | None = None) -> dict:
     vtype = body.vehicle_type.lower().strip()
     if vtype not in DRIVER_VEHICLE_TYPES:
         raise HTTPException(status_code=400, detail=f"Invalid vehicle type. Must be one of: {DRIVER_VEHICLE_TYPES}")
@@ -63,6 +65,8 @@ def _validated_spec(body: DriverVehicleRequest, current_fuel: str | None = None)
         spec = normalize_vehicle_spec(vtype, body.vehicle_size_class, body.vehicle_wheels, body.vehicle_seats)
         # an edit that doesn't resend the fuel type keeps the one on file
         spec["fuel_type"] = normalize_fuel_type(vtype, body.vehicle_fuel_type or current_fuel)
+        spec["body_type"] = normalize_body_type(vtype, body.vehicle_body_type or current_body)
+        spec["color"] = normalize_color(vtype, body.vehicle_color or current_color)
         return spec
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -82,6 +86,8 @@ def _vehicle_view(u: User) -> dict:
         "vehicle_model_name": u.vehicle_model_name,
         "vehicle_year": u.vehicle_year,
         "vehicle_color": u.vehicle_color,
+        "vehicle_body_type": u.vehicle_body_type,
+        "vehicle_body_label": BODY_TYPES.get(u.vehicle_body_type) if u.vehicle_body_type else None,
         "vehicle_photo_url": u.vehicle_photo_url,
     }
 
@@ -125,7 +131,7 @@ async def submit_driver_vehicle(
     if user.active_role not in ("driver",):
         raise HTTPException(status_code=403, detail="Only drivers can submit vehicle info")
     
-    spec = _validated_spec(body)
+    spec = _validated_spec(body, current_body=user.vehicle_body_type, current_color=user.vehicle_color)
     previous_plate = user.vehicle_plate
     photo = _required_photo(body, user)
     
@@ -140,7 +146,8 @@ async def submit_driver_vehicle(
             vehicle_make=(body.vehicle_make or "").strip(),
             vehicle_model_name=(body.vehicle_model_name or "").strip(),
             vehicle_year=body.vehicle_year,
-            vehicle_color=body.vehicle_color,
+            vehicle_color=spec["color"],
+            vehicle_body_type=spec["body_type"],
             vehicle_photo_url=photo,
             # an edit that doesn't resend the licence keeps the one on file
             driver_licence_url=body.driver_licence_url or user.driver_licence_url,
@@ -175,7 +182,8 @@ async def update_driver_vehicle(
     if user.active_role not in ("driver",):
         raise HTTPException(status_code=403, detail="Only drivers can update vehicle info")
     
-    spec = _validated_spec(body, current_fuel=user.vehicle_fuel_type)
+    spec = _validated_spec(body, current_fuel=user.vehicle_fuel_type,
+                           current_body=user.vehicle_body_type, current_color=user.vehicle_color)
     previous_plate = user.vehicle_plate
     photo = _required_photo(body, user)
     
@@ -190,7 +198,8 @@ async def update_driver_vehicle(
             vehicle_make=(body.vehicle_make or "").strip(),
             vehicle_model_name=(body.vehicle_model_name or "").strip(),
             vehicle_year=body.vehicle_year,
-            vehicle_color=body.vehicle_color,
+            vehicle_color=spec["color"],
+            vehicle_body_type=spec["body_type"],
             vehicle_photo_url=photo,
             # an edit that doesn't resend the licence keeps the one on file
             driver_licence_url=body.driver_licence_url or user.driver_licence_url,
@@ -211,6 +220,8 @@ async def update_driver_vehicle(
         "vehicle_seats": spec["seats"],
         "vehicle_fuel_type": spec["fuel_type"],
         "vehicle_fuel_label": FUEL_LABELS.get(spec["fuel_type"]),
+        "vehicle_color": spec["color"],
+        "vehicle_body_type": spec["body_type"],
     }}
 
 

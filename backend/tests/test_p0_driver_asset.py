@@ -79,21 +79,21 @@ def test_onboarding_creates_then_updates_single_asset():
         app = _app(db, uid)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
             r = await c.post("/api/driver/vehicle", json={
-                "vehicle_type": "motorcycle", "vehicle_plate": "lag-123aa",
+                "vehicle_type": "motorcycle", "vehicle_plate": "lag-123aa", "vehicle_color": "red",
                 "vehicle_make": "Bajaj", "vehicle_model_name": "Boxer", "vehicle_fuel_type": "petrol"})
             assert r.status_code == 422, "a vehicle photo is required"
             r = await c.post("/api/driver/vehicle", json={
-                "vehicle_type": "motorcycle", "vehicle_plate": "lag-123aa",
+                "vehicle_type": "motorcycle", "vehicle_plate": "lag-123aa", "vehicle_color": "red",
                 "vehicle_make": "Bajaj", "vehicle_model_name": "Boxer",
                 "vehicle_photo_url": "https://cdn.example.com/bike.jpg"})
             assert r.status_code == 400 and "powers" in r.text, "fuel type is required"
             r = await c.post("/api/driver/vehicle", json={
-                "vehicle_type": "motorcycle", "vehicle_plate": "lag-123aa",
+                "vehicle_type": "motorcycle", "vehicle_plate": "lag-123aa", "vehicle_color": "red",
                 "vehicle_make": "Bajaj", "vehicle_model_name": "Boxer", "vehicle_fuel_type": "jet-fuel",
                 "vehicle_photo_url": "https://cdn.example.com/bike.jpg"})
             assert r.status_code == 400
             r = await c.post("/api/driver/vehicle", json={
-                "vehicle_type": "motorcycle", "vehicle_plate": "lag-123aa",
+                "vehicle_type": "motorcycle", "vehicle_plate": "lag-123aa", "vehicle_color": "red",
                 "vehicle_make": "Bajaj", "vehicle_model_name": "Boxer", "vehicle_fuel_type": "Electric",
                 "vehicle_photo_url": "https://cdn.example.com/bike.jpg"})
             assert r.status_code == 200, r.text
@@ -106,7 +106,7 @@ def test_onboarding_creates_then_updates_single_asset():
             assert a.name == "Bajaj Boxer (LAG-123AA)"
 
             r = await c.put("/api/driver/vehicle", json={
-                "vehicle_type": "car", "vehicle_plate": "ABC-999XY", "vehicle_make": "Toyota"})
+                "vehicle_type": "car", "vehicle_plate": "ABC-999XY", "vehicle_make": "Toyota", "vehicle_color": "silver"})
             assert r.status_code == 200, r.text
             assets = await _assets(db, uid)
             assert len(assets) == 1 and assets[0].id == a.id
@@ -132,7 +132,7 @@ def test_onboarded_driver_is_found_by_matcher():
         uid = d.id
         assert await find_eligible_drivers(6.5244, 3.3792, city_keys={"lagos"}, db=db) == []
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=_app(db, uid)), base_url="http://t") as c:
-            r = await c.post("/api/driver/vehicle", json={"vehicle_type": "bike", "vehicle_plate": "KJA-1",
+            r = await c.post("/api/driver/vehicle", json={"vehicle_type": "bike", "vehicle_plate": "KJA-1", "vehicle_color": "black",
                                                           "vehicle_fuel_type": "petrol",
                                                           "vehicle_photo_url": "https://cdn.example.com/b.jpg"})
             assert r.status_code == 200, r.text

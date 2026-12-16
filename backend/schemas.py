@@ -77,6 +77,7 @@ class UserResponse(BaseModel):
     vehicle_model_name: Optional[str] = None
     vehicle_year: Optional[int] = None
     vehicle_color: Optional[str] = None
+    vehicle_body_type: Optional[str] = None
     vehicle_photo_url: Optional[str] = None
     driver_onboarding_complete: Optional[bool] = False
 
@@ -450,6 +451,7 @@ class DriverVehicleRequest(BaseModel):
     vehicle_wheels: Optional[int] = None
     vehicle_seats: Optional[int] = None        # required for buses
     vehicle_fuel_type: Optional[str] = None    # petrol | diesel | cng | electric | hybrid | other (bicycles: none)
+    vehicle_body_type: Optional[str] = None    # trucks: open | closed
 
 
 # ==================== NEGOTIATION ====================

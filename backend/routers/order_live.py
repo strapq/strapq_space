@@ -20,6 +20,7 @@ from dependencies import Actor, get_actor
 from models import ChatMessage, Order, OrderLocation, User
 from services import recipient_tracker as rt
 from services import upfront as upfront_rules
+from services.vehicle_public import public_vehicle
 
 router = APIRouter(tags=["Tracking"])
 
@@ -112,6 +113,10 @@ async def live_order(order_id: str, actor: Actor = Depends(get_actor), db: Async
             "vehicle": " ".join(p for p in (driver.vehicle_color, driver.vehicle_make, driver.vehicle_model_name) if p) or None,
             "plate": driver.vehicle_plate,
             "fuel_type": driver.vehicle_fuel_type,
+            "color": driver.vehicle_color,
+            "seats": driver.vehicle_seats,
+            "body_type": driver.vehicle_body_type,
+            "details": public_vehicle(driver),
             "photo_url": driver.vehicle_photo_url,
         } if accepted else None),
         "leg": leg if accepted else None,                 # to_pickup | to_dropoff

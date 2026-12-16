@@ -190,6 +190,7 @@ def build_user_response(user: User) -> UserResponse:
         vehicle_model_name=user.vehicle_model_name,
         vehicle_year=user.vehicle_year,
         vehicle_color=user.vehicle_color,
+        vehicle_body_type=getattr(user, "vehicle_body_type", None),
         vehicle_photo_url=user.vehicle_photo_url,
         driver_onboarding_complete=user.driver_onboarding_complete,
     )

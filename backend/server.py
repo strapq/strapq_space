@@ -79,10 +79,26 @@ class CatchAllErrorsMiddleware:
                                status_code=500)(scope, receive, send)
 
 
+class CollapseSlashesMiddleware:
+    """'//api/auth/login' → '/api/auth/login'. A frontend API base URL saved with a trailing slash
+    otherwise turns every call into a 404 (which browsers often surface as a confusing CORS error)."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] in ("http", "websocket") and "//" in scope.get("path", ""):
+            import re
+            path = re.sub(r"/{2,}", "/", scope["path"])
+            scope = {**scope, "path": path, "raw_path": path.encode("utf-8")}
+        return await self.app(scope, receive, send)
+
+
 # Innermost → outermost
 from services.v1.api_logger import V1APILoggerMiddleware
 app.add_middleware(V1APILoggerMiddleware)
 app.add_middleware(CatchAllErrorsMiddleware)
+app.add_middleware(CollapseSlashesMiddleware)
 app.add_middleware(
     LoggingCORSMiddleware,
     allow_origins=cors_origins,

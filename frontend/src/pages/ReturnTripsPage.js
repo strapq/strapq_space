@@ -18,6 +18,7 @@ import { apiError } from '@/lib/apiError';
 import { toast } from 'sonner';
 import { Route, Truck, Star, Calendar, ArrowRight, Plus, Trash2, Loader2, ShieldCheck } from 'lucide-react';
 import { UpfrontBadge } from '@/components/UpfrontSlider';
+import { VehicleDetails } from '@/components/VehicleDetails';
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 const naira = (n) => `₦${Math.round(Number(n) || 0).toLocaleString()}`;
@@ -171,7 +172,8 @@ export default function ReturnTripsPage() {
                                     </div>
                                     <div className="flex flex-wrap gap-1.5">{(t.cargo_types || []).map((c) => <Badge key={c} variant="secondary" className="text-[11px]">{cargoLabel(c)}</Badge>)}</div>
                                     <div className="flex flex-wrap gap-3 text-xs text-muted-foreground">
-                                        <span className="inline-flex items-center gap-1 text-foreground font-medium"><Truck className="w-3.5 h-3.5 text-primary" />{t.vehicle_label}{t.vehicle_wheels ? ` · ${t.vehicle_wheels} wheels` : ''}</span>
+                                        {t.vehicle ? <VehicleDetails vehicle={t.vehicle} /> : <span className="inline-flex items-center gap-1 text-foreground font-medium"><Truck className="w-3.5 h-3.5 text-primary" />{t.vehicle_label}</span>}
+                                        {t.vehicle_wheels ? <span>{t.vehicle_wheels} wheels</span> : null}
                                         <span className="inline-flex items-center gap-1"><Calendar className="w-3.5 h-3.5" />{t.depart_date}{t.depart_time ? ` · ${t.depart_time}` : ''}</span>
                                     </div>
                                     {t.capacity_note && <p className="text-xs text-muted-foreground">{t.capacity_note}</p>}
