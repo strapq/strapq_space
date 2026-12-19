@@ -48,6 +48,25 @@ KIND_RULES = {
 }
 
 
+_EXT_TYPES = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "webp": "image/webp",
+              "gif": "image/gif", "pdf": "application/pdf", "mp4": "video/mp4", "webm": "video/webm",
+              "mov": "video/quicktime"}
+
+
+def _normalize_type(content_type: Optional[str], filename: Optional[str], kind: str) -> str:
+    """Phones sometimes send 'image/jpg', 'image/pjpeg' or an empty/octet-stream type for camera
+    shots — use a canonical type (falling back to the file extension) so valid photos aren't refused."""
+    ct = (content_type or "").split(";")[0].strip().lower()
+    ct = {"image/jpg": "image/jpeg", "image/pjpeg": "image/jpeg", "image/x-png": "image/png"}.get(ct, ct)
+    if not ct or ct == "application/octet-stream":
+        ext = (filename or "").rsplit(".", 1)[-1].lower() if "." in (filename or "") else ""
+        ct = _EXT_TYPES.get(ext, ct or "application/octet-stream")
+    if ct in ("image/heic", "image/heif"):
+        raise HTTPException(400, "HEIC photos aren't supported — the app converts photos to JPG; please update "
+                                 "the page and try again, or set your camera to 'Most compatible'")
+    return ct
+
+
 def _validate(kind: str, content_type: str, category: str, size: Optional[int] = None):
     types, categories, max_size = KIND_RULES[kind]
     if content_type not in types:
@@ -79,12 +98,14 @@ def _capture(value: Optional[str]) -> str:
 
 
 async def _handle_upload(kind: str, file: UploadFile, category: str, user: User, capture: str = "upload") -> dict:
-    content_type = file.content_type or "application/octet-stream"
+    content_type = _normalize_type(file.content_type, file.filename, kind)
     capture = _capture(capture)
     if capture == "camera" and content_type not in ALLOWED_IMAGE_TYPES:
         raise HTTPException(400, "Camera captures must be images")
     _validate(kind, content_type, category)
     contents = await file.read()
+    if not contents:
+        raise HTTPException(400, "The file is empty — take the photo again or pick another file")
     _validate(kind, content_type, category, len(contents))
     try:
         result = await storage.upload_bytes(
@@ -92,9 +113,13 @@ async def _handle_upload(kind: str, file: UploadFile, category: str, user: User,
             filename=file.filename or kind, content_type=content_type, capture=capture,
         )
         return {**_response(result), "capture": result.get("capture")}
-    except Exception as e:
-        logger.error("%s upload failed for user %s: %s", kind, user.id, e)
-        raise HTTPException(status_code=500, detail="Upload failed. Please try again.")
+    except storage.StorageError as e:
+        # Logged with the bucket + error code in storage_service. 503 (not 500): it's the storage
+        # provider / configuration, and the message says which.
+        raise HTTPException(status_code=e.status, detail=f"Upload failed: {e.message}")
+    except Exception:
+        logger.exception("%s upload failed for user %s", kind, user.id)
+        raise HTTPException(status_code=502, detail="Upload failed. Please try again.")
 
 
 @router.post("/api/uploads/image")

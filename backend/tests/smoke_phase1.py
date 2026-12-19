@@ -109,7 +109,7 @@ async def main():
 
         async def register(role, email, **kw):
             body = {"email": email, "password": "secret123", "full_name": f"{role.title()} Test",
-                    "phone": "0803" + uuid.uuid4().hex[:7], "intended_role": role, **kw}
+                    "phone": "0803" + str(uuid.uuid4().int)[:7], "intended_role": role, **kw}
             return await c.post("/api/auth/register", json=body)
 
         # ── public config / flags ──
@@ -150,7 +150,7 @@ async def main():
         check("admin console works for admin", r.status_code == 200, r.text[:200])
 
         r = await c.post("/api/driver/vehicle", headers=H(D), json={
-            "vehicle_type": "tricycle", "vehicle_plate": "LAG-123-KK", "vehicle_make": "Bajaj",
+            "vehicle_type": "tricycle", "vehicle_plate": "LAG-123-KK", "vehicle_make": "Bajaj", "vehicle_color": "Yellow",
             "vehicle_model_name": "RE", "vehicle_fuel_type": "cng", "vehicle_photo_url": "https://example.com/keke.jpg"})
         check("driver registers a keke with photo", r.status_code in (200, 201), r.text[:300])
         r = await c.post("/api/driver/vehicle", headers=H(P), json={"vehicle_type": "bus", "vehicle_plate": "X"})

@@ -1,8 +1,9 @@
 # /app/backend/routers/notifications.py
 # In-app inbox + "incoming deliveries" for recipients.
 #
-#   GET  /api/notifications          latest notifications + unread count
+#   GET  /api/notifications          notifications (filter=all|unread|read, offset paging) + counts
 #   POST /api/notifications/read     mark some (ids) or all as read
+#   POST /api/notifications/unread   mark some (ids) as unread again
 #   GET  /api/deliveries/incoming    open orders where I'm the recipient (code shown via
 #                                    GET /api/orders/{id}/delivery-code, never in a notification)
 
@@ -26,25 +27,58 @@ class MarkReadRequest(BaseModel):
     ids: Optional[List[str]] = None   # None → mark everything read
 
 
+def _category(link: Optional[str]) -> str:
+    """Rough grouping for icons/filters, from the notification's link."""
+    link = (link or "").lower()
+    for prefix, cat in (("/driver", "jobs"), ("/orders", "orders"), ("/track", "orders"), ("/r/", "orders"),
+                        ("/wallet", "wallet"), ("/payments", "wallet"), ("/verification", "account"),
+                        ("/profile", "account"), ("/storage", "storage"), ("/team", "team"),
+                        ("/support", "support"), ("/admin", "admin"), ("/my-drivers", "drivers")):
+        if link.startswith(prefix):
+            return cat
+    return "general"
+
+
 @router.get("/api/notifications")
 async def list_notifications(
     limit: int = Query(30, ge=1, le=100),
+    offset: int = Query(0, ge=0, le=5000),
+    filter: str = Query("all", pattern="^(all|unread|read)$"),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    """Every activity notification (jobs, orders, payments, verification, team, storage, support…)."""
+    # Also callable as a plain function (internal callers / tests pass only some arguments)
+    offset = offset if isinstance(offset, int) else 0
+    filter = filter if isinstance(filter, str) else "all"
+    conds = [Notification.user_id == user.id]
+    if filter == "unread":
+        conds.append(Notification.read_at.is_(None))
+    elif filter == "read":
+        conds.append(Notification.read_at.isnot(None))
     rows = (await db.execute(
-        select(Notification).where(Notification.user_id == user.id)
-        .order_by(Notification.created_at.desc()).limit(limit)
+        select(Notification).where(and_(*conds))
+        .order_by(Notification.created_at.desc(), Notification.id).offset(offset).limit(limit + 1)
     )).scalars().all()
+    has_more = len(rows) > limit
+    rows = rows[:limit]
     unread = (await db.execute(
         select(func.count(Notification.id)).where(and_(
             Notification.user_id == user.id, Notification.read_at.is_(None)))
     )).scalar() or 0
+    total = (await db.execute(
+        select(func.count(Notification.id)).where(Notification.user_id == user.id)
+    )).scalar() or 0
     return {
         "unread": unread,
+        "total": total,
+        "has_more": has_more,
+        "next_offset": offset + len(rows) if has_more else None,
         "items": [{
             "id": n.id, "title": n.title, "body": n.body, "link": n.link,
+            "category": _category(n.link),
             "read": n.read_at is not None,
+            "read_at": n.read_at.isoformat() if n.read_at else None,
             "created_at": n.created_at.isoformat() if n.created_at else None,
         } for n in rows],
     }
@@ -61,6 +95,20 @@ async def mark_notifications_read(
     if body.ids:
         q = q.where(Notification.id.in_(body.ids))
     res = await db.execute(q.values(read_at=datetime.now(timezone.utc)))
+    await db.commit()
+    return {"marked": res.rowcount or 0}
+
+
+@router.post("/api/notifications/unread")
+async def mark_notifications_unread(
+    body: MarkReadRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    if not body.ids:
+        return {"marked": 0}
+    res = await db.execute(update(Notification).where(and_(
+        Notification.user_id == user.id, Notification.id.in_(body.ids))).values(read_at=None))
     await db.commit()
     return {"marked": res.rowcount or 0}
 

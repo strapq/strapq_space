@@ -180,6 +180,12 @@ async def verify_and_consume(db: AsyncSession, order_id: str, code: str) -> Deli
     raise HTTPException(status_code=400, detail=f"Wrong code. {remaining} attempt(s) left.")
 
 
+def _track_link(order) -> str:
+    """Public tracking page (status, no exact GPS) — for recipients reached by email only."""
+    from config import FRONTEND_URL
+    return f"{(FRONTEND_URL or 'https://strapq.com').rstrip('/')}/track/{order.tracking_code}"
+
+
 async def send_code_emails(order: Order, issued: list[tuple[DeliveryCode, str]], db: AsyncSession | None = None) -> None:
     """Best-effort email of freshly issued codes (after commit).
 
@@ -212,7 +218,8 @@ async def send_code_emails(order: Order, issued: list[tuple[DeliveryCode, str]],
             f"<p>Your strapQ delivery <b>{order.tracking_code}</b> is on its way.</p>"
             f"<p>When the driver arrives, give them this code to confirm you received it:</p>"
             f"<p style='font-size:28px;letter-spacing:6px;font-weight:bold'>{code}</p>"
-            f"<p>Only share it once you have the items. It expires in {DELIVERY_CODE_TTL_HOURS} hours.</p>",
+            f"<p>Only share it once you have the items. It expires in {DELIVERY_CODE_TTL_HOURS} hours.</p>"
+            f"<p><a href='{_track_link(order)}'>Track this delivery</a></p>",
         )
         try:
             await send_email(dc.recipient_email, dc.recipient_name or "", f"Delivery code for {order.tracking_code}", html)

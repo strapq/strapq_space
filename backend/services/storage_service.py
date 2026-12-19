@@ -163,6 +163,64 @@ def _bucket(private: bool) -> str:
     return R2_PRIVATE_BUCKET if private else R2_PUBLIC_BUCKET
 
 
+class StorageError(Exception):
+    """A storage failure with a code we can show / act on (no secrets)."""
+
+    def __init__(self, code: str, message: str, status: int = 503):
+        super().__init__(message)
+        self.code, self.message, self.status = code, message, status
+
+
+_R2_HINTS = {
+    "NoSuchBucket": "the bucket name in R2_PUBLIC_BUCKET / R2_PRIVATE_BUCKET doesn't exist",
+    "AccessDenied": "the R2 API token can't write to this bucket (give it Object Read & Write)",
+    "InvalidAccessKeyId": "R2_ACCESS_KEY_ID is wrong (use the S3 Access Key ID, not the API token)",
+    "SignatureDoesNotMatch": "R2_SECRET_ACCESS_KEY is wrong, or R2_ENDPOINT_URL includes a bucket path",
+    "InvalidArgument": "R2 rejected the request parameters",
+    "EntityTooLarge": "the file is too large",
+    "Unauthorized": "the R2 credentials are not valid",
+}
+
+
+def classify_storage_error(e: Exception) -> StorageError:
+    """Turn boto/botocore errors into StorageError(code, message)."""
+    if isinstance(e, StorageError):
+        return e
+    code, name = None, type(e).__name__
+    resp = getattr(e, "response", None)
+    if isinstance(resp, dict):
+        code = (resp.get("Error") or {}).get("Code")
+    if code:
+        hint = _R2_HINTS.get(code, "R2 returned an error")
+        return StorageError(code, f"Storage error ({code}): {hint}")
+    if name in ("EndpointConnectionError", "ConnectTimeoutError", "ReadTimeoutError", "ConnectionClosedError"):
+        return StorageError("Unreachable", "Storage is unreachable (check R2_ACCOUNT_ID / R2_ENDPOINT_URL)")
+    if name in ("NoCredentialsError", "PartialCredentialsError"):
+        return StorageError("NoCredentials", "Storage credentials are missing (R2_ACCESS_KEY_ID / R2_SECRET_ACCESS_KEY)")
+    if isinstance(e, (PermissionError, OSError)):
+        return StorageError("DiskError", "The server could not write the file to disk")
+    return StorageError(name, "Storage failed unexpectedly")
+
+
+async def check_buckets() -> dict:
+    """Health probe: can we reach both buckets? Returns per-bucket 'ok' or an error code."""
+    if STORAGE_BACKEND != "r2":
+        return {"backend": STORAGE_BACKEND, "public": "local", "private": "local"}
+    out = {"backend": "r2", "endpoint_host": (R2_ENDPOINT_URL or "").split("://")[-1],
+           "public_base_url_set": bool(R2_PUBLIC_BASE_URL)}
+    for label, private in (("public", False), ("private", True)):
+        bucket = _bucket(private)
+        if not bucket:
+            out[label] = "missing bucket name"
+            continue
+        try:
+            await asyncio.to_thread(_s3().head_bucket, Bucket=bucket)
+            out[label] = "ok"
+        except Exception as e:  # noqa: BLE001
+            out[label] = classify_storage_error(e).code
+    return out
+
+
 # ── Public API ──
 
 async def upload_bytes(
@@ -173,16 +231,24 @@ async def upload_bytes(
     private = is_private_category(category)
     key = build_key(user_id, category, filename, content_type, capture)
 
-    if STORAGE_BACKEND == "r2":
-        await asyncio.to_thread(
-            _s3().put_object,
-            Bucket=_bucket(private), Key=key, Body=data, ContentType=content_type,
-            CacheControl="private, no-store" if private else "public, max-age=31536000, immutable",
-        )
-    else:
-        path = local_path(key, private)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        await asyncio.to_thread(path.write_bytes, data)
+    try:
+        if STORAGE_BACKEND == "r2":
+            if not (_bucket(private) and R2_ENDPOINT_URL and R2_ACCESS_KEY_ID and R2_SECRET_ACCESS_KEY):
+                raise StorageError("NotConfigured", "Storage is not configured (set the R2_* variables)")
+            await asyncio.to_thread(
+                _s3().put_object,
+                Bucket=_bucket(private), Key=key, Body=data, ContentType=content_type,
+                CacheControl="private, no-store" if private else "public, max-age=31536000, immutable",
+            )
+        else:
+            path = local_path(key, private)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            await asyncio.to_thread(path.write_bytes, data)
+    except Exception as e:  # noqa: BLE001
+        err = classify_storage_error(e)
+        logger.error("storage upload failed [%s] bucket=%s key=%s: %r", err.code,
+                     _bucket(private) if STORAGE_BACKEND == "r2" else "local", key, e)
+        raise err from e
 
     ref = _ref_for(key, private)
     return {

@@ -109,6 +109,11 @@ export function NotificationBell({ size = 'md', push }) {
                         </button>
                     ))}
                 </div>
+                <button type="button" onClick={() => { setOpen(false); navigate('/notifications'); }}
+                    className="w-full px-4 py-2.5 border-t text-xs font-medium text-primary hover:bg-muted/60 text-center"
+                    data-testid="notifications-view-all">
+                    View all notifications
+                </button>
                 {push?.supported && (
                     <div className="px-4 py-2.5 border-t flex items-center justify-between text-xs">
                         <span className="text-muted-foreground">Phone alerts</span>

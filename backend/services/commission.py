@@ -26,6 +26,17 @@ COMMISSION_RATE = 0.02  # StrapQ's 2% commission on the delivery fee
 logger = logging.getLogger("strapq")
 
 
+def require_wallet_email(user) -> None:
+    """Wallets (Paystack dedicated account, top-ups, card payments) need a real email on the account.
+    Phone-only accounts (personal senders / unregistered businesses) add one in their profile first."""
+    if not getattr(user, "email", None):
+        from fastapi import HTTPException
+        raise HTTPException(status_code=400, detail={
+            "code": "email_required",
+            "message": "Add an email address in your profile to set up your strapQ wallet.",
+        })
+
+
 def required_wallet_balance(delivery_fee) -> float:
     """Balance an independent driver must hold to accept (or be offered) a job:
     the platform minimum (DRIVER_MIN_WALLET_BALANCE, ₦100) or the 2% commission,
@@ -43,6 +54,7 @@ def is_independent_wallet(user: User) -> bool:
 
 
 async def create_dva_for_user(user: User, db: AsyncSession):
+    require_wallet_email(user)
     """
     Create a Paystack Dedicated Virtual Account (DVA) for a user — a personal bank
     account number; every transfer into it tops up their strapQ wallet (webhook).

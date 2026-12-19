@@ -122,21 +122,39 @@ API_PUBLIC_URL = os.environ.get('API_PUBLIC_URL', 'http://localhost:8001').rstri
 #                       read only via short-lived presigned URLs.
 #   R2_PUBLIC_BUCKET  — logos, vehicle/asset photos, videos. Served from R2_PUBLIC_BASE_URL
 #                       (custom domain such as https://cdn.strapq.com or the bucket's r2.dev URL).
-R2_ACCOUNT_ID = os.environ.get('R2_ACCOUNT_ID', '')
-R2_ACCESS_KEY_ID = os.environ.get('R2_ACCESS_KEY_ID', '')
-R2_SECRET_ACCESS_KEY = os.environ.get('R2_SECRET_ACCESS_KEY', '')
-R2_PRIVATE_BUCKET = os.environ.get('R2_PRIVATE_BUCKET', '')
-R2_PUBLIC_BUCKET = os.environ.get('R2_PUBLIC_BUCKET', '')
-R2_PUBLIC_BASE_URL = os.environ.get('R2_PUBLIC_BASE_URL', '').rstrip('/')
-R2_ENDPOINT_URL = os.environ.get(
-    'R2_ENDPOINT_URL',
-    f"https://{R2_ACCOUNT_ID}.r2.cloudflarestorage.com" if R2_ACCOUNT_ID else '',
-)
+def _clean_env(name: str) -> str:
+    """Env values pasted into dashboards often carry spaces, quotes or a trailing slash."""
+    return (os.environ.get(name) or '').strip().strip('"\'').strip()
+
+
+def _r2_endpoint(account_id: str, endpoint: str) -> str:
+    """The S3 API endpoint WITHOUT a bucket path. Cloudflare's dashboard shows
+    'https://<account>.r2.cloudflarestorage.com/<bucket>' — the '/<bucket>' part breaks every
+    upload (wrong path / signature), so it is dropped. R2_ACCOUNT_ID pasted as a URL works too."""
+    from urllib.parse import urlsplit
+    if endpoint:
+        parts = urlsplit(endpoint if "://" in endpoint else "https://" + endpoint)
+        return f"{parts.scheme}://{parts.netloc}" if parts.netloc else ''
+    if account_id:
+        acct = account_id
+        if "://" in acct or "." in acct:
+            acct = urlsplit(acct if "://" in acct else "https://" + acct).netloc.split(".")[0]
+        return f"https://{acct}.r2.cloudflarestorage.com"
+    return ''
+
+
+R2_ACCOUNT_ID = _clean_env('R2_ACCOUNT_ID')
+R2_ACCESS_KEY_ID = _clean_env('R2_ACCESS_KEY_ID')
+R2_SECRET_ACCESS_KEY = _clean_env('R2_SECRET_ACCESS_KEY')
+R2_PRIVATE_BUCKET = _clean_env('R2_PRIVATE_BUCKET').strip('/')
+R2_PUBLIC_BUCKET = _clean_env('R2_PUBLIC_BUCKET').strip('/')
+R2_PUBLIC_BASE_URL = _clean_env('R2_PUBLIC_BASE_URL').rstrip('/')
+R2_ENDPOINT_URL = _r2_endpoint(R2_ACCOUNT_ID, _clean_env('R2_ENDPOINT_URL'))
 R2_CONFIGURED = all([R2_ENDPOINT_URL, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY,
                      R2_PRIVATE_BUCKET, R2_PUBLIC_BUCKET, R2_PUBLIC_BASE_URL])
 
 # Storage backend: "r2" or "local". Defaults to r2 when configured, otherwise local (dev only).
-STORAGE_BACKEND = os.environ.get('STORAGE_BACKEND', 'r2' if R2_CONFIGURED else 'local').lower()
+STORAGE_BACKEND = (_clean_env('STORAGE_BACKEND') or ('r2' if R2_CONFIGURED else 'local')).lower()
 LOCAL_STORAGE_DIR = Path(os.environ.get('LOCAL_STORAGE_DIR', str(Path(__file__).parent / 'local_uploads')))
 PRIVATE_URL_TTL_SECONDS = int(os.environ.get('PRIVATE_URL_TTL_SECONDS', '600'))  # 10 minutes
 

@@ -1,5 +1,6 @@
 import { useState, useCallback } from 'react';
 import axios from 'axios';
+import { compressImage } from '@/lib/imageCompress';
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 
@@ -46,8 +47,10 @@ export function useUpload() {
     setError(null);
 
     try {
+      // Photos are resized / converted to JPEG first (phone shots are large or HEIC)
+      const body = file?.type?.startsWith('image/') ? await compressImage(file) : file;
       const formData = new FormData();
-      formData.append('file', file);
+      formData.append('file', body);
       formData.append('category', category);
       formData.append('capture', capture);
 

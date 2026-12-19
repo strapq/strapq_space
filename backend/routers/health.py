@@ -70,6 +70,14 @@ async def health_redis():
             "mode": "redis" if ok else "in-process"}
 
 
+@router.get("/api/health/storage")
+async def health_storage():
+    """Debug: can the API reach the R2 buckets? Shows only 'ok' or an error code per bucket
+    (NoSuchBucket, AccessDenied, InvalidAccessKeyId, SignatureDoesNotMatch, Unreachable …)."""
+    from services import storage_service
+    return await storage_service.check_buckets()
+
+
 @router.get("/api/health/cors")
 async def health_cors(request: Request):
     """Debug: shows which Origin this request came from and whether the API allows it."""

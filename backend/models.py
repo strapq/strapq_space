@@ -117,7 +117,9 @@ class User(Base):
     __tablename__ = 'users'
     
     id = Column(String(36), primary_key=True, default=generate_uuid)
-    email = Column(String(255), unique=True, nullable=False, index=True)
+    # Optional: personal senders and unregistered businesses may sign up with a phone number only
+    # (they then log in with that phone). Unique when present (NULLs don't collide).
+    email = Column(String(255), unique=True, nullable=True, index=True)
     password_hash = Column(String(255), nullable=False)
     full_name = Column(String(255), nullable=False)
     phone = Column(String(50), nullable=False)

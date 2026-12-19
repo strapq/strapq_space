@@ -45,6 +45,7 @@ import { VehicleTypePicker } from '@/components/VehicleTypePicker';
 import { ItemPhotoInput } from '@/components/orders/ItemPhotoInput';
 import { WhatsAppShareButton } from '@/components/orders/WhatsAppShareButton';
 import { RecipientSection } from '@/components/orders/RecipientSection';
+import { ItemsBuilder } from '@/components/orders/ItemsBuilder';
 
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
 
@@ -158,10 +159,13 @@ export default function NewOrderPage() {
     const [selectedPartnerDetails, setSelectedPartnerDetails] = useState(null);
     const [savedDrivers, setSavedDrivers] = useState([]);   // "My Drivers"
     const [wideSearchPrompt, setWideSearchPrompt] = useState(false); // nobody within 500 m
+    const [sendDialogOpen, setSendDialogOpen] = useState(false);     // who gets it + how you pay
+    const [itemDraft, setItemDraft] = useState('');                   // typed but not added yet
+    const [recipientContact, setRecipientContact] = useState('phone'); // phone | email (one, not both)
 
     const [formData, setFormData] = useState({
         order_type: 'delivery',
-        items: [{ name: '', quantity: 1, unit: 'kg', requires_refrigeration: false }],
+        items: [],                   // built in ItemsBuilder ("200 bags of 50kg Tomato Jos Rice")
         // lat/lng stay null unless pinned via "Use my location"; the server geocodes the address
         pickup_location: { address: '', landmark: '', city: '', state: '', country: 'Nigeria', lat: null, lng: null },
         delivery_location: { address: '', landmark: '', city: '', state: '', country: 'Nigeria', lat: null, lng: null },
@@ -285,8 +289,8 @@ export default function NewOrderPage() {
         delivery_location: formatLocation(formData.delivery_location),
         recipient_is_sender: !!formData.recipient_is_sender,
         recipient_name: formData.recipient_is_sender ? null : ((formData.recipient_name || '').trim() || null),
-        recipient_phone: formData.recipient_is_sender ? null : ((formData.recipient_phone || '').trim() || null),
-        recipient_email: formData.recipient_is_sender ? null : ((formData.recipient_email || '').trim() || null),
+        recipient_phone: formData.recipient_is_sender || recipientContact !== 'phone' ? null : ((formData.recipient_phone || '').trim() || null),
+        recipient_email: formData.recipient_is_sender || recipientContact !== 'email' ? null : ((formData.recipient_email || '').trim() || null),
         offered_price: calculatedFee,
         delivery_fee: calculatedFee,
         total_price: calculatedFee,
@@ -511,7 +515,8 @@ export default function NewOrderPage() {
         return response.data;
     };
 
-    const findMatches = async () => {
+    // Everything on the form except "who gets it" (asked in the pop-up)
+    const validateDetails = () => {
         const pick = formData.pickup_location;
         const drop = formData.delivery_location;
         if (!pick.city && !pick.address && pick.lat == null) {
@@ -522,15 +527,41 @@ export default function NewOrderPage() {
             toast.error('Enter the delivery address and city');
             return;
         }
-        if (formData.order_type !== 'storage' && !formData.recipient_is_sender
-            && !(formData.recipient_phone || '').trim() && !(formData.recipient_email || '').trim()) {
-            toast.error("Add the recipient's phone number, or choose \"I'm receiving it\"");
+        if (formData.order_type !== 'storage' && !formData.recipient_is_sender) {
+            const phone = (formData.recipient_phone || '').trim();
+            const email = (formData.recipient_email || '').trim();
+            if (recipientContact === 'phone' && phone.replace(/\D/g, '').length < 10) {
+                toast.error("Add the recipient's phone number (or switch to email), or choose \"I'm receiving it\"");
+                return;
+            }
+            if (recipientContact === 'email' && !/^\S+@\S+\.\S+$/.test(email)) {
+                toast.error("Add the recipient's email (or switch to phone), or choose \"I'm receiving it\"");
+                return;
+            }
+        }
+        if (itemDraft) {
+            toast.error(`Tap "Add to list" to include "${itemDraft}" — or clear it`);
             return;
         }
-        if (formData.items.some(item => !item.name || !item.quantity)) {
-            toast.error('Please fill in all item details');
+        if (!formData.items.length || formData.items.some(item => !item.name || !item.quantity)) {
+            toast.error('Add at least one item to your list');
             return;
         }
+        return true;
+    };
+
+    // "Make delivery" / "Post delivery": check the form, then ask who gets it + how you'll pay
+    const openSendDialog = () => {
+        if (!validateDetails()) return;
+        if (formData.order_type === 'delivery' && formData.pricing_mode !== 'logistics_company') {
+            setSendDialogOpen(true);
+        } else {
+            findMatches();
+        }
+    };
+
+    const findMatches = async () => {
+        if (!validateDetails()) return;
         if (formData.order_type === 'delivery' && formData.delivery_audience !== 'general'
             && !(formData.target_driver_ids || []).length) {
             toast.error('Pick at least one driver from My Drivers, or send to all drivers');
@@ -805,71 +836,16 @@ export default function NewOrderPage() {
 
                         {/* Items */}
                         <Card className="rounded-sm">
-                            <CardHeader className="flex flex-row items-center justify-between">
+                            <CardHeader>
                                 <CardTitle className="text-lg">Items</CardTitle>
-                                <Button variant="outline" size="sm" onClick={addItem} className="rounded-sm" data-testid="add-item-btn">
-                                    <Plus className="w-4 h-4 mr-1" /> Add Item
-                                </Button>
                             </CardHeader>
-                            <CardContent className="space-y-4">
-                                {formData.items.map((item, index) => (
-                                    <div key={index} className="flex gap-3 items-end">
-                                        <div className="flex-1 space-y-1">
-                                            <Label>Item Name</Label>
-                                            <Input
-                                                placeholder="e.g., Fresh Fish, Maize"
-                                                value={item.name}
-                                                onChange={(e) => updateItem(index, 'name', e.target.value)}
-                                                className="rounded-sm"
-                                                data-testid={`item-name-${index}`}
-                                            />
-                                        </div>
-                                        <div className="w-24 space-y-1">
-                                            <Label>Qty</Label>
-                                            <Input
-                                                type="number"
-                                                min="1"
-                                                value={item.quantity}
-                                                onChange={(e) => updateItem(index, 'quantity', parseInt(e.target.value) || 1)}
-                                                className="rounded-sm"
-                                            />
-                                        </div>
-                                        <div className="w-40 space-y-1">
-                                            <Label>Unit</Label>
-                                            <UnitComboSelect
-                                                value={item.unit}
-                                                onChange={(v) => updateItem(index, 'unit', v)}
-                                            />
-                                        </div>
-                                        <div className="flex items-center gap-2 pb-0.5">
-                                            {/* Optional product photo — helps the driver recognise the parcel */}
-                                            <ItemPhotoInput
-                                                value={item.image_url}
-                                                onChange={(url) => updateItem(index, 'image_url', url || null)}
-                                                testId={`item-photo-${index}`}
-                                            />
-                                            <label className="flex items-center gap-1 text-xs cursor-pointer">
-                                                <input
-                                                    type="checkbox"
-                                                    checked={item.requires_refrigeration}
-                                                    onChange={(e) => updateItem(index, 'requires_refrigeration', e.target.checked)}
-                                                    className="rounded"
-                                                />
-                                                Cold
-                                            </label>
-                                            {formData.items.length > 1 && (
-                                                <Button
-                                                    variant="ghost"
-                                                    size="icon"
-                                                    className="h-8 w-8"
-                                                    onClick={() => removeItem(index)}
-                                                >
-                                                    <Trash2 className="w-4 h-4 text-muted-foreground" />
-                                                </Button>
-                                            )}
-                                        </div>
-                                    </div>
-                                ))}
+                            <CardContent>
+                                <ItemsBuilder
+                                    items={formData.items}
+                                    onChange={(items) => setFormData((prev) => ({ ...prev, items }))}
+                                    onDraft={setItemDraft}
+                                    UnitSelect={UnitComboSelect}
+                                />
                             </CardContent>
                         </Card>
 
@@ -884,9 +860,13 @@ export default function NewOrderPage() {
                                         <Label className="text-base font-medium">Pickup Location</Label>
                                         <Button type="button" variant="outline" size="sm" onClick={useMyLocation} disabled={locating} className="rounded-sm" data-testid="use-my-location">
                                             {locating ? <Loader2 className="w-4 h-4 mr-1 animate-spin" /> : <LocateFixed className="w-4 h-4 mr-1" />}
-                                            {formData.pickup_location.lat != null ? 'Pinned ✓' : 'Use my location'}
+                                            {formData.pickup_location.lat != null ? 'Using your GPS ✓' : "I'm at the pickup"}
                                         </Button>
                                     </div>
+                                    <p className="text-xs text-muted-foreground -mt-2">
+                                        Optional. If you're at the pickup now, tap it so we search drivers from your exact spot (100 m, 500 m, 1 km…).
+                                        Otherwise just type the address — we find it on the map for you.
+                                    </p>
                                     <div className="space-y-1">
                                         <Label>Street address *</Label>
                                         <Input
@@ -1012,41 +992,60 @@ export default function NewOrderPage() {
                                         </div>
 
                                         {/* Recipient — receives the 6-digit delivery code */}
-                                        <RecipientSection formData={formData} setFormData={setFormData} user={user} />
+                                        <RecipientSection formData={formData} setFormData={setFormData} user={user} onContactMode={setRecipientContact} />
                                         <div className={formData.recipient_is_sender ? 'hidden' : 'rounded-sm border border-dashed border-primary/30 bg-primary/5 p-4 space-y-3'}>
                                             <div>
                                                 <Label className="text-sm font-medium">Recipient details</Label>
                                                 <p className="text-xs text-muted-foreground">
-                                                    They get a 6-digit code to give the driver at drop-off. Phone is required.
+                                                    Their name and <b>one</b> way to reach them. We use it to check if they're on strapQ and to send the 6-digit delivery code they give the driver at drop-off.
                                                 </p>
                                             </div>
-                                            <div className="grid sm:grid-cols-3 gap-3">
-                                                <Input
-                                                    placeholder="Full name"
-                                                    value={formData.recipient_name}
-                                                    onChange={(e) => setFormData({ ...formData, recipient_name: e.target.value })}
-                                                    className="rounded-sm bg-background"
-                                                    maxLength={255}
-                                                    data-testid="recipient-name"
-                                                />
+                                            <Input
+                                                placeholder="Recipient's full name"
+                                                value={formData.recipient_name}
+                                                onChange={(e) => setFormData({ ...formData, recipient_name: e.target.value })}
+                                                className="rounded-sm bg-background"
+                                                maxLength={255}
+                                                data-testid="recipient-name"
+                                            />
+                                            <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label="How to reach the recipient">
+                                                {[
+                                                    { value: 'phone', label: 'Phone number', desc: 'Recommended · tracking link' },
+                                                    { value: 'email', label: 'Email', desc: 'Code + tracking link by email' },
+                                                ].map((opt) => (
+                                                    <button key={opt.value} type="button" role="radio" aria-checked={recipientContact === opt.value}
+                                                        onClick={() => {
+                                                            setRecipientContact(opt.value);
+                                                            setFormData((prev) => ({ ...prev, [opt.value === 'phone' ? 'recipient_email' : 'recipient_phone']: '' }));
+                                                        }}
+                                                        className={`p-2.5 rounded-lg border-2 text-left transition-all bg-background ${recipientContact === opt.value ? 'border-primary' : 'border-border hover:border-primary/30'}`}
+                                                        data-testid={`recipient-contact-${opt.value}`}>
+                                                        <span className="block text-sm font-medium">{opt.label}</span>
+                                                        <span className="block text-[11px] text-muted-foreground">{opt.desc}</span>
+                                                    </button>
+                                                ))}
+                                            </div>
+                                            {recipientContact === 'phone' ? (
                                                 <Input
                                                     type="tel"
-                                                    placeholder="Phone"
+                                                    inputMode="tel"
+                                                    placeholder="e.g. 0803 123 4567 (WhatsApp number if possible)"
                                                     value={formData.recipient_phone}
                                                     onChange={(e) => setFormData({ ...formData, recipient_phone: e.target.value })}
                                                     className="rounded-sm bg-background"
                                                     maxLength={30}
                                                     data-testid="recipient-phone"
                                                 />
+                                            ) : (
                                                 <Input
                                                     type="email"
-                                                    placeholder="Email (for the code)"
+                                                    placeholder="recipient@example.com"
                                                     value={formData.recipient_email}
                                                     onChange={(e) => setFormData({ ...formData, recipient_email: e.target.value })}
                                                     className="rounded-sm bg-background"
                                                     data-testid="recipient-email"
                                                 />
-                                            </div>
+                                            )}
                                         </div>
                                     </div>
                                 )}
@@ -1143,27 +1142,6 @@ export default function NewOrderPage() {
                                                 <p className="text-xs text-muted-foreground">
                                                     Fair offers get picked up faster. Riders can accept or counter-offer; you pay the rider the agreed price.
                                                 </p>
-                                                <div className="pt-1 space-y-1.5">
-                                                    <Label className="text-sm font-medium">How will you pay the rider?</Label>
-                                                    <div className="grid grid-cols-2 gap-2" data-testid="payment-method-toggle">
-                                                        {[
-                                                            { value: 'transfer', label: 'Bank transfer', desc: 'Transfer to the rider' },
-                                                            { value: 'cash', label: 'Cash', desc: 'Pay the rider in cash' },
-                                                        ].map((opt) => (
-                                                            <button
-                                                                key={opt.value}
-                                                                type="button"
-                                                                onClick={() => setFormData({ ...formData, payment_method: opt.value })}
-                                                                className={`p-2.5 rounded-lg border-2 text-left transition-all ${formData.payment_method === opt.value ? 'border-primary bg-primary/5' : 'border-border hover:border-primary/30'}`}
-                                                                data-testid={`payment-${opt.value}`}
-                                                            >
-                                                                <span className="block text-sm font-medium">{opt.label}</span>
-                                                                <span className="block text-xs text-muted-foreground">{opt.desc}</span>
-                                                            </button>
-                                                        ))}
-                                                    </div>
-                                                    <p className="text-xs text-muted-foreground">You can change this until delivery (e.g. after agreeing a price).</p>
-                                                </div>
                                             </div>
                                         )}
 
@@ -1593,50 +1571,6 @@ export default function NewOrderPage() {
                                         </div>
                                     )}
 
-                                    <div className="pt-3 border-t space-y-2">
-                                        <Label className="text-sm font-medium flex items-center gap-2">
-                                            <Users className="w-4 h-4 text-primary" /> Who should get this request?
-                                        </Label>
-                                        <div className="grid grid-cols-3 gap-2">
-                                            {[
-                                                { value: 'general', label: 'All drivers' },
-                                                { value: 'my_drivers', label: 'My Drivers only' },
-                                                { value: 'both', label: 'My Drivers + all' },
-                                            ].map((opt) => {
-                                                const disabled = opt.value !== 'general' && savedDrivers.length === 0;
-                                                return (
-                                                    <button key={opt.value} type="button" disabled={disabled}
-                                                        onClick={() => setFormData({ ...formData, delivery_audience: opt.value })}
-                                                        className={`p-2.5 rounded-sm border text-xs font-medium transition-all ${formData.delivery_audience === opt.value ? 'border-primary bg-primary/10 text-primary' : 'border-border hover:border-primary/40'} ${disabled ? 'opacity-40 cursor-not-allowed' : ''}`}
-                                                        data-testid={`audience-${opt.value}`}>
-                                                        {opt.label}
-                                                    </button>
-                                                );
-                                            })}
-                                        </div>
-                                        {savedDrivers.length === 0 ? (
-                                            <p className="text-xs text-muted-foreground">After a delivery, rate the driver to add them to My Drivers.</p>
-                                        ) : formData.delivery_audience !== 'general' && (
-                                            <div className="flex flex-wrap gap-2 pt-1">
-                                                {savedDrivers.map((d) => {
-                                                    const picked = (formData.target_driver_ids || []).includes(d.driver_id);
-                                                    return (
-                                                        <button key={d.driver_id} type="button"
-                                                            onClick={() => {
-                                                                const cur = formData.target_driver_ids || [];
-                                                                setFormData({ ...formData, target_driver_ids: picked ? cur.filter((x) => x !== d.driver_id) : [...cur, d.driver_id] });
-                                                            }}
-                                                            className={`px-3 py-1.5 rounded-full text-xs border transition-all ${picked ? 'bg-primary text-primary-foreground border-primary' : 'bg-background hover:bg-muted'}`}
-                                                            data-testid={`saved-driver-${d.driver_id}`}>
-                                                            {d.availability === 'available' && <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-500 mr-1.5 align-middle" />}
-                                                            {d.preferred_name}
-                                                            <span className="opacity-70"> · {d.availability === 'available' ? 'available' : (d.availability_label || 'offline').toLowerCase()}</span>
-                                                        </button>
-                                                    );
-                                                })}
-                                            </div>
-                                        )}
-                                    </div>
                                 </CardContent>
                             </Card>
                         )}
@@ -1657,7 +1591,7 @@ export default function NewOrderPage() {
                         </Card>
 
                         <Button
-                            onClick={findMatches}
+                            onClick={openSendDialog}
                             className="w-full rounded-sm h-12"
                             disabled={matchLoading}
                             data-testid="find-matches-btn"
@@ -2117,6 +2051,100 @@ export default function NewOrderPage() {
                         <DriverOffersPanel orderId={createdOrder.id} />
                     </div>
                 )}
+
+                {/* Make / Post delivery: who should get the request + how you'll pay the driver */}
+                <Dialog open={sendDialogOpen} onOpenChange={setSendDialogOpen}>
+                    <DialogContent className="max-w-lg max-h-[90vh] overflow-y-auto" data-testid="send-dialog">
+                        <DialogHeader>
+                            <DialogTitle className="font-heading">{formData.is_instant ? 'Make delivery' : 'Post delivery'}</DialogTitle>
+                            <DialogDescription>
+                                {formData.items.length} item{formData.items.length === 1 ? '' : 's'} · {formData.pickup_location.city || 'pickup'} → {formData.delivery_location.city || 'drop-off'} · your offer ₦{Number(calculatedFee || 0).toLocaleString()}
+                            </DialogDescription>
+                        </DialogHeader>
+                        <div className="space-y-5">
+                            <div className="space-y-2">
+                                <Label className="text-sm font-medium">How will you pay the driver?</Label>
+                                <div className="grid grid-cols-2 gap-2" data-testid="payment-method-toggle">
+                                    {[
+                                        { value: 'transfer', label: 'Bank transfer', desc: 'Transfer to the driver' },
+                                        { value: 'cash', label: 'Cash', desc: 'Pay the driver in cash' },
+                                    ].map((opt) => (
+                                        <button key={opt.value} type="button"
+                                            onClick={() => setFormData((prev) => ({ ...prev, payment_method: opt.value }))}
+                                            className={`p-2.5 rounded-lg border-2 text-left transition-all ${formData.payment_method === opt.value ? 'border-primary bg-primary/5' : 'border-border hover:border-primary/30'}`}
+                                            data-testid={`payment-${opt.value}`}>
+                                            <span className="block text-sm font-medium">{opt.label}</span>
+                                            <span className="block text-xs text-muted-foreground">{opt.desc}</span>
+                                        </button>
+                                    ))}
+                                </div>
+                                <p className="text-xs text-muted-foreground">You pay the driver directly once the price is agreed. You can switch until delivery.</p>
+                            </div>
+                                    <div className="space-y-2">
+                                        <Label className="text-sm font-medium flex items-center gap-2">
+                                            <Users className="w-4 h-4 text-primary" /> Who should get this request?
+                                        </Label>
+                                        <div className="grid grid-cols-3 gap-2">
+                                            {[
+                                                { value: 'general', label: 'All drivers' },
+                                                { value: 'my_drivers', label: 'My Drivers only' },
+                                                { value: 'both', label: 'My Drivers + all' },
+                                            ].map((opt) => {
+                                                const disabled = opt.value !== 'general' && savedDrivers.length === 0;
+                                                return (
+                                                    <button key={opt.value} type="button" disabled={disabled}
+                                                        onClick={() => setFormData({ ...formData, delivery_audience: opt.value })}
+                                                        className={`p-2.5 rounded-sm border text-xs font-medium transition-all ${formData.delivery_audience === opt.value ? 'border-primary bg-primary/10 text-primary' : 'border-border hover:border-primary/40'} ${disabled ? 'opacity-40 cursor-not-allowed' : ''}`}
+                                                        data-testid={`audience-${opt.value}`}>
+                                                        {opt.label}
+                                                    </button>
+                                                );
+                                            })}
+                                        </div>
+                                        {savedDrivers.length === 0 ? (
+                                            <p className="text-xs text-muted-foreground">After a delivery, rate the driver to add them to My Drivers.</p>
+                                        ) : formData.delivery_audience !== 'general' && (
+                                            <div className="flex flex-wrap gap-2 pt-1">
+                                                {savedDrivers.map((d) => {
+                                                    const picked = (formData.target_driver_ids || []).includes(d.driver_id);
+                                                    return (
+                                                        <button key={d.driver_id} type="button"
+                                                            onClick={() => {
+                                                                const cur = formData.target_driver_ids || [];
+                                                                setFormData({ ...formData, target_driver_ids: picked ? cur.filter((x) => x !== d.driver_id) : [...cur, d.driver_id] });
+                                                            }}
+                                                            className={`px-3 py-1.5 rounded-full text-xs border transition-all ${picked ? 'bg-primary text-primary-foreground border-primary' : 'bg-background hover:bg-muted'}`}
+                                                            data-testid={`saved-driver-${d.driver_id}`}>
+                                                            {d.availability === 'available' && <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-500 mr-1.5 align-middle" />}
+                                                            {d.preferred_name}
+                                                            <span className="opacity-70"> · {d.availability === 'available' ? 'available' : (d.availability_label || 'offline').toLowerCase()}</span>
+                                                        </button>
+                                                    );
+                                                })}
+                                            </div>
+                                        )}
+                                    </div>
+                        </div>
+                        <DialogFooter className="flex-col sm:flex-row gap-2">
+                            <Button variant="outline" onClick={() => setSendDialogOpen(false)} className="rounded-sm">Back to details</Button>
+                            <Button
+                                onClick={() => {
+                                    if (formData.delivery_audience !== 'general' && !(formData.target_driver_ids || []).length) {
+                                        toast.error('Pick at least one driver from My Drivers, or send to all drivers');
+                                        return;
+                                    }
+                                    setSendDialogOpen(false);
+                                    findMatches();
+                                }}
+                                disabled={matchLoading}
+                                className="rounded-sm"
+                                data-testid="send-confirm-btn"
+                            >
+                                <Zap className="w-4 h-4 mr-1.5" />{formData.is_instant ? 'Find drivers' : 'Post to Delivery Requests'}
+                            </Button>
+                        </DialogFooter>
+                    </DialogContent>
+                </Dialog>
 
                 {/* Nobody within 500 m: post for later, keep searching (up to 50 km), or go back */}
                 <Dialog open={wideSearchPrompt} onOpenChange={setWideSearchPrompt}>

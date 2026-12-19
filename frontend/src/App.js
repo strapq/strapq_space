@@ -50,6 +50,7 @@ import StorageListingsPage from "@/pages/StorageListingsPage";
 import StorageRequestsPage from "@/pages/StorageRequestsPage";
 import StorageBrowsePage from "@/pages/StorageBrowsePage";
 import MyDriversPage from "@/pages/MyDriversPage";
+import NotificationsPage from "@/pages/NotificationsPage";
 import ReturnTripsPage from "@/pages/ReturnTripsPage";
 import BusinessDirectoryPage from "@/pages/BusinessDirectoryPage";
 
@@ -173,6 +174,7 @@ function AppRoutes() {
             <Route path="/assets" element={<FeatureRoute feature="fleet"><AssetsPage /></FeatureRoute>} />
             <Route path="/orders" element={<ProtectedRoute><OrdersPage /></ProtectedRoute>} />
             <Route path="/my-drivers" element={<ProtectedRoute><MyDriversPage /></ProtectedRoute>} />
+            <Route path="/notifications" element={<ProtectedRoute><NotificationsPage /></ProtectedRoute>} />
             <Route path="/return-trips" element={<ProtectedRoute><ReturnTripsPage /></ProtectedRoute>} />
             <Route path="/businesses" element={<ProtectedRoute><BusinessDirectoryPage /></ProtectedRoute>} />
             <Route path="/support" element={<ProtectedRoute><SupportPage /></ProtectedRoute>} />

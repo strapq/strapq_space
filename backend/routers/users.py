@@ -58,14 +58,29 @@ async def update_user_profile(
     """Update user profile — name, phone, WhatsApp number, notification preferences."""
     updates = {}
     
-    if body.full_name is not None:
-        updates["full_name"] = body.full_name
-    if body.phone is not None:
-        updates["phone"] = body.phone
+    from services.shipment_service import _account_by_phone, _phone_key
+    if body.full_name is not None and body.full_name.strip():
+        updates["full_name"] = body.full_name.strip()
+    if body.phone is not None and body.phone.strip() != (user.phone or ""):
+        phone = " ".join(body.phone.split())
+        if not _phone_key(phone):
+            raise HTTPException(status_code=422, detail="Enter a valid phone number (e.g. 0803 123 4567)")
+        other = await _account_by_phone(db, phone)
+        if other and other != user.id:
+            raise HTTPException(status_code=400, detail="That phone number is already used by another strapQ account")
+        if not user.email and _phone_key(phone) != _phone_key(user.phone):
+            raise HTTPException(status_code=400, detail="Add an email first — your phone number is how you log in")
+        updates["phone"] = phone
+    if body.email and not user.email:
+        email = str(body.email).strip().lower()
+        taken = (await db.execute(select(User.id).where(func.lower(User.email) == email))).scalars().first()
+        if taken and taken != user.id:
+            raise HTTPException(status_code=400, detail="That email is already registered")
+        updates["email"] = email
     if body.whatsapp_number is not None:
         updates["whatsapp_number"] = body.whatsapp_number
-    if body.business_name is not None:
-        updates["business_name"] = body.business_name
+    if body.business_name is not None and body.business_name.strip():
+        updates["business_name"] = body.business_name.strip()
         # Auto-update slug when business name changes
         base_slug = generate_slug(body.business_name)
         slug_check = await db.execute(select(User).where(and_(User.business_slug == base_slug, User.id != user.id)))

@@ -10,7 +10,7 @@ const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
  * picked in one tap, and we show whether the recipient already has a strapQ account
  * (then the code also appears in their app).
  */
-export function RecipientSection({ formData, setFormData, user }) {
+export function RecipientSection({ formData, setFormData, user, onContactMode }) {
     const [recent, setRecent] = useState([]);
     const [lookup, setLookup] = useState(null);
     const self = !!formData.recipient_is_sender;
@@ -32,16 +32,16 @@ export function RecipientSection({ formData, setFormData, user }) {
     }, [formData.recipient_phone, formData.recipient_email, self]);
 
     const choose = (isSelf) => setFormData((p) => ({ ...p, recipient_is_sender: isSelf }));
-    const pick = (r) => setFormData((p) => ({
+    const pick = (r) => { onContactMode?.(r.phone ? 'phone' : 'email'); setFormData((p) => ({
         ...p,
         recipient_is_sender: false,
         recipient_name: r.name || '',
         recipient_phone: r.phone || '',
-        recipient_email: r.email || '',
+        recipient_email: r.phone ? '' : (r.email || ''),
         delivery_location: (p.delivery_location?.address || p.delivery_location?.city)
             ? p.delivery_location
             : { ...p.delivery_location, address: r.delivery_location?.address || '', city: r.delivery_location?.city || '', state: r.delivery_location?.state || p.delivery_location?.state || '' },
-    }));
+    })); };
 
     return (
         <div className="space-y-3" data-testid="recipient-section">
@@ -93,7 +93,9 @@ export function RecipientSection({ formData, setFormData, user }) {
                             </p>
                         ) : (
                             <p className="text-xs text-muted-foreground flex items-center gap-1" data-testid="recipient-lookup">
-                                <Info className="w-3.5 h-3.5" /> Not on strapQ yet — add their email to send them the code, or share it from the order.
+                                <Info className="w-3.5 h-3.5" /> {(formData.recipient_phone || '').trim()
+                                    ? "Not on strapQ yet — once a driver accepts, share the tracking link (they unlock it with the last 4 digits of this phone and see the delivery code)."
+                                    : "Not on strapQ yet — we'll email them the delivery code and a tracking link once a driver accepts."}
                             </p>
                         )
                     )}

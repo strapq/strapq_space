@@ -8,7 +8,9 @@ from typing import List, Optional, Dict, Any
 # ==================== AUTH ====================
 
 class UserRegister(BaseModel):
-    email: EmailStr
+    # Optional only with no_email=True (personal senders / unregistered businesses): phone becomes the login
+    email: Optional[EmailStr] = None
+    no_email: Optional[bool] = False
     password: str
     full_name: str
     phone: str
@@ -26,12 +28,13 @@ class UserRegister(BaseModel):
     business_structure: Optional[str] = Field(None, pattern="^(sole_proprietor|business_name|limited_company|partnership|ngo)$")
 
 class UserLogin(BaseModel):
-    email: EmailStr
+    # Email OR phone number (phone-only accounts). Field name kept for older clients.
+    email: str = Field(..., min_length=3, max_length=255)
     password: str
 
 class UserResponse(BaseModel):
     id: str
-    email: str
+    email: Optional[str] = None
     full_name: str
     phone: str
     business_name: Optional[str]
@@ -393,6 +396,8 @@ class ExternalOrderRequest(BaseModel):
 class ProfileUpdateRequest(BaseModel):
     full_name: Optional[str] = None
     phone: Optional[str] = None
+    # Phone-only accounts can add an email later (an existing email can't be changed here)
+    email: Optional[EmailStr] = None
     business_name: Optional[str] = None
     whatsapp_number: Optional[str] = None
     notification_preference: Optional[str] = None
@@ -410,6 +415,9 @@ class ProfileUpdateRequest(BaseModel):
     certifications: Optional[List[str]] = None
     operating_hours: Optional[str] = None
     service_level_expectation: Optional[str] = None
+    # Providers: which services they offer (users.update_user_profile reads these)
+    offers_transportation: Optional[bool] = None
+    offers_warehousing: Optional[bool] = None
 
 class PasswordChangeRequest(BaseModel):
     current_password: str

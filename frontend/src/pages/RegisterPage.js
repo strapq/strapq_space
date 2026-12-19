@@ -56,7 +56,7 @@ const ROLES = [
         details: 'Book a rider for anything you need moved. Selling or trading? Choose Business (sole proprietors included).',
         color: 'from-slate-500 to-slate-700',
         badge: null,
-        requirements: 'Phone number only',
+        requirements: 'Email + WhatsApp number',
     },
 ];
 
@@ -125,6 +125,11 @@ export default function RegisterPage() {
         password: '',
         confirm_password: '',
     });
+    const [noEmail, setNoEmail] = useState(false);   // "I don't have an email" (phone becomes the login)
+    // "I don't have an email" — personal senders and unregistered businesses (sole proprietors) only
+    const canSkipEmail = selectedRole === 'basic'
+        || (selectedRole === 'merchant' && (!formData.business_structure || formData.business_structure === 'sole_proprietor'));
+    const skipEmail = canSkipEmail && noEmail;
     const [loading, setLoading] = useState(false);
     const { register } = useAuth();
     const navigate = useNavigate();
@@ -158,13 +163,17 @@ export default function RegisterPage() {
     const handleSubmit = async (e) => {
         e.preventDefault();
 
-        if (!formData.full_name || !formData.email || !formData.password) {
+        if (!formData.full_name || (!formData.email && !canSkipEmail) || !formData.password) {
             toast.error('Please fill in all required fields');
             return;
         }
+        if (!formData.email && canSkipEmail && !noEmail) {
+            toast.error('Add your email, or tick "I don\'t have an email address"');
+            return;
+        }
 
-        if (selectedRole !== 'basic' && !formData.phone) {
-            toast.error('Phone number is required');
+        if ((formData.phone || '').replace(/\D/g, '').length < 10) {
+            toast.error(selectedRole === 'basic' ? 'Add your WhatsApp number' : 'Phone number is required');
             return;
         }
 
@@ -197,6 +206,10 @@ export default function RegisterPage() {
         try {
             const { confirm_password, ...data } = formData;
             if (!data.business_structure) delete data.business_structure;   // personal senders & drivers
+            if (canSkipEmail && noEmail) {          // phone-only account: logs in with the phone number
+                delete data.email;
+                data.no_email = true;
+            }
             const result = await register({
                 ...data,
                 intended_role: selectedRole,
@@ -353,7 +366,7 @@ export default function RegisterPage() {
     const roleInfo = found ? roleCard(found) : undefined;
     const RoleIcon = roleInfo?.icon || Package;
     const showBusinessName = selectedRole === 'merchant' || selectedRole === 'provider';
-    const showPhone = selectedRole !== 'basic';
+    const showPhone = true;   // everyone: senders find recipients by phone (personal senders: WhatsApp number)
     const showBusinessType = selectedRole === 'merchant' || selectedRole === 'provider';
     // Storage-only phase: storage is implied, no transport option
     const showServiceTypes = selectedRole === 'provider' && !storageOnly;
@@ -422,35 +435,56 @@ export default function RegisterPage() {
                         </div>
 
                         <div className="space-y-2">
-                            <Label htmlFor="email">Email *</Label>
-                            <Input
-                                id="email"
-                                name="email"
-                                type="email"
-                                placeholder="you@business.com"
-                                value={formData.email}
-                                onChange={handleChange}
-                                className="rounded-sm h-11"
-                                data-testid="register-email-input"
-                            />
+                            {!skipEmail && (
+                                <>
+                                    <Label htmlFor="email">Email *</Label>
+                                    <Input
+                                        id="email"
+                                        name="email"
+                                        type="email"
+                                        placeholder={selectedRole === 'basic' ? 'you@example.com' : 'you@business.com'}
+                                        value={formData.email}
+                                        onChange={handleChange}
+                                        className="rounded-sm h-11"
+                                        data-testid="register-email-input"
+                                    />
+                                </>
+                            )}
+                            {canSkipEmail && (
+                                <label className="flex items-start gap-2 text-sm cursor-pointer" data-testid="register-no-email">
+                                    <input type="checkbox" className="mt-0.5 rounded" checked={noEmail}
+                                        onChange={(e) => { setNoEmail(e.target.checked); if (e.target.checked) setFormData((p) => ({ ...p, email: '' })); }} />
+                                    <span>
+                                        I don't have an email address
+                                        {noEmail && <span className="block text-xs text-muted-foreground">You'll log in with your phone number below. You can add an email later in your profile.</span>}
+                                    </span>
+                                </label>
+                            )}
                         </div>
 
                         {showPhone && (
                             <>
                                 <div className="space-y-2">
-                                    <Label htmlFor="phone">Phone Number *</Label>
+                                    <Label htmlFor="phone">{selectedRole === 'basic' ? 'WhatsApp number *' : 'Phone Number *'}</Label>
                                     <Input
                                         id="phone"
                                         name="phone"
-                                        placeholder="+234 800 000 0000"
+                                        type="tel"
+                                        inputMode="tel"
+                                        placeholder={selectedRole === 'basic' ? 'e.g. 0803 123 4567' : '+234 800 000 0000'}
                                         value={formData.phone}
                                         onChange={handleChange}
                                         className="rounded-sm h-11"
                                         data-testid="register-phone-input"
                                     />
+                                    {selectedRole === 'basic' && (
+                                        <p className="text-xs text-muted-foreground">
+                                            When someone sends you a delivery with this number (or your email), it shows up in your account with the delivery code.
+                                        </p>
+                                    )}
                                 </div>
                                 {/* #toggle: WhatsApp number field shows only when features.whatsapp (backend WHATSAPP_ENABLED) */}
-                                {features.whatsapp && (
+                                {features.whatsapp && selectedRole !== 'basic' && (
                                 <div className="space-y-2">
                                     <Label htmlFor="whatsapp_number" className="flex items-center gap-1.5">
                                         <MessageCircle className="w-3.5 h-3.5 text-green-600" />

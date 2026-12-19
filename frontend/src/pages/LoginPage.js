@@ -53,11 +53,12 @@ export default function LoginPage() {
 
                     <form onSubmit={handleSubmit} className="space-y-6">
                         <div className="space-y-2">
-                            <Label htmlFor="email">Email</Label>
+                            <Label htmlFor="email">Email or phone number</Label>
                             <Input
                                 id="email"
-                                type="email"
-                                placeholder="you@business.com"
+                                type="text"
+                                autoComplete="username"
+                                placeholder="you@business.com or 0803 123 4567"
                                 value={email}
                                 onChange={(e) => setEmail(e.target.value)}
                                 className="rounded-sm h-11"

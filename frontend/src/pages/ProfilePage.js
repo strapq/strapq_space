@@ -47,6 +47,7 @@ export default function ProfilePage() {
     // Profile form
     const [form, setForm] = useState({
         full_name: '',
+        email: '',      // only sent when the account has no email yet (phone-only sign-up)
         phone: '',
         whatsapp_number: '',
         business_name: '',
@@ -83,6 +84,7 @@ export default function ProfilePage() {
         if (user) {
             setForm({
                 full_name: user.full_name || '',
+                email: '',
                 phone: user.phone || '',
                 whatsapp_number: user.whatsapp_number || '',
                 business_name: user.business_name || '',
@@ -120,7 +122,8 @@ export default function ProfilePage() {
         }
         setSaving(true);
         try {
-            const res = await axios.put(`${API}/user/profile`, form);
+            const { email, ...rest } = form;
+            const res = await axios.put(`${API}/user/profile`, (!user?.email && email.trim()) ? { ...rest, email: email.trim() } : rest);
             toast.success('Profile updated successfully');
             // Services drive the sidebar (e.g. Carrier Listing) — refresh the session user
             refreshUser?.().catch(() => {});
@@ -273,8 +276,18 @@ export default function ProfilePage() {
                             </div>
                             <div className="space-y-2">
                                 <Label htmlFor="email">Email</Label>
-                                <Input id="email" value={user?.email || ''} disabled className="bg-muted/50" />
-                                <p className="text-xs text-muted-foreground">Email cannot be changed</p>
+                                    {user?.email ? (
+                                        <>
+                                            <Input id="email" value={user.email} disabled className="bg-muted/50" />
+                                            <p className="text-xs text-muted-foreground">Email cannot be changed</p>
+                                        </>
+                                    ) : (
+                                        <>
+                                            <Input id="email" type="email" placeholder="Add an email (optional)" value={form.email}
+                                                onChange={e => setForm(f => ({ ...f, email: e.target.value }))} disabled={!editing} />
+                                            <p className="text-xs text-muted-foreground">You signed up with your phone number. Adding an email lets you log in with it and reset your password.</p>
+                                        </>
+                                    )}
                             </div>
                         </div>
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">

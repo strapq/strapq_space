@@ -150,7 +150,7 @@ export function AvailabilityCard({ availability, action, location, locationError
                             disabled={busy}
                         >
                             {spinner('available') || <RefreshCw className="w-4 h-4 mr-2" />}
-                            Refresh location
+                            Update my location
                         </Button>
                         <Button
                             id="driver-go-offline-btn"
@@ -182,6 +182,13 @@ export function AvailabilityCard({ availability, action, location, locationError
                         <AlertCircle className="w-4 h-4 mt-0.5 shrink-0" />
                         {locationError}
                     </div>
+                )}
+
+                {state === 'available' && (
+                    <p className="text-[11px] text-muted-foreground">
+                        Your location updates by itself while this page (or the strapQ Driver app) is open. Moved, or it looks wrong? Tap
+                        "Update my location" to send your GPS position now — offers are matched from where you are.
+                    </p>
                 )}
 
                 {location && state !== 'offline' && (

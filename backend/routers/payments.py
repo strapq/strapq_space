@@ -45,6 +45,7 @@ from services.commission import (
 import uuid
 import httpx
 from services.money import to_kobo
+from services.commission import require_wallet_email
 
 router = APIRouter(tags=['Payments'])
 
@@ -66,6 +67,7 @@ async def initialize_payment(
     if order.paid:
         raise HTTPException(status_code=400, detail="Order already paid")
     
+    require_wallet_email(user)
     reference = f"ord_{uuid.uuid4().hex[:12]}"
     
     payment = Payment(

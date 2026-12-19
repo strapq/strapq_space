@@ -55,6 +55,7 @@ from services.ledger import (
     complete_payment, credit_dva_deposit, settle_withdrawal, lock_user
 )
 from config import DRIVER_MIN_WALLET_BALANCE
+from services.commission import require_wallet_email
 
 router = APIRouter(tags=['Wallet'])
 
@@ -124,6 +125,7 @@ async def create_or_retry_dva(
     bank account number that tops up your strapQ wallet whenever you transfer to it."""
     user = as_actor(actor).owner
     if not user.dva_account_number:
+        require_wallet_email(user)          # 400 with a clear message (no email → no wallet)
         try:
             await create_dva_for_user(user, db)
         except Exception as e:
@@ -149,6 +151,7 @@ async def initiate_wallet_topup(
     if topup.amount < 100:
         raise HTTPException(status_code=400, detail="Minimum top-up is 100")
     
+    require_wallet_email(user)
     reference = f"wal_{uuid.uuid4().hex[:12]}"
     
     # Create payment record

@@ -70,12 +70,8 @@ def ensure_provider_allowed(offers_warehousing: bool) -> None:
 
 @router.post("/api/auth/register", response_model=TokenResponse)
 async def register(user_data: UserRegister, db: AsyncSession = Depends(get_db)):
-    # Emails are case-insensitive: store lower-case, compare lower-case
-    email = str(user_data.email).strip().lower()
-    result = await db.execute(select(User).where(func.lower(User.email) == email))
-    if result.scalar_one_or_none():
-        raise HTTPException(status_code=400, detail="Email already registered")
-    
+    from services.shipment_service import _account_by_phone, _phone_key
+
     # Validate intended role (4-role system: logistics merged into provider)
     valid_roles = ["merchant", "provider", "driver", "basic"]
     intended_role = user_data.intended_role or "merchant"
@@ -84,12 +80,37 @@ async def register(user_data: UserRegister, db: AsyncSession = Depends(get_db)):
         intended_role = "provider"
     if intended_role not in valid_roles:
         raise HTTPException(status_code=400, detail=f"Invalid role. Must be one of: {valid_roles}")
+
     offers_transportation = bool(user_data.offers_transportation)
     offers_warehousing = bool(user_data.offers_warehousing)
     if intended_role == "provider":
         ensure_provider_allowed(offers_warehousing)
         if not feature_flags().get("providers"):
             offers_transportation = False   # transport providers join in launch Phase 2
+
+    # Phone (WhatsApp) is collected from everyone: senders find recipients by it, and phone-only
+    # accounts log in with it — so one number = one account.
+    phone = " ".join((user_data.phone or "").split())
+    if not _phone_key(phone):
+        raise HTTPException(status_code=422, detail="Enter a valid phone number (e.g. 0803 123 4567)")
+    if await _account_by_phone(db, phone):
+        raise HTTPException(status_code=400, detail="This phone number already has a strapQ account — log in instead")
+
+    # Email: required, except "I don't have an email" for personal senders and unregistered businesses
+    if user_data.email:
+        # Emails are case-insensitive: store lower-case, compare lower-case
+        email = str(user_data.email).strip().lower()
+        result = await db.execute(select(User).where(func.lower(User.email) == email))
+        if result.scalar_one_or_none():
+            raise HTTPException(status_code=400, detail="Email already registered")
+    else:
+        no_email_ok = intended_role == "basic" or (
+            intended_role == "merchant" and user_data.business_structure in (None, "sole_proprietor"))
+        if not user_data.no_email or not no_email_ok:
+            raise HTTPException(status_code=422, detail=(
+                "Email is required" if no_email_ok else
+                "Email is required for drivers, providers and registered businesses"))
+        email = None
     
     # Determine wallet settings based on role
     wallet_type = "standard"
@@ -120,9 +141,9 @@ async def register(user_data: UserRegister, db: AsyncSession = Depends(get_db)):
         email=email,
         password_hash=hash_password(user_data.password),
         full_name=user_data.full_name,
-        phone=user_data.phone,
+        phone=phone,
         business_name=user_data.business_name,
-        whatsapp_number=user_data.whatsapp_number or user_data.phone,  # Default to phone if not provided
+        whatsapp_number=user_data.whatsapp_number or phone,  # Default to phone if not provided
         roles=[intended_role],
         active_role=intended_role,
         intended_role=intended_role,
@@ -172,9 +193,15 @@ async def register(user_data: UserRegister, db: AsyncSession = Depends(get_db)):
 
 @router.post("/api/auth/login", response_model=TokenResponse)
 async def login(credentials: UserLogin, db: AsyncSession = Depends(get_db)):
-    email = str(credentials.email).strip().lower()
-    result = await db.execute(select(User).where(func.lower(User.email) == email))
-    user = result.scalars().first()
+    """Log in with email, or with the phone number (accounts created without an email)."""
+    ident = credentials.email.strip()
+    if "@" in ident:
+        result = await db.execute(select(User).where(func.lower(User.email) == ident.lower()))
+        user = result.scalars().first()
+    else:
+        from services.shipment_service import _account_by_phone
+        uid = await _account_by_phone(db, ident)
+        user = await db.get(User, uid) if uid else None
     
     if not user or not verify_password(credentials.password, user.password_hash):
         raise HTTPException(status_code=401, detail="Invalid credentials")
@@ -346,8 +373,9 @@ async def forgot_password(body: ForgotPasswordRequest, db: AsyncSession = Depend
     from config import FRONTEND_URL, IS_PRODUCTION, PASSWORD_RESET_TTL_MINUTES
     email = str(body.email).strip().lower()
     user = (await db.execute(select(User).where(func.lower(User.email) == email))).scalars().first()
-    response = {"message": "If an account exists for that email, we've sent a link to reset your password."}
-    if not user:
+    response = {"message": "If an account exists for that email, we've sent a link to reset your password. "
+                           "Signed up with a phone number only? Contact strapQ support to reset it."}
+    if not user or not user.email:
         return response
 
     path = f"/reset-password?token={_reset_token(user)}"
